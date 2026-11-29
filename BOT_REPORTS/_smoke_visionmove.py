@@ -352,6 +352,15 @@ def t_page(rv77, rv_def):
         chk("c3' 旧文案绝迹：整份页面源码与渲染结果里都搜不到",
             old not in script and old not in model and old not in style and old not in bad, "")
 
+        # ---- c3'' 看图卡末尾总结句与实现一致（Z-9 批：只有按概率档每条都送），
+        #      实现见 qq_daemon：仅 all_prob 绕过闲聊概率，all 档照常走触发概率
+        zsum = ("只有这一档会把每条带图消息都送到机器人面前；"
+                "「所有图都识」要不要理这条消息跟普通消息一样按触发概率走；"
+                "「仅 @ 或回复时才看图」最省资源")
+        chk("c3'' 看图卡总结句改准：新句在页面源码里、旧句（前两档都会更积极…）绝迹",
+            zsum in script
+            and "前两档都会把带图消息更积极地送到机器人面前" not in script, "")
+
         # ---- d 上限 onchange 表达式：逐个真跑
         expr = out.get("capExpr") or ""
         want = [("0", 0), ("6", 6), ("-5", 0), ("99999", 5000), ("abc", 0), ("", 0)]

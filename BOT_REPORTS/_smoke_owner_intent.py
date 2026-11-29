@@ -1017,6 +1017,14 @@ chk("T19 端到端带合并转发内容：判定模型桩零调用、无 HIT/MIS
     and not alog_of("AGENT_INTENT_HIT") and not alog_of("AGENT_INTENT_MISS"),
     (exc, INTENT_CALLS, len(MAIN_CALLS)))
 
+# ============ T20 管理台说明钉：会改动设置的指令九条齐全（含删定时） ============
+_ui_src = (pathlib.Path(__file__).resolve().parent.parent / "plugins" / "qq-bot"
+           / "scripts" / "qq_admin_ui.py").read_text(encoding="utf-8")
+chk("T20 管理台说明「会改动设置的指令」九条齐全（含此前漏掉的删定时）",
+    "会改动设置的指令（加定时、删定时、加群、移除群、开关功能、暂停、恢复、"
+    "切换人设、转交 ZCode）" in _ui_src
+    and "会改动设置的指令（定时、" not in _ui_src, "")
+
 # ============ 收尾与汇总 ============
 
 print("=" * 60)

@@ -322,6 +322,14 @@ def t_page_static():
     chk("7b 服务端只在三个出口与 do_OPTIONS 加跨域头（无散落的 Access-Control 发送点）",
         src.count('send_header("Access-Control-Allow-Origin"') == 2
         and src.count("self._cors_apply()") == 3, "")
+    # 该复选框实际住在「安全与隐私」标签页（['safe','安全与隐私',…]）；钉住两份
+    # README 里给用户的路径写的是实际页名，旧写法（设置 → 安全 / Security）绝迹
+    zh = (ROOT / "README.md").read_text(encoding="utf-8")
+    en = (ROOT / "README_EN.md").read_text(encoding="utf-8")
+    chk("7c 两份 README 的设置路径写实际标签页名（安全与隐私 / Security & privacy）",
+        "设置 → 安全与隐私" in zh and "设置 → 安全 里" not in zh
+        and "Settings → Security & privacy" in en
+        and "Settings → Security in" not in en, "")
 
 
 def main():

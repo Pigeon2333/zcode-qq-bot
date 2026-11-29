@@ -2676,7 +2676,7 @@ function stToolLoop(rv){return `
   <label class="master" style="margin-top:10px"><input type="checkbox" ${rv.tool_doc_lazy?'checked':''} onchange="saveKVLoad('/api/reply-config',{tool_doc_lazy:this.checked?1:0},'工具说明改为调用时再给已'+(this.checked?'开启':'关闭'))">
    <span><b>工具说明改为调用时再给</b><div class="k" style="margin-top:3px">清单里每个工具只留名字、参数和几个字的用途；调用不合规格或没做成时，把这个工具的完整说明（用途和每个参数的含义、格式、范围）作为结果返回；另加一个只读的「查工具说明」工具</div></span></label>
   <label class="master" style="margin-top:10px"><input type="checkbox" ${rv.owner_intent_enabled?'checked':''} onchange="saveKVLoad('/api/reply-config',{owner_intent_enabled:this.checked?1:0},'听懂自然语言指令已'+(this.checked?'开启':'关闭'))">
-   <span><b>听懂自然语言指令（仅主人私聊）</b><div class="k" style="margin-top:3px">关着时，主人私聊里只认精确命令；打开后，用平常说话的说法也能下指令，机器人先认出你说的是哪条命令再执行，效果和回复都跟手打命令一样。查状态、用量、帮助、各种列表、日志、安静、继续这类直接执行；会改动设置的指令（定时、加群、移除群、开关功能、暂停、恢复、切换人设、转交 ZCode）要在原话里说清群号、编号或人设名才会执行，上面「先复述、等确认再执行」开着时还会先问你一声。用之前先到「模型与消耗」页的「按用途选模型」给「判定」用途配一个快的模型，不然每条私聊都会多等一次主模型才回话</div></span></label>
+   <span><b>听懂自然语言指令（仅主人私聊）</b><div class="k" style="margin-top:3px">关着时，主人私聊里只认精确命令；打开后，用平常说话的说法也能下指令，机器人先认出你说的是哪条命令再执行，效果和回复都跟手打命令一样。查状态、用量、帮助、各种列表、日志、安静、继续这类直接执行；会改动设置的指令（加定时、删定时、加群、移除群、开关功能、暂停、恢复、切换人设、转交 ZCode）要在原话里说清群号、编号或人设名才会执行，上面「先复述、等确认再执行」开着时还会先问你一声。用之前先到「模型与消耗」页的「按用途选模型」给「判定」用途配一个快的模型，不然每条私聊都会多等一次主模型才回话</div></span></label>
  </div>`}
 // 识图状态一行（数据来自 agent 的 /admin/status → /api/agent-status 的 vision 字段）：
 // 能不能用、现在用谁、哪些模型不能看图、后台识图的成绩。留空的识图模型按模型链找，
@@ -2811,7 +2811,7 @@ function stVision(rv){return `
     <input type="number" min="0" max="100" step="5" value="${Math.round(((rv.vision_prob===undefined||rv.vision_prob===null)?0.3:rv.vision_prob)*100)}" style="width:64px" onchange="saveKVLoad('/api/reply-config',{vision_prob:Math.max(0,Math.min(100,parseInt(this.value)||0))/100},'看图概率已保存')">
     <span class="k">%（0%=不主动看图，只有 @她、回复她或话里明确在问这张图时才看；100%=每条带图消息都看，看完仍可能选择不说）</span>
    </div>
-   <div class="k" style="margin-top:8px">「按概率看图」＝看图本身按概率抽：抽中的才会真的去看这张图（开着下面的「后台识图」时，每张图的简短描述照常生成），看完说不说另由她判断。她主动评论图片的多少基本由这个概率决定，想少回就调低。前两档都会把带图消息更积极地送到机器人面前；「仅 @ 或回复时才看图」最省资源</div>
+   <div class="k" style="margin-top:8px">「按概率看图」＝看图本身按概率抽：抽中的才会真的去看这张图（开着下面的「后台识图」时，每张图的简短描述照常生成），看完说不说另由她判断。她主动评论图片的多少基本由这个概率决定，想少回就调低。只有这一档会把每条带图消息都送到机器人面前；「所有图都识」要不要理这条消息跟普通消息一样按触发概率走；「仅 @ 或回复时才看图」最省资源</div>
   </div>${stCaption(rv)}</div>`}
 function stLen(rv){return `
  <div class="card"><div class="k" style="margin-bottom:6px"><b>闲聊回复长度上限</b>（活人感复盘 P3——消除小作文感）</div>

@@ -93,7 +93,7 @@ The bot runs fully without [ZCode](https://zcode.ai) (an AI coding assistant). I
 - **ZCode process monitor**: if the ZCode process exits, the bot pings you on QQ — long tasks shouldn't die silently
 - **Scheduled ZCode tasks** / **master context awareness** (privacy-sensitive, off by default) / **GUI handoff**: fine-grained GUI work (clicking buttons, filling forms) gets delegated to ZCode's computer-use capability
 
-Once the ZCode plugin is installed, a "QQ Bot" panel shows up in the ZCode sidebar — it is this very console, same processes and same data as the desktop app. Before first use, turn on "Allow ZCode sidebar panel" under Settings → Security in the desktop app. External links don't open inside the panel, and some file picking and copying may be restricted — do those in the desktop app.
+Once the ZCode plugin is installed, a "QQ Bot" panel shows up in the ZCode sidebar — it is this very console, same processes and same data as the desktop app. Before first use, turn on "Allow ZCode sidebar panel" under Settings → Security & privacy in the desktop app. External links don't open inside the panel, and some file picking and copying may be restricted — do those in the desktop app.
 
 This is the mirror image of the MCP tool bridge above: **the bridge lets the bot use services installed in ZCode; integration lets ZCode manage the bot** — enable both and they're wired both ways.
 
