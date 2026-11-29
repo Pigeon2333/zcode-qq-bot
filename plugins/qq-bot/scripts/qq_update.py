@@ -40,6 +40,9 @@ MAX_ZIP = 300 * 1024 * 1024
 # 国内直连 GitHub 很慢/不稳：auto 模式下失败会改用这些加速前缀重试。
 # 加速站不可信也没关系——内容必须通过 GitHub 提供的 SHA256 才被接受。
 MIRRORS = ["https://gh-proxy.com/", "https://ghfast.top/"]
+# 下载连上之后多久没收到任何字节就当作卡住：放弃这次直连、按配置改走
+# 加速镜像（内容仍必须过 SHA256 校验）。连接本身（含握手）的超时不变。
+STALL_SEC = 15
 STATE = {"phase": "idle", "pct": 0, "msg": "", "version": "", "zip": "",
          "error": "", "ts": 0.0}
 _LOCK = threading.Lock()
@@ -67,10 +70,13 @@ def _ver_tuple(s):
 
 
 def _https(host, path, token="", accept="application/json", timeout=20,
-           sink=None, redirect_left=4, on_chunk=None, total_hint=0, allow=None):
+           sink=None, redirect_left=4, on_chunk=None, total_hint=0, allow=None,
+           stall=None):
     """GET 指定主机路径；返回 (status, headers, size|body)。
     sink 给出时把响应体写入该二进制句柄（须由调用方在数据目录内打开）；
-    on_chunk(got, total) 用于汇报下载进度。"""
+    on_chunk(got, total) 用于汇报下载进度。
+    stall 给出时：先显式 connect()，再把 sock 的超时改为 stall（秒）——
+    连接建立后每次读最多等这么久没数据就抛异常（连接/握手仍按 timeout）。"""
     if host not in (allow or ALLOW_HOSTS):
         raise ValueError("非白名单域名：%s" % host)
     conn = http.client.HTTPSConnection(host, timeout=timeout,
@@ -79,6 +85,9 @@ def _https(host, path, token="", accept="application/json", timeout=20,
     if token:
         headers["Authorization"] = "Bearer " + token
     try:
+        if stall is not None:
+            conn.connect()
+            conn.sock.settimeout(stall)
         conn.request("GET", path, headers=headers)
         resp = conn.getresponse()
         if resp.status in (301, 302, 303, 307, 308):
@@ -92,12 +101,13 @@ def _https(host, path, token="", accept="application/json", timeout=20,
             return _https(up.hostname or "", up.path + ("?" + up.query if up.query else ""),
                           token=token, accept=accept, timeout=timeout,
                           sink=sink, redirect_left=redirect_left - 1,
-                          on_chunk=on_chunk, total_hint=total_hint, allow=allow)
+                          on_chunk=on_chunk, total_hint=total_hint, allow=allow,
+                          stall=stall)
         if sink is not None:
             total = int(resp.getheader("Content-Length") or 0) or int(total_hint or 0)
             got = 0
             while True:
-                chunk = resp.read(262144)
+                chunk = resp.read1(262144)
                 if not chunk:
                     break
                 got += len(chunk)
@@ -220,7 +230,8 @@ def _mirror_bases(cfg):
 
 def _fetch_to(url, token, part, expect, allow=None, tag=""):
     """把 url 下到 part；返回实际字节数。进度写入 STATE。
-    30 秒内不足 2MB 视为直连过慢，抛异常以触发镜像重试。"""
+    30 秒内不足 4MB 视为直连过慢，抛异常以触发镜像重试；
+    连上后 15 秒没收到任何字节也放弃这次连接（STALL_SEC，同样触发镜像重试）。"""
     up = urllib.parse.urlsplit(url or "")
     if not up.hostname or up.scheme != "https":
         raise RuntimeError("下载地址异常")
@@ -238,7 +249,8 @@ def _fetch_to(url, token, part, expect, allow=None, tag=""):
                               up.path + ("?" + up.query if up.query else ""),
                               token=token, accept="application/octet-stream",
                               timeout=60, sink=sink, on_chunk=_prog,
-                              total_hint=expect, allow=allow)
+                              total_hint=expect, allow=allow,
+                              stall=STALL_SEC)
     if st != 200:
         raise RuntimeError("下载失败 HTTP %s" % st)
     if expect and int(size) != expect:
