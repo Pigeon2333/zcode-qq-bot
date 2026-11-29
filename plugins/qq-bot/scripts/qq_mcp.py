@@ -517,10 +517,32 @@ def reset_client(name):
 
 # ---------------- 高层入口（agent / UI 共用） ----------------
 
+def _log(line):
+    """结构化日志行（与 agent 进程的运行日志同格式：stdout 被重定向进
+    agent.log）。不 import qq_bot_agent——它反过来 import 本模块，会成环。"""
+    print("[%s] %s" % (time.strftime("%m-%d %H:%M:%S"), line), flush=True)
+
+
 def call_tool(server, tool, args, timeout=_CALL_TIMEOUT):
     if not mcp_allowed():
         raise McpError("MCP 未启用（总开关关闭或没有已启用服务）：%s" % server)
     c = get_client(server)
+    if (c is None and "." in str(server or "")
+            and not server_on(str(server))):
+        # 索引行把服务器名和工具名用点号连着写（- a.tool1 — 说明），模型常把
+        # 整串填进 server。只在能对上时帮它拆开（第一个点号）：前半是已启用
+        # 的服务器、后缀与 tool 一致（或没给 tool 就拿后缀当工具名）；server
+        # 本身是已启用的服务器名时永远原样，其余情况照旧报错，不放宽别的校验。
+        head, _, tail = str(server).partition(".")
+        if head and tail and server_on(head):
+            if not str(tool or "").strip():
+                tool = tail            # 没给 tool：后缀就是工具名
+            if tail == str(tool or ""):
+                cand = get_client(head)
+                if cand is not None:
+                    c, server = cand, head
+                    _log("MCP_SERVER_SPLIT server 传成了「服务器.工具」整串，"
+                         "已按服务器 %s 拆开调用" % head)
     if c is None:
         raise McpError("服务器不存在或未启用：%s" % server)
     return c.call(tool, args, timeout=timeout)
