@@ -6,6 +6,7 @@
   qq_status / qq_logs / qq_send / qq_notify / qq_inject
   qq_config_get / qq_config_set / qq_memory_add
   qq_persona_list / qq_persona_switch / qq_task_done / qq_sticker_add
+另声明 ZCode 侧栏面板资源 ui://qq-bot/panel.html（内容 = 管理台页面本身）。
 
 安全模型：
   - 仅与本机回环的 daemon/agent/管理台通信，token 来自 ~/.zcode-qq-bot/token
@@ -21,6 +22,7 @@ import pathlib
 import re
 import sys
 import time
+import urllib.parse
 import uuid
 
 # 自包含：不 import qq_common —— 插件缓存/marketplace 复制本文件时曾漏带依赖模块，
@@ -428,16 +430,272 @@ TOOL_MAP = {t["name"]: fn for t, fn in zip(
                 t_qq_sticker_add])}
 
 
+# ---------------- 插件侧栏面板（ui.surfaces → resources） ----------------
+
+# ZCode 侧栏面板：宿主从本服务读 ui://qq-bot/panel.html，拿到的是管理台页面
+# 本身（本机回环取回、内存里三处最小处理后原样返回）：
+#   1. <meta charset 行后注入 <base href=管理台来源/>——页面里的相对路径
+#      （/api/...）全部解析到管理台来源；
+#   2. </body> 前注入宿主握手脚本（window.zcode.ready()，管理台页面不带）；
+#   3. 核实管理台把 __UITOKEN__ 换成了带去的令牌（没换 = 锁定态页面，改回
+#      「令牌不对」提示页）。
+# 页面脚本从沙箱来源跨域调管理台接口：需要桌面应用 设置 → 安全 里的「允许
+# ZCode 侧栏面板调用」开关（ui_allow_sandbox_cors，默认关）。
+# 令牌只在内存与取页面那一次本机回环请求里：不进日志、不进提示文字、不进
+# 资源地址与 _meta（返回的 HTML 里带着服务端注入的令牌，与桌面应用窗口拿到
+# 的是同一份页面）。
+PANEL_URI = "ui://qq-bot/panel.html"
+PANEL_MIME = "text/html;profile=mcp-app"
+PANEL_PROTOCOL_VERSION = "2025-11-25"  # 宿主内置 MCP SDK 的日期形版本
+_DATE_VERSION_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+PANEL_TOKEN_MARK = "__UITOKEN__"       # 管理台页面里的令牌占位符
+PANEL_PROBE_TIMEOUT = 1.5              # 管理台探活超时（秒）
+PANEL_CORS_TIMEOUT = 3.0               # 跨域探测超时（秒），超时按没打开处理
+PANEL_FETCH_TIMEOUT = 8.0              # 取管理台页面超时（秒）
+PANEL_ORIGIN_STUB = "zcode-sandbox://plugin-" + "0" * 64  # 跨域探测用沙箱来源
+
+
+def _ui_token():
+    """读管理台界面访问令牌（ui_token 文件；写法与 _token() 同款）。"""
+    try:
+        return open(os.path.join(DATA_DIR, "ui_token"), "r", encoding="utf-8").read().strip()
+    except OSError:
+        return ""
+
+
+def _probe_admin(port, timeout=PANEL_PROBE_TIMEOUT):
+    """探管理台：能建立连接并拿到任意 HTTP 响应（含 401/404）就算在运行。"""
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=timeout)
+    except Exception:
+        return False
+    try:
+        conn.request("GET", "/")
+        conn.getresponse().read()
+        return True
+    except Exception:
+        return False
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _sandbox_cors_open(port):
+    """探「允许 ZCode 侧栏面板调用」开关：向 /api/app-config 发一次不带令牌的
+    OPTIONS 预检（Origin 用 ZCode 插件沙箱形态的来源）。204 且带跨域应答头
+    → 开关开着；旧版管理台回 501、开关关着回 404、超时或连不上 → 都算没打开。"""
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", int(port),
+                                          timeout=PANEL_CORS_TIMEOUT)
+    except Exception:
+        return False
+    try:
+        conn.request("OPTIONS", "/api/app-config", headers={
+            "Origin": PANEL_ORIGIN_STUB,
+            "Access-Control-Request-Method": "GET",
+            "Access-Control-Request-Headers": "x-ui-token"})
+        resp = conn.getresponse()
+        resp.read()
+        return resp.status == 204 and bool(resp.getheader("Access-Control-Allow-Origin"))
+    except Exception:
+        return False
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _panel_target():
+    """面板取页目标：管理台端口（复用 _ports / _load_cfg）与界面令牌。
+    配置坏（端口不是 1-65535 的数）或令牌缺失 → None（调用处回配置提示页）。"""
+    try:
+        _d, _ag, port = _ports()
+        port = int(port)
+    except (TypeError, ValueError):
+        return None
+    if not 1 <= port <= 65535:
+        return None
+    token = _ui_token()
+    if not token:
+        return None
+    return port, token
+
+
+def _fetch_panel(port, token):
+    """从管理台取整页（GET /?tk=<令牌>，唯一一次带令牌的本机回环请求）。
+    返回 (ok, html)：连接失败 / 非 200 → (False, "")。"""
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", int(port),
+                                          timeout=PANEL_FETCH_TIMEOUT)
+    except Exception:
+        return False, ""
+    try:
+        conn.request("GET", "/?tk=" + urllib.parse.quote(token, safe=""))
+        resp = conn.getresponse()
+        body = resp.read()
+        if resp.status != 200:
+            return False, ""
+        return True, body.decode("utf-8", "replace")
+    except Exception:
+        return False, ""
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _with_base(html, port):
+    """处理一：<meta charset 行之后注入 <base href=管理台来源/>，页面里的
+    相对路径（/api/...）全部解析到管理台来源。找不到 charset 行（不该发生）
+    时退回 <head> 之后；再找不到就接在最前面。"""
+    tag = '<base href="http://127.0.0.1:%d/">' % int(port)
+    m = re.search(r"^[^\n]*<meta charset[^>]*>", html, re.I | re.M)
+    if not m:
+        m = re.search(r"<head[^>]*>", html, re.I)
+    if m:
+        end = m.end()
+        return html[:end] + "\n" + tag + html[end:]
+    return tag + "\n" + html
+
+
+_PANEL_HANDSHAKE = (
+    "<script>\n"
+    "/* 宿主握手：完成 window.zcode.ready()，否则宿主不显示这一页。 */\n"
+    "try {\n"
+    "  var zc = window.zcode;\n"
+    '  if (zc && typeof zc.ready === "function") { zc.ready(); }\n'
+    "} catch (err) { }\n"
+    "</script>\n"
+)
+
+
+def _with_handshake(html):
+    """处理二：</body> 之前注入握手脚本（管理台页面自己不带握手）。取最后一次
+    出现的 </body>（页面脚本里若出现该字面量也不受影响）。"""
+    i = html.rfind("</body>")
+    if i < 0:
+        return html + "\n" + _PANEL_HANDSHAKE
+    return html[:i] + _PANEL_HANDSHAKE + html[i:]
+
+
+# ---------------- 静态提示页（不含令牌、不含动态内容） ----------------
+
+_PANEL_PAGE_TMPL = """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QQ 机器人</title>
+<style>
+  body { margin: 0; height: 100vh; display: flex; align-items: center; justify-content: center;
+         background: #f6f6f6; color: #333; font-family: system-ui, sans-serif; }
+  main { text-align: center; padding: 24px; }
+  h1 { font-size: 16px; margin: 0 0 12px; }
+  p { font-size: 13px; margin: 0 0 20px; }
+  button { font-size: 13px; padding: 6px 18px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>__TITLE__</h1>
+  <p>__TEXT__</p>
+  <button type="button" onclick="location.reload()">重试</button>
+</main>
+__HANDSHAKE__</body>
+</html>
+"""
+
+PANEL_STOP_TITLE = "机器人没在运行"
+PANEL_STOP_TEXT = "请在桌面应用里启动后点重试。"
+PANEL_BADCFG_TITLE = "管理台配置读取失败"
+PANEL_BADCFG_TEXT = "端口或令牌配置缺失、损坏，处理后点重试。"
+PANEL_CORSA_TITLE = "管理台还没打开「允许 ZCode 侧栏面板调用」"
+PANEL_CORSA_TEXT = "到桌面应用的 设置 → 安全 里勾上，再点重试。"
+PANEL_BADTK_TITLE = "管理台令牌不对"
+PANEL_BADTK_TEXT = "面板带的界面令牌没被管理台接受，重启机器人后点重试。"
+
+
+def _panel_notice(title, text):
+    """提示页 = 标题 + 一句能照着做的指引 + 重试按钮 + 宿主握手脚本（与正常
+    页注入的是同一份 _PANEL_HANDSHAKE）。用 replace 不用 % 格式化：模板
+    （CSS 等）以后出现百分号也不会炸。"""
+    return (_PANEL_PAGE_TMPL
+            .replace("__TITLE__", title)
+            .replace("__TEXT__", text)
+            .replace("__HANDSHAKE__", _PANEL_HANDSHAKE))
+
+
+def _panel_meta(port):
+    """资源 _meta：声明要连 / 要做基底 / 要加载资源的来源（裸 origin，不带
+    路径与查询）。页面本身就是管理台页：跨域调接口用 connectDomains，
+    <base> 的来源用 baseUriDomains，页面的脚本样式资源用 resourceDomains。"""
+    origin = "http://127.0.0.1:%d" % int(port)
+    return {"ui": {"csp": {"connectDomains": [origin], "baseUriDomains": [origin],
+                           "resourceDomains": [origin]}}}
+
+
+def _panel_port_hint():
+    """resources/list 用：读不到端口就按默认值（真正生效的声明在
+    resources/read 内容的 _meta 里，这份只是提示）。"""
+    try:
+        _d, _ag, port = _ports()
+        port = int(port)
+        if 1 <= port <= 65535:
+            return port
+    except (TypeError, ValueError):
+        pass
+    return 39765
+
+
+def _read_panel(uri):
+    """resources/read 实现：返回内容 dict 或 JSON-RPC error dict，不抛异常。
+    流程：读端口与令牌 → 探管理台在运行 → 探跨域开关 → 取页面 → 核验令牌
+    → 注入 <base> 与握手 → 带 _meta 返回。"""
+    if uri != PANEL_URI:
+        return {"code": -32002, "message": "resource not found: %s" % uri}
+    target = _panel_target()
+    if target is None:
+        text = _panel_notice(PANEL_BADCFG_TITLE, PANEL_BADCFG_TEXT)
+        return {"contents": [{"uri": uri, "mimeType": PANEL_MIME, "text": text}]}
+    port, token = target
+    if not _probe_admin(port):
+        text = _panel_notice(PANEL_STOP_TITLE, PANEL_STOP_TEXT)
+        return {"contents": [{"uri": uri, "mimeType": PANEL_MIME, "text": text}]}
+    if not _sandbox_cors_open(port):
+        text = _panel_notice(PANEL_CORSA_TITLE, PANEL_CORSA_TEXT)
+        return {"contents": [{"uri": uri, "mimeType": PANEL_MIME, "text": text}]}
+    ok, html = _fetch_panel(port, token)
+    if not ok:
+        text = _panel_notice(PANEL_STOP_TITLE, PANEL_STOP_TEXT)
+        return {"contents": [{"uri": uri, "mimeType": PANEL_MIME, "text": text}]}
+    # 处理三：占位符还在、或令牌没出现在页面里（管理台不认令牌时占位符被换成
+    # 空串 = 锁定态页面）→ 不当正常页面返回，改回令牌不对提示页。
+    if PANEL_TOKEN_MARK in html or token not in html:
+        text = _panel_notice(PANEL_BADTK_TITLE, PANEL_BADTK_TEXT)
+        return {"contents": [{"uri": uri, "mimeType": PANEL_MIME, "text": text}]}
+    html = _with_base(html, port)
+    html = _with_handshake(html)
+    return {"contents": [{"uri": uri, "mimeType": PANEL_MIME, "text": html,
+                          "_meta": _panel_meta(port)}]}
+
+
 # ---------------- MCP stdio 协议 ----------------
 
 def handle(req):
     method = req.get("method")
     rid = req.get("id")
     if method == "initialize":
+        # 协议版本：客户端带日期形版本就回显它，否则按宿主内置 SDK 的日期形版本
+        asked = str((req.get("params") or {}).get("protocolVersion") or "")
+        version = asked if _DATE_VERSION_RE.match(asked) else PANEL_PROTOCOL_VERSION
         return {"jsonrpc": "2.0", "id": rid, "result": {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {"tools": {}},
-            "serverInfo": {"name": "qq-bot", "version": "0.1.0"}}}
+            "protocolVersion": version,
+            "capabilities": {"tools": {}, "resources": {}},
+            "serverInfo": {"name": "qq-bot", "version": "0.2.0"}}}
     if method in ("notifications/initialized", "notifications/cancelled"):
         return None  # 通知无响应
     if method == "ping":
@@ -461,6 +719,16 @@ def handle(req):
             return {"jsonrpc": "2.0", "id": rid, "result": {
                 "content": [{"type": "text", "text": "工具执行异常: %r" % e}],
                 "isError": True}}
+    if method == "resources/list":
+        return {"jsonrpc": "2.0", "id": rid, "result": {"resources": [
+            {"uri": PANEL_URI, "name": "panel.html", "mimeType": PANEL_MIME,
+             "_meta": _panel_meta(_panel_port_hint())}]}}
+    if method == "resources/read":
+        uri = (req.get("params") or {}).get("uri")
+        r = _read_panel(uri if isinstance(uri, str) else "")
+        if "contents" in r:
+            return {"jsonrpc": "2.0", "id": rid, "result": r}
+        return {"jsonrpc": "2.0", "id": rid, "error": r}
     if rid is not None:
         return {"jsonrpc": "2.0", "id": rid,
                 "error": {"code": -32601, "message": "method not found: %s" % method}}

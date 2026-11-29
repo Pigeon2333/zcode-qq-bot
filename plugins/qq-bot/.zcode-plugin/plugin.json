@@ -1,7 +1,18 @@
 {
   "name": "qq-bot",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "QQ 群聊 AI 机器人：人设、指定群友风格模仿、长期记忆、联网搜索、看图、表情包自管理",
   "author": { "name": "HP" },
-  "skills": "./skills"
+  "skills": "./skills",
+  "ui": {
+    "surfaces": [
+      {
+        "id": "admin",
+        "title": { "en": "QQ Bot", "zh-CN": "QQ 机器人" },
+        "server": "qq-bot",
+        "resourceUri": "ui://qq-bot/panel.html",
+        "availability": "session"
+      }
+    ]
+  }
 }
