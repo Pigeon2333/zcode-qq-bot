@@ -113,6 +113,8 @@ Zhipu's free quota (like new-user grants) is consumed first automatically by ent
 
 The watchdog solves "shows online but receives nothing" — NapCat sometimes ends up with a TCP connection that no longer pushes events. Every 45 seconds it probes with a real action; on failure it reconnects first, and only restarts components if that fails (with a 15-minute cooldown so it never loops).
 
+The watchdog also ships a "model unreachable" alert toggle (on by default): when model calls keep failing, the console home page swaps "Running" for an alert with a suggested fix, and private-messages the owner once the failure has lasted 3 minutes — reminder only, nothing gets restarted automatically.
+
 Nightly auto-backup covers 15 data groups (personas, memory, config…) locally, with retention by days and copies. Broke a persona? One click to restore from this morning's snapshot. Secret files are deliberately excluded from backups, so a leaked backup doesn't leak keys.
 
 Cache management lives in settings: installer caches, material caches and image temp files listed by size, cleaned manually. Deleted items go to the recycle bin, not the void.

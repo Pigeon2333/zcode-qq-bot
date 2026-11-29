@@ -295,6 +295,79 @@ def _wd_recover(cfg, scope="components"):
             _wd_state["busy"] = False
 
 
+# 「调不到模型」的中文一句话与处置提示。与状态页红卡的 _mhCn/_mhHint 键一致
+# 同义：页面文案在 JS 侧拼，私聊文案在 Python 侧拼，改一边记得对齐另一边。
+_MH_CN = {
+    "api_host_blocked": "模型服务的域名被解析到非公网地址（多半是代理的 TUN 模式）",
+    "dns_failed": "模型服务域名解析失败",
+    "auth": "模型服务鉴权失败或密钥无效、欠费",
+    "rate_limit": "模型服务限流或并发超限",
+    "network": "连接模型服务失败（网络异常）",
+    "server": "模型服务端故障（5xx）",
+    "model_chain_cooling": "模型链全部条目都在冷却",
+    "budget": "单次调用预算耗尽",
+    "other": "未知错误",
+}
+_MH_HINT = {
+    "api_host_blocked": "多半是代理软件开了 TUN 模式（假 IP）：关掉 TUN 模式，或把模型服务的域名加进代理的 fake-ip 过滤名单",
+    "dns_failed": "检查网络与 DNS",
+    "auth": "到模型管理里检查密钥是否有效、是否欠费",
+    "rate_limit": "等一会儿或降低并发",
+    "network": "检查网络；如果是代理软件的 TUN 模式，关掉试试",
+    "server": "模型服务端故障，稍等；可临时把模型链里别的条目排到前面",
+    "model_chain_cooling": "全部条目都在冷却，稍等；可在模型管理里点「立即使用」",
+    "budget": "服务端不稳时段超时的单条会被放弃，稍等自恢复；持续出现可在模型链设置里加大输出预算",
+    "other": "到「运行日志」页看最近一次报错原文",
+}
+
+# 同一次故障只报一次的记忆（按 first_fail_ts 认故障；ok 恢复即清除）
+_mh_alert_lock = threading.Lock()
+_mh_alert_state = {"alerted_ts": None, "recovered": False}
+
+
+def _wd_model_health(cfg):
+    """巡检末尾追加的一步：agent 还调不调得到模型（2026-11-29 故障防复发——
+    组件巡检只看「在不在跑、WS 通不通」，看不见「调不调得到模型」：域名被
+    代理 TUN 模式解析成假 IP，收到 2519 条回 0 条，十几小时无人知晓）。
+
+    health.ok 为假且 first_fail_ts 距今 ≥180 秒 → 私聊主人一次；同一次故障
+    按 first_fail_ts 记忆只报一次，ok 恢复后清除，报过警的再补一声「已恢复」。
+    只告警：不进 _wd_recover、不动 strikes——调不到模型是网络或密钥的问题，
+    重启机器人没用，重启 NapCat 还可能再触发风控。
+    model_fail_alert 关着、或 agent 不可达（状态未知）时本轮不判定。"""
+    if cfg.get("model_fail_alert") is False:
+        return
+    r = proxy_get("127.0.0.1", _agent_port(), "/admin/status",
+                  read_const(TOKEN_PATH), timeout=4)
+    if not r.get("ok"):
+        return
+    h = r.get("health") or {}
+    notify = None
+    with _mh_alert_lock:
+        if h.get("ok"):
+            if _mh_alert_state["alerted_ts"] is not None:
+                notify = "recovered"
+            _mh_alert_state["alerted_ts"] = None
+            _mh_alert_state["recovered"] = False
+        else:
+            ff = h.get("first_fail_ts")
+            try:
+                ff = float(ff)
+            except (TypeError, ValueError):
+                return
+            if time.time() - ff >= 180 and _mh_alert_state["alerted_ts"] != ff:
+                _mh_alert_state["alerted_ts"] = ff
+                _mh_alert_state["recovered"] = False
+                notify = "fail"
+    if notify == "fail":
+        cat = str(h.get("category") or "other")
+        _wd_notify_owner(
+            cfg, "看门狗：机器人调不到模型（%s），收到消息也回不了。%s"
+            % (_MH_CN.get(cat, _MH_CN["other"]), _MH_HINT.get(cat, _MH_HINT["other"])))
+    elif notify == "recovered":
+        _wd_notify_owner(cfg, "看门狗：机器人已恢复调用模型。")
+
+
 def _wd_check_once():
     """单次健康检查。返回 (healthy, detail)。连续异常累计 strikes，达阈值动作。
 
@@ -328,12 +401,16 @@ def _wd_check_once():
             _boot_state_resolve_if_recovered()
     else:
         healthy, detail = False, "daemon 未运行（NapCat 仍在线）"
-    with _wd_lock:
-        _wd_state["last_check"] = time.time()
-        if healthy:
+    if healthy:
+        with _wd_lock:
+            _wd_state["last_check"] = time.time()
             _wd_state["strikes"] = 0
             _wd_state["last_result"] = "正常"
-            return True, "ok"
+        # 组件全正常也要看「调不调得到模型」（2026-11-29 故障正是这种形态）
+        _wd_model_health(cfg)
+        return True, "ok"
+    with _wd_lock:
+        _wd_state["last_check"] = time.time()
         _wd_state["strikes"] += 1
         strikes = _wd_state["strikes"]
     _wd_event("alert", "第 %d 次探测异常：%s" % (strikes, detail))
@@ -344,10 +421,12 @@ def _wd_check_once():
             with _wd_lock:
                 _wd_state["strikes"] = 0
                 _wd_state["last_result"] = result
+            _wd_model_health(cfg)
             return False, result
         _wd_notify_owner(cfg, "看门狗：检测到机器人推送异常（%s）。当前为仅告警模式，请到控制台手动重启。" % detail)
         with _wd_lock:
             _wd_state["last_result"] = "告警：%s" % detail
+    _wd_model_health(cfg)
     return healthy, detail
 
 
@@ -889,6 +968,31 @@ async function vStatus(){
   +'<span class="badge b-bad">群名单异常</span><span class="k">'
   +(d.wl_state==='stale'?'群名单文件读取失败，正在沿用上一份正常的配置':'群名单文件读取失败，且没有可用的旧配置，机器人当前不在任何群生效')
   +(d.wl_error?('：'+esc(String(d.wl_error).slice(0,200))):'')+'</span></div>':'';
+ // 调不到模型告警（2026-11-29 故障防复发：收 2519 条回 0 条，首页却一直
+ // 「运行中」）。agent /admin/status 的 health 连续失败 ≥3 次 → ok=false，
+ // 这里换成红卡并给处置提示。ok 为真（或老版本 agent 没有 health 字段）时
+ // 本卡不渲染，页面与从前逐字节一致。
+ const _mhCn={api_host_blocked:'模型服务的域名被解析到非公网地址（多半是代理的 TUN 模式）',
+  dns_failed:'模型服务域名解析失败',auth:'模型服务鉴权失败或密钥无效、欠费',
+  rate_limit:'模型服务限流或并发超限',network:'连接模型服务失败（网络异常）',
+  server:'模型服务端故障（5xx）',model_chain_cooling:'模型链全部条目都在冷却',
+  budget:'单次调用预算耗尽',other:'未知错误'};
+ const _mhHint={api_host_blocked:'多半是代理软件开了 TUN 模式（假 IP）：关掉 TUN 模式，或把模型服务的域名加进代理的 fake-ip 过滤名单',
+  dns_failed:'检查网络与 DNS',auth:'到模型管理里检查密钥是否有效、是否欠费',
+  rate_limit:'等一会儿或降低并发',network:'检查网络；如果是代理软件的 TUN 模式，关掉试试',
+  server:'模型服务端故障，稍等；可临时把模型链里别的条目排到前面',
+  model_chain_cooling:'全部条目都在冷却，稍等；可在模型管理里点「立即使用」',
+  budget:'服务端不稳时段超时的单条会被放弃，稍等自恢复；持续出现可在模型链设置里加大输出预算',
+  other:'到「运行日志」页看最近一次报错原文'};
+ const mh=(a&&a.health)||null;
+ const mhBad=(mh&&mh.ok===false)?mh:null;
+ const mhBanner=mhBad?
+  '<div class="card" style="border:2px solid var(--err)"><div class="k" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="badge b-bad">调不到模型</span><b>⚠ '+esc(_mhCn[mhBad.category]||_mhCn.other)+'</b></div>'
+  +'<div class="k" style="margin-top:6px">已连续失败 '+Number(mhBad.fail_streak||0)+' 次'
+  +(mhBad.first_fail_ts?('，从 '+new Date(mhBad.first_fail_ts*1000).toLocaleTimeString()+' 开始'):'')
+  +'。'+esc(_mhHint[mhBad.category]||_mhHint.other)+'</div>'
+  +(mhBad.last_error?'<div class="k mono" style="margin-top:4px">最近错误：'+esc(String(mhBad.last_error).slice(0,200))+'</div>':'')
+  +'</div>':'';
  // 向导输入保活：本页每 10 秒整页重写 #view，会把没保存的输入清空——
  // 重写前记下三个输入框的值、焦点与光标位置，重写后回填（2026-11-25）
  const _wzKeep=['wzbot','wzowner','wzqqnt'].map(function(id){
@@ -898,7 +1002,7 @@ async function vStatus(){
   return {id:id,val:String(el.value??''),foc:el===document.activeElement,s:s,e:e};
  });
  $('#view').innerHTML=head('组件运行状态与机器人开关')+
- `${wizard}${keyWarn}${upBanner}${wsBanner}${wlBanner}${visionBanner}
+ `${wizard}${keyWarn}${upBanner}${mhBanner}${wsBanner}${wlBanner}${visionBanner}
  <div class="card"><div class="kv">
   <div><span class="k">消息管道</span> <span class="badge ${d.ok?'b-ok':'b-bad'}">${d.ok?'运行':'停止'}</span></div>
   <div><span class="k">协议框架</span> <span class="badge" style="background:var(--tint);color:var(--dim)">${esc(BE_NAME)}${ws?' · 已连接':' · 断开'}</span></div>
@@ -951,7 +1055,7 @@ async function vStatus(){
   const el=document.getElementById(w.id);if(!el)continue;
   if(el.value!==w.val)el.value=w.val;
   if(w.foc){try{el.focus();if(w.s>=0&&w.e>=0&&el.setSelectionRange)el.setSelectionRange(w.s,w.e)}catch(_){}}}
- $('#headline').textContent=(d.ok&&a&&a.ok)?'运行中':'已停止';
+ $('#headline').textContent=(d.ok&&a&&a.ok)?(mhBad?'⚠ 调不到模型：'+(_mhCn[mhBad.category]||_mhCn.other):'运行中'):'已停止';
  ncFill(true);
  if(!_ncTokTimer)_ncTokTimer=setInterval(()=>{if(TAB==='status')ncFill()},30000);
  if(!_queueTimer)_queueTimer=setInterval(()=>{if(TAB==='status')queuePaint()},3000);
@@ -1189,10 +1293,13 @@ async function vModels(){
  const thName={'':'默认','off':'不思考','high':'思考·高','low':'思考·低'};
  const rows=entries.map((e,i)=>{const v=thKey(e.model);const ck=(e.key||'main')+':'+e.model;
   const cd=a.cooldowns&&a.cooldowns[ck]>0;const pinned=a.pinned===ck;
+  // 「当前」按条目（冷却键 kid:model）判：两条同名模型（不同套餐/Key）不再
+  // 双双亮起；老版本 agent 没有 current_entry 时退回按模型名
+  const isCur=a.current_entry?String(a.current_entry)===ck:(a.current_model===e.model);
   return `<div class="row ${cd&&!pinned?'cool':''}"><span class="no">${i+1}.</span>
   <b style="flex:0 0 auto;max-width:46%;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(e.model)}</b>
   <span class="k mono" style="flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:right">${esc(keyLabel(e))}${e.ctx?' · '+esc(e.ctx)+'k':''}${e.maxout?' · out '+esc(e.maxout):''} · ${thName[v]||'默认'}</span>
-  <span class="mono" style="flex:0 0 auto;color:var(--ok,#16a34a)">${pinned?'已锁定':(cd?'冷却'+a.cooldowns[ck]+'s':(a.current_model===e.model?'当前':''))}</span>
+  <span class="mono" style="flex:0 0 auto;color:var(--ok,#16a34a)">${pinned?'已锁定':(cd?'冷却'+a.cooldowns[ck]+'s':(isCur?'当前':''))}</span>
   <button class="act ghost" onclick="pinModel(${i},${pinned?1:0})">${pinned?'取消锁定':'立即使用'}</button>
   <button class="act ghost" onclick="mv(${i},-1)">↑</button><button class="act ghost" onclick="mv(${i},1)">↓</button>
   <button class="act ghost" onclick="editModel(${i})">编辑</button>
@@ -2761,6 +2868,8 @@ function stWatchdog(c){return `
  <div class="card"><div class="k" style="margin-bottom:8px">NapCat 活性看门狗<span class="badge" style="background:var(--tint);color:var(--dim)">防消息推送静默失联</span></div>
   <label class="master"><input type="checkbox" ${c.watchdog_enabled!==false?'checked':''} onchange="saveKVLoad('/api/app-config',{watchdog_enabled:this.checked?1:0},'看门狗已'+(this.checked?'开启':'关闭'))">
    <span><b>启用看门狗</b><div class="k" style="margin-top:3px">定期探测 NapCat 消息通道是否真的活着（TCP 连着但对端不响应/不推事件的「半死」状态，控制台显示在线但机器人实际收不到消息）；探测到失联会在「状态」页告警并私聊通知主人</div></span></label>
+  <label class="master" style="margin-top:10px"><input type="checkbox" ${c.model_fail_alert!==false?'checked':''} onchange="saveKVLoad('/api/app-config',{model_fail_alert:this.checked?1:0},'「调不到模型时告警」已'+(this.checked?'开启':'关闭'))">
+   <span><b>调不到模型时告警</b><div class="k" style="margin-top:3px">模型服务连续调用失败时，首页显示告警，并在持续 3 分钟后私聊主人一次。只提醒，不会自动重启任何东西。</div></span></label>
   <div class="k" style="margin-top:10px">探测到失联后：</div>
   <label style="display:block;margin:4px 0"><input type="radio" name="wdmode" value="auto" ${(c.watchdog_mode||'auto')==='auto'?'checked':''} onchange="saveKVLoad('/api/app-config',{watchdog_mode:'auto'},'看门狗模式：自动恢复')"> 自动恢复<span class="k">：先由 daemon 自动重连；重连无效则自动重启 NapCat 与组件（需要重新登录时会打开扫码页）</span></label>
   <label style="display:block;margin:4px 0"><input type="radio" name="wdmode" value="alert" ${c.watchdog_mode==='alert'?'checked':''} onchange="saveKVLoad('/api/app-config',{watchdog_mode:'alert'},'看门狗模式：仅告警')"> 仅告警<span class="k">：只通知，不做任何重启，等主人到控制台手动处理</span></label>
@@ -7086,6 +7195,11 @@ class UiHandler(BaseHTTPRequestHandler):
             # 导出诊断包：三源日志尾部 + 关键配置（脱敏）打包 zip；
             # 目录由前端先弹资源管理器目录选择框传入（未传则回落数据目录）
             import zipfile
+            # 模型调用健康度快照（agent /admin/status 的 health）一并带走：
+            # 排查「收到消息却不回」时先看机器人在不在抱怨调不到模型
+            _mh = proxy_get("127.0.0.1", _agent_port(), "/admin/status",
+                            read_const(TOKEN_PATH), timeout=4)
+            _mh = _mh.get("health") if isinstance(_mh, dict) else None
             ddir = pathlib.Path(C.DATA_DIR)
             logs_dir = pathlib.Path(C.logs_dir())
             out_dir = pathlib.Path(str(body.get("dir") or "").strip() or str(ddir))
@@ -7123,8 +7237,12 @@ class UiHandler(BaseHTTPRequestHandler):
                                 encoding="utf-8", errors="replace")))
                         except OSError:
                             pass
+                if _mh:
+                    z.writestr("agent-health.json",
+                               _mask(json.dumps(_mh, ensure_ascii=False, indent=2)))
                 z.writestr("说明.txt",
                            "诊断包由 ZCode QQ机器人 导出（日志各取末800行；配置中密钥已掩码）。\n"
+                           "agent-health.json=模型调用健康度快照（在不在抱怨调不到模型）。\n"
                            "时间：%s" % time.strftime("%Y-%m-%d %H:%M:%S"))
             try:  # 导出后直接打开资源管理器定位到文件（免得用户找不到）
                 os.startfile(str(out_dir))  # noqa: Windows 仅 UI 进程使用
@@ -7921,6 +8039,7 @@ class UiHandler(BaseHTTPRequestHandler):
                     v = str(cfg_in[k]).strip()
                     cleaned[k] = v if len(v) == 5 and v[2] == ":" and v[:2].isdigit() and v[3:].isdigit() else ""
             for k in ("backup_enabled", "sched_pause_enabled", "watchdog_enabled",
+                      "model_fail_alert",
                       "qq_version_lock", "qq_status_auto", "zcode_bridge_enabled",
                       "zcode_handoff_enabled", "zcode_return_enabled",
                       "zcode_notify_enabled", "zcode_reports_enabled",

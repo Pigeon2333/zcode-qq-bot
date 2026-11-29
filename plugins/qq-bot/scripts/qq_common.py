@@ -113,6 +113,7 @@ DEFAULT_CONFIG = {
     "watchdog_enabled": True,      # NapCat 活性看门狗（半死连接检测）
     "watchdog_mode": "auto",       # auto=自动恢复（重连+重启 NapCat）| alert=仅告警
     "watchdog_interval": 120,      # 探测间隔秒（60-600）
+    "model_fail_alert": True,      # 调不到模型时告警（首页红卡+持续 3 分钟私聊主人；只提醒不重启）
     "qq_status_auto": False,       # 自动设置 QQ 在线状态（上线→在线；手动停止前→离开）
     "bot_name_enabled": False,     # 固定自称（开=覆盖所有人设卡的名字）
     "bot_name_value": "智谱娘",
@@ -222,19 +223,47 @@ API_PROVIDERS = {
 }
 
 
-def safe_api_host(host):
-    """API 主机安全校验：拒绝 localhost/环回/私网/保留地址（防 SSRF 打内网服务）。"""
+def api_host_check(host):
+    """API 主机安全校验（带细节）：返回 (ok, reason, ip, err)。
+
+    safe_api_host 只回一个布尔，「域名解析失败」和「解析到非公网地址」两种
+    情况混在同一句报错里，用户无从下手（2026-11-29 故障：代理 TUN 模式把
+    模型服务域名解析成假 IP，机器人整夜调不到模型只报「主机被拒绝」）。
+    本函数把细节拆开，调用方按 reason 给可操作的提示：
+      ok=True    → reason=""，ip=解析到的公网地址
+      reason="bad_host"    → 空/localhost/*.local（未做 DNS 解析）
+      reason="dns_failed"  → 域名解析失败，err=系统错误原文，ip=None
+      reason=地址类别（loopback/private/reserved/link_local/multicast/
+              unspecified，与 ipaddress 的判定属性同名）→ 解析成功但非公网，
+              ip=解析结果
+    判定口径与原 safe_api_host 逐字一致：非公网=private/loopback/reserved/
+    link_local/multicast/unspecified 任一为真。"""
     import ipaddress
     import socket
     h = str(host or "").strip().rstrip(".")
     if not h or h.lower() in ("localhost",) or h.endswith(".local"):
-        return False
+        return False, "bad_host", None, ""
     try:
-        addr = ipaddress.ip_address(socket.gethostbyname(h))
-        return not (addr.is_private or addr.is_loopback or addr.is_reserved
-                    or addr.is_link_local or addr.is_multicast or addr.is_unspecified)
-    except (OSError, ValueError):
-        return False
+        ip_str = socket.gethostbyname(h)
+    except OSError as e:
+        return False, "dns_failed", None, str(e)
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        # gethostbyname 返回的不是合法 IP（罕见）：按解析失败处理
+        return False, "dns_failed", None, "解析结果不是合法 IP：%s" % ip_str
+    for attr in ("loopback", "private", "reserved", "link_local",
+                 "multicast", "unspecified"):
+        if getattr(addr, "is_" + attr):
+            return False, attr, ip_str, ""
+    return True, "", ip_str, ""
+
+
+def safe_api_host(host):
+    """API 主机安全校验：拒绝 localhost/环回/私网/保留地址（防 SSRF 打内网服务）。
+    对外仍是布尔、口径不变；要看「为什么拒」用 api_host_check。"""
+    ok, _reason, _ip, _err = api_host_check(host)
+    return ok
 
 
 def provider_endpoint(provider, base_url=""):

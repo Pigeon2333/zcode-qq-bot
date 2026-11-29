@@ -241,6 +241,9 @@ class Runtime:
         self.errors = 0
         self.processed_since_evolve = 0
         self.current_model = None
+        # 「当前」条目的冷却键 "kid:model"（成功调用后更新）：两条同名模型
+        # （不同套餐/不同 Key）时界面按它判「当前」，不再双双亮起
+        self.current_entry = None
         # 手动锁定的冷却键 "kid:model"（控制台「立即使用」：无视冷却优先用该模型）
         self.pinned = None
 
@@ -284,6 +287,7 @@ class Runtime:
                 "processed": self.processed,
                 "errors": self.errors,
                 "current_model": self.current_model,
+                "current_entry": self.current_entry,
                 "pinned": self.pinned,
             }
 
@@ -304,9 +308,13 @@ class Runtime:
             self.pinned = None
             return ck
 
-    def set_current(self, model):
+    def set_current(self, model, kid=None):
+        """记录「当前」模型：名字（旧字段，别处在用、含义不变）＋条目冷却键
+        kid:model（界面优先按它判「当前」；kid 缺省＝老调用方，条目键清空、
+        界面退回按名字判）。不影响任何选模型逻辑。"""
         with self.lock:
             self.current_model = model
+            self.current_entry = ("%s:%s" % (kid, model)) if kid else None
 
     def count_processed(self):
         with self.lock:
@@ -318,6 +326,113 @@ class Runtime:
 
 
 RT = Runtime()
+
+
+def _model_fail_category(exc=None, text="", status=0):
+    """异常对象 / 错误文本 / HTTP 状态 → 原因类别。
+
+    只用于提示与告警文案（首页告警卡、看门狗私聊），不参与冷却、切换、
+    端点校验等任何调用决策。判定顺序刻意安排：链级终结语最先（它包含候选
+    错误原文，先截住免得被候选错误类别抢走）；dns 在 api_host_blocked 之前
+    （「解析失败」的报错也带「主机被拒绝」字样，要归 dns_failed）。"""
+    s = str(text or "")
+    if not s and exc is not None:
+        s = repr(exc)
+    if "模型链全部不可用（冷却中）" in s:
+        return "model_chain_cooling"
+    if "模型链预算耗尽" in s:
+        return "budget"
+    if ("getaddrinfo" in s or "Name or service not known" in s or "解析失败" in s
+            or isinstance(exc, socket.gaierror)):
+        return "dns_failed"
+    if "API 主机被拒绝" in s:
+        return "api_host_blocked"
+    if (status in (401, 403) or "无效的 API Key" in s
+            or "令牌已过期或验证不正确" in s or "余额" in s or "欠费" in s
+            or "insufficient" in s.lower()):
+        return "auth"
+    if status == 429 or "并发" in s or "频率限制" in s:
+        return "rate_limit"
+    if 500 <= status <= 599:
+        return "server"
+    if "读超时" in s or "timed out" in s or "timeout" in s.lower():
+        return "network"
+    if isinstance(exc, (OSError, ConnectionRefusedError, socket.timeout,
+                        http.client.HTTPException)):
+        return "network"
+    return "other"
+
+
+class ModelHealth:
+    """模型调用健康度（2026-11-29 故障防复发：收 2519 条回 0 条，首页却一直
+    「运行中」，十几小时无人知晓）。
+
+    记账点只在调用链唯一出口 call_glm_with_fallback：任何一次成功即恢复
+    （fail_streak=0、ok=True），连续失败 ≥3 次置 ok=False。/admin/status 的
+    health 字段与首页告警卡、看门狗私聊提醒都读这份账。只记账，不参与
+    冷却/切换/校验等任何调用决策。"""
+
+    FAIL_STREAK_BAD = 3
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.ok = True
+        self.fail_streak = 0
+        self.first_fail_ts = None
+        self.last_fail_ts = None
+        self.last_error = ""
+        self.category = ""
+        self.resolved_ip = None
+        self.resolved_ts = None
+
+    def record_success(self):
+        """成功：清零连败并标 ok。last_error/category/last_fail_ts 保留供查看，
+        first_fail_ts 清空（下一次故障从新算起），另记 resolved_ts。"""
+        with self.lock:
+            self.ok = True
+            self.fail_streak = 0
+            self.first_fail_ts = None
+            self.resolved_ts = time.time()
+
+    def record_failure(self, exc=None, text="", status=0):
+        """本候选失败或调用链终结：连败 +1；到阈值置 ok=False。
+        exc.resolved_ip（glm_chat 主机校验拒绝时附带）只在 api_host_blocked
+        类别下进快照。"""
+        cat = _model_fail_category(exc=exc, text=text, status=status)
+        err = str(text or (repr(exc) if exc is not None else ""))[:200]
+        ip = getattr(exc, "resolved_ip", None) if cat == "api_host_blocked" else None
+        with self.lock:
+            self.fail_streak += 1
+            now = time.time()
+            self.last_fail_ts = now
+            if self.first_fail_ts is None:
+                self.first_fail_ts = now
+            self.last_error = err
+            self.category = cat
+            self.resolved_ip = str(ip) if ip else None
+            if self.fail_streak >= self.FAIL_STREAK_BAD:
+                self.ok = False
+
+    def snapshot(self):
+        with self.lock:
+            return {
+                "ok": self.ok,
+                "fail_streak": self.fail_streak,
+                "first_fail_ts": self.first_fail_ts,
+                "last_fail_ts": self.last_fail_ts,
+                "last_error": self.last_error,
+                "category": self.category,
+                "resolved_ip": self.resolved_ip,
+                "resolved_ts": self.resolved_ts,
+            }
+
+
+MH = ModelHealth()
+
+# 本线程最近一次成功模型调用的冷却键（kid:model）。AGENT_DONE 日志附 key=
+# 时读它——多 worker 并发时各线程各记各的，读到的一定是本线程真正走的那条
+# （RT.current_entry 是全局最新，并发下可能已被别的消息改写）。
+_MH_TLS = threading.local()
 
 
 def out(line):
@@ -830,6 +945,15 @@ def _api_conn(hostname, port, scheme, timeout):
     return http.client.HTTPConnection(hostname, port, timeout=timeout)
 
 
+# 主机校验拒绝时的可操作提示（2026-11-29 故障：代理 TUN 模式把模型服务域名
+# 解析成假 IP，旧报错只有一句「API 主机被拒绝」，没人看得懂是代理的问题）。
+# 注意：「API 主机被拒绝」字样是健康度分类（_model_fail_category）的判定
+# 锚点，改文案时别删。
+_ADDR_KIND_TXT = {"loopback": "环回地址", "private": "私网地址", "reserved": "保留地址",
+                  "link_local": "链路本地地址", "multicast": "组播地址",
+                  "unspecified": "未指定地址"}
+
+
 def glm_chat(model, messages, timeout=40, extra_body=None, key=None):
     """调用 OpenAI 兼容接口，返回 (status, data)。
 
@@ -852,7 +976,20 @@ def glm_chat(model, messages, timeout=40, extra_body=None, key=None):
     scheme = u.scheme or "https"
     if scheme not in ("http", "https") or not u.hostname:
         raise RuntimeError("API 端点非法：%s" % base)
-    if not C.safe_api_host(u.hostname):
+    ok, reason, rip, rerr = C.api_host_check(u.hostname)
+    if not ok:
+        if reason == "dns_failed":
+            raise RuntimeError(
+                "API 主机被拒绝：模型服务的域名 %s 解析失败（%s）。检查网络或 DNS。"
+                % (u.hostname, rerr))
+        if reason in _ADDR_KIND_TXT:
+            e = RuntimeError(
+                "API 主机被拒绝：模型服务的域名 %s 被解析到了非公网地址 %s（%s），"
+                "已拒绝请求。多半是代理软件开了 TUN 模式（假 IP）：关掉 TUN 模式，"
+                "或把模型服务的域名加进代理的 fake-ip 过滤名单。"
+                % (u.hostname, rip, _ADDR_KIND_TXT[reason]))
+            e.resolved_ip = rip  # 健康度快照的 resolved_ip（仅此类别带）
+            raise e
         raise RuntimeError("API 主机被拒绝（禁止内网/环回地址）：%s" % u.hostname)
     port = u.port or (443 if scheme == "https" else 80)
     # base 可能带路径前缀（opencode: /inference/go；自定义: /v1 反代）——
@@ -1026,6 +1163,7 @@ def call_glm_with_fallback(messages, text_ctx="", budget_sec=None, route="reply"
         if time.time() - _t0 > budget_sec:
             out("AGENT_BUDGET_OUT tried=%s elapsed=%.0fs（服务端不稳，本条放弃）"
                 % ("/".join(tried)[:120], time.time() - _t0))
+            MH.record_failure(text="模型链预算耗尽（%ds）" % budget_sec)
             raise RuntimeError("模型链预算耗尽（%ds）" % budget_sec)
         ck = "%s:%s" % (kid, model)
         if ck != RT.pinned and RT.cooldowns.get(ck, 0) > now:
@@ -1069,8 +1207,15 @@ def call_glm_with_fallback(messages, text_ctx="", budget_sec=None, route="reply"
             RT.cooldown(ck)
             tried.append("%s@%s" % (model, kid))
             out("AGENT_MODEL_FAIL model=%s key=%s net=%r" % (model, kid, e))
+            MH.record_failure(exc=e)
             _pin_check_release(ck)
             continue
+        except RuntimeError as e:
+            # glm_chat 的端点校验类错误（API 主机被拒绝/API 端点非法）不在上面
+            # 的异常家族里、直接穿出去——穿出行为不变，只补记一次健康度账：
+            # 2026-11-29 故障里这类错误成片出现，链上其它出口全都不知情
+            MH.record_failure(exc=e)
+            raise
         if status == 200:
             try:
                 _ch0 = (data.get("choices") or [{}])[0] or {}
@@ -1080,6 +1225,7 @@ def call_glm_with_fallback(messages, text_ctx="", budget_sec=None, route="reply"
             except (KeyError, IndexError, TypeError, AttributeError):
                 RT.cooldown(ck)
                 tried.append("%s@%s" % (model, kid))
+                MH.record_failure(text="HTTP 200 但响应缺 choices/正文结构")
                 _pin_check_release(ck)
                 continue
             if not text.strip():
@@ -1089,6 +1235,8 @@ def call_glm_with_fallback(messages, text_ctx="", budget_sec=None, route="reply"
                 # 「模型选择不说话」，或被回退成思考内容）
                 out("AGENT_MODEL_EMPTY model=%s key=%s finish=%s"
                     % (model, kid, _fin or "-"))
+                MH.record_failure(
+                    text="模型返回了空正文（finish=%s）" % (_fin or "-"))
                 RT.cooldown(ck, 15)
                 tried.append("%s@%s" % (model, kid))
                 _pin_check_release(ck)
@@ -1097,17 +1245,22 @@ def call_glm_with_fallback(messages, text_ctx="", budget_sec=None, route="reply"
                 # 正文被输出预算截断：照常返回，但留痕（尾部标记行可能已丢失）
                 out("AGENT_MODEL_TRUNCATED model=%s key=%s len=%d"
                     % (model, kid, len(text)))
-            RT.set_current(model)
+            _MH_TLS.last_ck = ck
+            RT.set_current(model, kid)
+            MH.record_success()
             log_usage(model, data.get("usage") or {}, kid, route)
             return model, text
         detail = str(data.get("error", {}).get("message", ""))[:80]
         cool = _cooldown_sec(detail)
         out("AGENT_MODEL_FAIL model=%s key=%s http=%d cool=%ds %s"
             % (model, kid, status, cool, detail))
+        MH.record_failure(status=status, text=detail)
         RT.cooldown(ck, cool)
         tried.append("%s@%s" % (model, kid))
         _pin_check_release(ck)
-    raise RuntimeError("模型链全部不可用（冷却中）: %s" % ", ".join(tried))
+    _final_err = "模型链全部不可用（冷却中）: %s" % ", ".join(tried)
+    MH.record_failure(text=_final_err)
+    raise RuntimeError(_final_err)
 
 
 def memory_snippets(scope, cid, limit=12):
@@ -6952,7 +7105,7 @@ def call_vision(messages_text, image_urls, daemon=None):
             continue
         _text = _vision_text(status, data)
         if _text is not None:
-            RT.set_current(m)
+            RT.set_current(m, kid)
             log_usage(m, (data.get("usage") if isinstance(data, dict) else {}) or {},
                       kid, route="caption")
             _VISION_OK_MODELS.add(m)
@@ -8660,6 +8813,8 @@ def process(daemon, msg):
     _log_context_dump(msg, messages, active_p=active_persona)
     reply = None
     model = None
+    # 本次回复真正走的那条候选（冷却键 kid:model，AGENT_DONE 日志附 key= 用）
+    _reply_ck = None
     # 视觉分支：开关开启 + 消息带图 + 已配视觉模型；失败降级文本链
     # 看图模式 vision_mode：all=触发即看图（不掷点）；all_prob=掷中概率才
     # 走到同步识图（骰子已在前面掷过）；ask=仅 @/回复机器人才识
@@ -8839,6 +8994,7 @@ def process(daemon, msg):
             # v2：主调用 + 策略层（结构化输出、直接对话必回）都在里面
             try:
                 model, reply = _generate_reply_v2(daemon, msg, messages, gate=_gate_note)
+                _reply_ck = getattr(_MH_TLS, "last_ck", None)
             except Exception as e:
                 last_err = e
         else:
@@ -8846,6 +9002,7 @@ def process(daemon, msg):
                 try:
                     model, reply = call_glm_with_fallback(
                         messages, str(msg.get("text", "")), route="reply")
+                    _reply_ck = getattr(_MH_TLS, "last_ck", None)
                     break
                 except Exception as e:
                     last_err = e
@@ -9172,9 +9329,10 @@ def process(daemon, msg):
     if reply_v2_on() and not texts and _react_ids and not stickers:
         daemon.ack([msg["id"]])
         RT.count_processed()
-        out("AGENT_DONE msg_id=%s chat=%s/%s from=%s rt=%.1fs model=%s reaction-only%s"
+        out("AGENT_DONE msg_id=%s chat=%s/%s from=%s rt=%.1fs model=%s key=%s reaction-only%s"
             % (msg["id"], msg["chat_type"], msg["chat_id"], msg["sender_id"],
-               time.time() - t0, model, "" if _react_sent else " (表情未发出，本条不回)"))
+               time.time() - t0, model, str(_reply_ck or "-").split(":")[0],
+               "" if _react_sent else " (表情未发出，本条不回)"))
         return
     # 复读守卫：剔除与最近发言重复的段落；全重复时带"别复读"指令重试一次——
     # 主题守卫（n-gram 重叠）对正常话题延续有误杀，宁可重试也不能无视对方（不回最伤真人感）
@@ -9268,9 +9426,10 @@ def process(daemon, msg):
         out("AGENT_ERROR msg_id=%s send_failed=%r" % (msg["id"], e))
     daemon.ack([msg["id"]])
     RT.count_processed()
-    out("AGENT_DONE msg_id=%s chat=%s/%s from=%s rt=%.1fs model=%s %s"
+    out("AGENT_DONE msg_id=%s chat=%s/%s from=%s rt=%.1fs model=%s key=%s %s"
         % (msg["id"], msg["chat_type"], msg["chat_id"], msg["sender_id"],
-           time.time() - t0, model, " ".join(sent_desc) or "no_reply"))
+           time.time() - t0, model, str(_reply_ck or "-").split(":")[0],
+           " ".join(sent_desc) or "no_reply"))
     with RT.lock:
         RT.processed_since_evolve += 1
         due = RT.processed_since_evolve >= _EVOLVE_EVERY
@@ -9332,6 +9491,9 @@ class AdminHandler(BaseHTTPRequestHandler):
         if u.path == "/admin/status":
             snap = RT.snapshot()
             snap["ready"] = any_key_usable()
+            # 模型调用健康度（连续失败≥3 次→ok=False）：首页告警卡与看门狗
+            # 「调不到模型」提醒读它；不含任何密钥
+            snap["health"] = MH.snapshot()
             # 识图能不能用、现在用谁、速写的成绩：管理台「识图状态」用
             try:
                 snap["vision"] = vision_status()

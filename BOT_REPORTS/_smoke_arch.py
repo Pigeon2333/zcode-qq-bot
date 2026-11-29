@@ -583,7 +583,7 @@ with patched(A, log_usage=lambda *x, **k: None, _log_context_dump=lambda *x, **k
     class _RT(object):
         cooldowns = {}
 
-        def set_current(self, m):
+        def set_current(self, m, kid=None):
             pass
 
         def cooldown(self, k, s=None):
@@ -668,7 +668,7 @@ with patched(A, log_usage=lambda *x, **k: None, _log_context_dump=lambda *x, **k
     class _RT2(object):
         cooldowns = {}
 
-        def set_current(self, m):
+        def set_current(self, m, kid=None):
             cool_log["current"] = m
 
 
@@ -1608,7 +1608,7 @@ with patched(A, log_usage=lambda *x, **k: None, _log_context_dump=lambda *x, **k
             def cooldown(self, ck, seconds=None):
                 self.cooldowns[ck] = time.time() + (seconds if seconds is not None else 300)
 
-            def set_current(self, m):
+            def set_current(self, m, kid=None):
                 self.current_model = m
         return _R()
 

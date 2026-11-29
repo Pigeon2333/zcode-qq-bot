@@ -96,7 +96,7 @@ class _RTFake(object):
     def cooldown(self, k, sec=0):
         self.cooldowns[k] = time.time() + max(0, sec)
 
-    def set_current(self, m):
+    def set_current(self, m, kid=None):
         self.current = m
 
 
