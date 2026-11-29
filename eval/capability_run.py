@@ -97,6 +97,10 @@
   python eval/capability_run.py --tag full
   python eval/capability_run.py --limit 2 --tag probe_a --only in
   python eval/capability_run.py --smoke --tag smoke --out-dir <临时目录>
+  python eval/capability_run.py --tag lazy_probe --switch tool_doc_lazy=true --only cin05,cin26
+      （--switch 键=值 可重复：把键值叠到基础 reply_config 上，值写
+        true / false 时按布尔，用来跑某个开关开着/关着的全量；不传时行为
+        不变。场景自己的 switches 仍叠在它上面。）
 """
 import argparse
 import functools
@@ -134,6 +138,20 @@ BASE_REPLY_CFG = {
     # draw_enabled 不写：生产默认开（feature_enabled 缺省 True），旧画图路径
     # 与 draw 工具两条都放行，判定里两条都算过
 }
+
+# --switch 键=值（可重复）：把键值叠到基础 reply_config 上（值写 true/false
+# 时按布尔），用来跑某个开关开着/关着的全量；不传时是空 dict、行为不变。
+# 场景自己的 switches 仍叠在它上面（更具体的一方在后）。
+CLI_SWITCHES = {}
+
+
+def parse_switch(kv):
+    """解析一个 键=值；值写 true/false（不分大小写）按布尔，其余原样存字符串。"""
+    k, sep, v = kv.partition("=")
+    if not sep or not k.strip():
+        raise SystemExit("--switch 应写成 键=值：%s" % kv)
+    return k.strip(), {"true": True, "false": False}.get(v.strip().lower(),
+                                                         v.strip())
 
 # 假历史（全部合成，供 build_messages 与 chat_search 用）
 FAKE_TS = 1798000000
@@ -253,14 +271,15 @@ def write_base_configs(iso_dir):
     rc = os.path.join(iso_dir, "reply_config.json")
     wl = os.path.join(iso_dir, "group_whitelist.json")
     _write_cfg(ap, dict(BASE_APP_CFG))
-    _write_cfg(rc, dict(BASE_REPLY_CFG))
+    _write_cfg(rc, dict(BASE_REPLY_CFG, **CLI_SWITCHES))
     _write_cfg(wl, {"enabled": True, "allow_all": False, "groups": list(WL_GROUPS)})
     return {"app": ap, "reply": rc, "whitelist": wl}
 
 
 def apply_scenario_configs(cfg_paths, row):
-    """按场景开关重写两份配置；_mcp 键控制 mcp.json 的有无。"""
-    rc = dict(BASE_REPLY_CFG)
+    """按场景开关重写两份配置；_mcp 键控制 mcp.json 的有无。
+    reply_config 的叠放顺序：基础配置 ← --switch 叠加 ← 场景 switches。"""
+    rc = dict(BASE_REPLY_CFG, **CLI_SWITCHES)
     rc.update(row.get("switches") or {})
     _write_cfg(cfg_paths["reply"], rc)
     app = dict(BASE_APP_CFG)
@@ -369,6 +388,7 @@ def build_tool_stubs():
         "group_files_fn": _stub_group_files,
         "group_file_url_fn": _stub_group_file_url,
         "group_files_enabled_fn": A._group_files_tool_enabled,
+        "tool_help_fn": A._tool_help_tool,           # 真实过滤 + 真实登记表（只读）
     }
     missing = [n for n in names if n not in stubs]
     if missing:
@@ -1266,10 +1286,20 @@ def main(argv=None):
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--smoke", action="store_true",
                     help="离线模式：不读生产数据目录、不调真实模型")
+    ap.add_argument("--switch", action="append", default=[],
+                    help="临时叠到基础 reply_config 上的一个键值，可重复，"
+                         "如 --switch tool_doc_lazy=true；值写 true/false 时"
+                         "按布尔；只影响本次评测，不写任何配置文件")
     ap.add_argument("--out-dir", default=str(EC.RUNS_DIR))
     ap.add_argument("--prod-data", default="",
                     help="生产数据目录（缺省 ~/.zcode-qq-bot；只读模型链与路由表）")
     a = ap.parse_args(argv)
+    for _kv in a.switch:
+        _k, _v = parse_switch(_kv)
+        CLI_SWITCHES[_k] = _v
+    if CLI_SWITCHES:
+        print("开关叠加（仅本次评测，基础配置之上、场景 switches 之下）：%s"
+              % json.dumps(CLI_SWITCHES, ensure_ascii=False))
 
     iso = tempfile.mkdtemp(prefix="qqbot_capability_iso_")
     os.environ["QQBOT_DATA_DIR"] = iso

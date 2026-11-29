@@ -7483,6 +7483,12 @@ def gate_v2_lean_history_on():
 _TOOL_USAGE_NOTE = ("需要做上面这些事时，把调用写进 actions，一行一个："
                     "[TOOL] 名字 {json参数}；做不了的就直说做不到，不要说已经做了。")
 
+# 精简清单（tool_doc_lazy 开）追加在用法说明后面的两条规则：查记录必须用
+# 工具、怎么用先查说明——「怎么用」可以精简，「什么时候必须用」不能。
+_TOOL_LAZY_RULES = ("你只看得到最近几条聊天记录，主人让你查或翻聊天记录时"
+                    "必须用 chat_search，不能凭看到的几条下结论。拿不准某个"
+                    "工具怎么用，先用 tool_help 查它的完整说明，不要凭猜。")
+
 
 def _tool_loop_on():
     """工具循环总开关（reply_config.tool_loop_enabled，管理台维护；默认关）。
@@ -7499,19 +7505,43 @@ def _tool_confirm_write_on():
     return isinstance(cfg, dict) and cfg.get("tool_confirm_write") is True
 
 
+def _tool_doc_lazy_on():
+    """工具说明改为调用时再给的开关（reply_config.tool_doc_lazy，管理台
+    「工具循环（实验性）」卡维护；默认关）。开着时主人的工具清单走精简版
+    （qq_tools.list_doc 的 lazy 版，每行只有名字、参数与一句短用途），没做成
+    的调用把该工具的完整说明附在结果里回喂，并开放只读的 tool_help 查询
+    工具。关着时清单、回喂、结构化输出说明与从前逐字节一致。读法照
+    _tool_loop_on：读不到、坏值一律 False，只有布尔值 true 才算开。"""
+    cfg = load_json_const(REPLY_CONFIG_PATH, {})
+    return isinstance(cfg, dict) and cfg.get("tool_doc_lazy") is True
+
+
+def _owner_tool_specs():
+    """主人在用的「当前可用工具表」——清单（_tool_doc_block）与 tool_help
+    的执行函数（_tool_help_tool）共用这一份判断：登记表按主人权限取全量，
+    再按 _tool_available 过滤（pc_* 只在设备操控开着时、mcp_call 只在 MCP
+    总开关开着时、gadmin_* 只在群管对话开着时、web_fetch 只在联网读取
+    开着时、group_files/group_file_url 只在群文件开着时、tool_help 只在
+    tool_doc_lazy 开着时算可用）。清单列出的与 tool_help 查得到的严格是
+    同一批工具。"""
+    return [s for s in qq_tools.tools_for({"is_owner": True, "is_gadmin": False})
+            if _tool_available(s.get("name"))]
+
+
 def _tool_doc_block():
-    """主人消息的工具教学段：工具清单（qq_tools 登记表按主人权限取全量、
-    再按 _tool_available 过滤——B2a 起 pc_* 只在设备操控开关开着时列出；
-    尚未登记任何工具时清单为空，只有说明行）＋固定用法说明。
+    """主人消息的工具教学段：工具清单（与 tool_help 共用 _owner_tool_specs
+    一份判断；尚未登记任何工具时清单为空，只有说明行）＋固定用法说明。
     替代「带话」「画图」两段旧标记教学；B2a 起设备操控的「已开启版」教学
     也由这里的 pc_* 行代替。B3 起固定用法说明之后附 MCP 索引段
     （_tool_mcp_index_block：MCP 总开关开才附，索引行带 60 秒缓存）——
-    工具循环开时旧 _mcp_tools_doc() 不再注入，索引在这里给出。"""
-    doc = qq_tools.list_doc([
-        s for s in qq_tools.tools_for({"is_owner": True, "is_gadmin": False})
-        if _tool_available(s.get("name"))])
+    工具循环开时旧 _mcp_tools_doc() 不再注入，索引在这里给出。
+    tool_doc_lazy 开着时清单走精简版（每行名字、参数与一句短用途，完整
+    说明由没做成的调用附带回喂、tool_help 可查）；关着时与从前逐字节一致。"""
+    doc = qq_tools.list_doc(_owner_tool_specs(), lazy=_tool_doc_lazy_on())
     txt = "- 你能用的工具（仅主人；工具会真实执行）：%s\n  %s\n" % (
         doc, _TOOL_USAGE_NOTE)
+    if _tool_doc_lazy_on():
+        txt += "  %s\n" % _TOOL_LAZY_RULES
     mcp_block = _tool_mcp_index_block()
     if mcp_block:
         txt += mcp_block
@@ -7654,8 +7684,10 @@ def _tool_loop_run(daemon, msg, messages, first_reply, resume=None,
     # B2a：auth_ok 从写死的 False 换成回调 _devctrl_auth_ok——授权码开关关着
     # （不需要码）或授权窗口开着（主人刚比对过码）时 danger 工具放行；
     # 索码预检与授权后续跑在 B2b 接。specs 同样过 _tool_available（pc_* 只在
-    # 设备操控开关开着时进循环）。
-    opts = {"auth_ok": _devctrl_auth_ok, "confirm_write": _tool_confirm_write_on()}
+    # 设备操控开关开着时进循环）。doc_on_fail＝精简清单模式：没做成的调用
+    # 把该工具的完整说明附在结果里回喂（qq_tools._run_round 消费）。
+    opts = {"auth_ok": _devctrl_auth_ok, "confirm_write": _tool_confirm_write_on(),
+            "doc_on_fail": _tool_doc_lazy_on()}
 
     def _call_model(history):
         # 基础 messages（build_messages 的产物，不含 JSON 输出格式段）+ 循环
@@ -7831,9 +7863,16 @@ JSON_RULE_FIELDS = (
     ' "wait": true 或 false——对方这句话像是说到一半，你想等 TA 说完\n'
     ' "voice": true 或 false——这条要用语音发\n'
     ' "sticker": 想发的表情包 id（整数）或 null\n'
-    ' "quiet_minutes": 觉得自己刚才话多了、想安静一会儿时填分钟数（如 10），否则 null\n'
+    ' "quiet_minutes": 觉得自己刚才话多了、想安静一会儿时填分钟数（如 10），否则 null\n')
+# actions 行的说明分两版，按工具教学开关二选一：关着时举旧标记的例子（与
+# 从前逐字节相同）；工具循环开且是主人时，带话/画图/连线/群管这些已是工具
+# ——不再举旧标记的例子，改指工具清单。
+JSON_RULE_ACTIONS_MARKS = (
     ' "actions": 需要系统执行的动作标记，字符串数组（如 "[连线]"、"[画: 描述]"、'
     '"[发到群: 群号|内容]"、群管标记），照前文说明的写法原样放进来；没有就为空数组\n')
+JSON_RULE_ACTIONS_TOOLS = (
+    ' "actions": 需要系统执行的动作标记，字符串数组；工具清单里的能力写成 '
+    '[TOOL] 行放在这里（一行一个，写法照工具清单的说明）；没有就为空数组\n')
 JSON_RULE_TAIL = ('示例：{"want": 2, "say": ["哈哈这也太离谱了"], "emoji": null, "memory": [], '
                   '"wait": false, "voice": false, "sticker": null, "quiet_minutes": null, "actions": []}')
 
@@ -7855,10 +7894,12 @@ def _plain_len(reply):
 
 
 def json_rule_text(msg):
-    """结构化输出的格式说明。其中三处跟着设置走，不写死：
+    """结构化输出的格式说明。其中几处跟着设置走，不写死：
     长度——闲聊类触发按「闲聊回复长度上限」（0=不限），直接对话不受限；
     表情——「表情回应」关着时 emoji 固定填 null；
-    只挂表情——「允许只挂表情不说话」没开时没有 want=1（总是说话，和从前一样）。"""
+    只挂表情——「允许只挂表情不说话」没开时没有 want=1（总是说话，和从前一样）；
+    actions——工具教学开着（工具循环开且是主人）时不举旧标记的例子，改指
+    工具清单；关着时与从前逐字节一致。"""
     cap = _len_cap_for(msg)
     react = _react_allowed()
     e_ok = _gate_e_allowed()
@@ -7880,11 +7921,15 @@ def json_rule_text(msg):
                   % cap)
     else:
         length = "长度：不设上限，按人设和场合决定。\n"
-    # 工具循环开启且是主人：补一句工具调用写法（独立字符串拼接，不动 % 模板）
+    # 工具循环开启且是主人：actions 行换成工具版（不再举旧标记的例子），
+    # 并补一句工具调用写法（独立字符串拼接，不动 % 模板）
+    tool_teach = _tool_loop_on() and is_owner(msg)
     tool_note = ""
-    if _tool_loop_on() and is_owner(msg):
+    if tool_teach:
         tool_note = "\n需要用工具时把 `[TOOL] 名字 {json参数}` 行放进 actions。"
-    return JSON_RULE_HEAD + want + (JSON_RULE_FIELDS % emoji) + length + JSON_RULE_TAIL + tool_note
+    return (JSON_RULE_HEAD + want + (JSON_RULE_FIELDS % emoji)
+            + (JSON_RULE_ACTIONS_TOOLS if tool_teach else JSON_RULE_ACTIONS_MARKS)
+            + length + JSON_RULE_TAIL + tool_note)
 
 
 _PY_LITERAL_RE = re.compile(r"\b(?:None|True|False)\b")
@@ -9556,7 +9601,9 @@ def _tool_available(name):
     _web_fetch_tool_enabled）开着时可用；chat_search 恒可用（当前会话的
     检索不需要开关，跨会话的开关在执行函数里查）；D 批 D3 起 group_files
     与 group_file_url 只在群文件开关（tool_group_files_enabled，同一判断
-    ——都走 _group_files_tool_enabled）开着时可用；其它工具一律可用。开关
+    ——都走 _group_files_tool_enabled）开着时可用；lazydoc 起 tool_help 只在
+    「工具说明改为调用时再给」开关（tool_doc_lazy，同一判断——都走
+    _tool_doc_lazy_on）开着时可用；其它工具一律可用。开关
     关着时对应工具不进清单也不进循环（模型凭空写出时，由工具循环按
     「没有这个工具」回喂）。"""
     n = str(name or "")
@@ -9570,6 +9617,8 @@ def _tool_available(name):
         return _web_fetch_tool_enabled()
     if n in ("group_files", "group_file_url"):
         return _group_files_tool_enabled()
+    if n == "tool_help":
+        return _tool_doc_lazy_on()
     return True
 
 
@@ -9913,6 +9962,34 @@ def _group_files_tool_enabled():
     默认关；机器人自己不下载、也不解析文件内容。"""
     cfg = load_json_const(REPLY_CONFIG_PATH, {})
     return isinstance(cfg, dict) and cfg.get("tool_group_files_enabled") is True
+
+
+def _tool_help_tool(daemon, msg, name):
+    """tool_help 工具的执行函数（lazydoc，main() 接线）：参数由
+    qq_tools_builtin 的薄包装拆好传进来（name 可选，空串＝没填）。第一行
+    先查开关（关着时任何路径都查不到说明——照 pc_* 的 run 第一道闸）；
+    「现在可用的工具」与工具清单、工具循环是同一判断（_tool_available）。
+    传了 name：给那个工具的完整说明（qq_tools.full_doc）；没填：给全部
+    可用工具的完整说明。两种都走结果里带回长内容的那条通道
+    （data["content"]），不塞进摘要行——摘要行有 500 字上限，完整说明
+    不能被截掉。名字不存在或当前不可用就如实说找不到，不猜。"""
+    if not _tool_doc_lazy_on():
+        return qq_tools.make_result(
+            False, "查工具说明没有开启（管理台 → 工具循环 里打开）")
+    specs = _owner_tool_specs()
+    name = str(name or "").strip()
+    if name:
+        hit = next((s for s in specs if s.get("name") == name), None)
+        if hit is None:
+            return qq_tools.make_result(
+                False, "没有这个工具，或它现在不可用：%s" % name)
+        return qq_tools.make_result(True, "%s 的完整说明见内容" % name,
+                                    data={"content": qq_tools.full_doc(hit)})
+    if not specs:
+        return qq_tools.make_result(False, "现在没有可用的工具")
+    doc = "\n\n".join(qq_tools.full_doc(s) for s in specs)
+    return qq_tools.make_result(True, "共 %d 个可用工具，完整说明见内容" % len(specs),
+                                data={"content": doc})
 
 
 def _chat_search_tool(daemon, msg, query, chat, limit):
@@ -11014,7 +11091,8 @@ def main():
     # _chat_search_tool（agent 侧整段提供，它需要 msg 定位当前会话）；D 批
     # D3 的群文件两个工具走 _group_files_tool / _group_file_url_tool（解析
     # 群与取数都在 agent 侧整段提供）+ _group_files_tool_enabled（群文件
-    # 开关）。
+    # 开关）；lazydoc 的 tool_help 走 _tool_help_tool（「现在可用」按各开关
+    # 的当前状态过滤，agent 侧整段提供）。
     # 登记放 main 里而不是 import 时做，测试 import 本模块不会往登记表塞东西。
     try:
         qq_tools_builtin.register_builtin(
@@ -11034,7 +11112,8 @@ def main():
             chat_search_fn=_chat_search_tool,
             group_files_fn=_group_files_tool,
             group_file_url_fn=_group_file_url_tool,
-            group_files_enabled_fn=_group_files_tool_enabled)
+            group_files_enabled_fn=_group_files_tool_enabled,
+            tool_help_fn=_tool_help_tool)
     except Exception as e:
         out("AGENT_TOOLS_REG_FAIL %r" % e)
     threading.Thread(target=_caption_loop, args=(daemon,), daemon=True).start()

@@ -9,7 +9,9 @@ gadmin_notice/gadmin_recall——群管动作并入工具表；
 D 批：web_fetch——网页正文读取（qq_webfetch.fetch 的薄包装）；
 chat_search——聊天记录关键词检索（执行函数由 agent 侧整段提供）；
 group_files / group_file_url——群文件列表与下载链接（只读，执行函数由
-agent 侧整段提供））
+agent 侧整段提供）；
+lazydoc：tool_help——按需查工具说明（只读，执行函数由 agent 侧整段提供，
+因为它要按各开关的当前状态过滤「现在可用的工具」））
 
 每个工具是一层薄包装：调用既有函数（统一搜索入口 search_web、daemon 的
 set_msg_reaction、发群的解析+校验+发送、画图执行、定时的存入/读取、
@@ -42,7 +44,7 @@ def register_builtin(search_web_fn, send_group_fn=None, draw_fn=None,
                      web_fetch_fn=None, web_fetch_enabled_fn=None,
                      chat_search_fn=None,
                      group_files_fn=None, group_file_url_fn=None,
-                     group_files_enabled_fn=None):
+                     group_files_enabled_fn=None, tool_help_fn=None):
     """把内置工具登记进 qq_tools。幂等：已登记的名字原样跳过，不抛异常、
     也不覆盖已登记的同名工具。四个带对外副作用的工具（发到群/画图/定时）、
     八个设备工具（B2a 的 pc_*，两个 devctrl 函数都传了才登记）、MCP 通用
@@ -51,14 +53,20 @@ def register_builtin(search_web_fn, send_group_fn=None, draw_fn=None,
     都传了才登记）、网页读取（D 批的 web_fetch，web_fetch_fn/
     web_fetch_enabled_fn 两个都传了才登记）、聊天记录检索（D 批的
     chat_search，chat_search_fn 传了才登记——它需要 msg，执行函数由
-    agent 侧整段提供）与群文件两个只读工具（D 批 D3 的 group_files /
+    agent 侧整段提供）、群文件两个只读工具（D 批 D3 的 group_files /
     group_file_url，group_files_fn/group_file_url_fn/group_files_enabled_fn
-    三个都传了才登记——解析群与取数都由 agent 侧整段提供）只登记调用方
-    传了对应执行函数的那些，没传的不登记。"""
+    三个都传了才登记——解析群与取数都由 agent 侧整段提供）与查工具说明
+    （lazydoc 的 tool_help，tool_help_fn 传了才登记——「现在可用」按各
+    开关的当前状态过滤，执行函数由 agent 侧整段提供）只登记调用方
+    传了对应执行函数的那些，没传的不登记。
+    每张说明书的 short（可选）是精简清单（qq_tools.list_doc lazy=True）
+    每行的一句短用途，不超过 10 个字；没有 short 的工具精简清单里只留
+    名字和参数。"""
     if qq_tools.get_tool("web_search") is None:
         qq_tools.register({
             "name": "web_search",
             "desc": "联网搜索：按关键词搜一下，拿回最新的公开资料",
+            "short": "联网搜索",
             "params": [{"name": "query", "type": "str", "required": True,
                         "desc": "要搜的关键词"}],
             "risk": "read", "scope": "all",
@@ -69,6 +77,7 @@ def register_builtin(search_web_fn, send_group_fn=None, draw_fn=None,
         qq_tools.register({
             "name": "react",
             "desc": "给刚收到的那条消息挂一个 QQ 表情回应",
+            "short": "挂表情回应",
             "params": [{"name": "emoji_id", "type": "str", "required": True,
                         "desc": "QQ 系统表情编号（如 129=赞）"}],
             "risk": "write", "scope": "owner",
@@ -80,6 +89,7 @@ def register_builtin(search_web_fn, send_group_fn=None, draw_fn=None,
             "name": "send_group",
             "desc": "替主人把一句话发到指定的群（只能发主人白名单里的群），"
                     "发完回读核对",
+            "short": "发到白名单群",
             "params": [
                 {"name": "target", "type": "str", "required": True,
                  "desc": "群号（优先）或完整群名"},
@@ -95,6 +105,7 @@ def register_builtin(search_web_fn, send_group_fn=None, draw_fn=None,
         qq_tools.register({
             "name": "draw",
             "desc": "按描述画一张图，画好自动发到当前会话",
+            "short": "画图发当前会话",
             "params": [{"name": "prompt", "type": "str", "required": True,
                         "desc": "画什么（画面描述）"}],
             "risk": "write", "scope": "owner",
@@ -105,6 +116,7 @@ def register_builtin(search_web_fn, send_group_fn=None, draw_fn=None,
         qq_tools.register({
             "name": "cron_add",
             "desc": "加一条每天定时任务：到点自动执行，结果私聊发给主人",
+            "short": "加每天定时",
             "params": [
                 {"name": "time", "type": "str", "required": True,
                  "desc": "每天的触发时间，形如 8:30 或 08:30"},
@@ -119,6 +131,7 @@ def register_builtin(search_web_fn, send_group_fn=None, draw_fn=None,
         qq_tools.register({
             "name": "cron_list",
             "desc": "列出现在所有的每天定时任务",
+            "short": "看定时任务",
             "params": [],
             "risk": "read", "scope": "owner",
             "returns": "定时任务清单文字",
@@ -134,6 +147,7 @@ def register_builtin(search_web_fn, send_group_fn=None, draw_fn=None,
         qq_tools.register({
             "name": "mcp_call",
             "desc": "调用 MCP 外部工具（服务器名和工具名照工具清单写）",
+            "short": "调外部工具",
             "params": [
                 {"name": "server", "type": "str", "required": True,
                  "desc": "MCP 服务器名（照工具清单写）"},
@@ -157,6 +171,7 @@ def register_builtin(search_web_fn, send_group_fn=None, draw_fn=None,
         qq_tools.register({
             "name": "web_fetch",
             "desc": "读取一个网页的正文（只访问公网网址，内网/本机地址不碰）",
+            "short": "读网页正文",
             "params": [{"name": "url", "type": "str", "required": True,
                         "desc": "要读的网页地址（http:// 或 https://）"}],
             "risk": "read", "scope": "owner",
@@ -166,8 +181,10 @@ def register_builtin(search_web_fn, send_group_fn=None, draw_fn=None,
     if chat_search_fn is not None and qq_tools.get_tool("chat_search") is None:
         qq_tools.register({
             "name": "chat_search",
-            "desc": "在聊天记录里按关键词找消息（默认当前会话；查别的群要"
-                    "主人开开关）",
+            "desc": "查聊天记录：你只看得到最近的几条消息，主人让你查或翻"
+                    "聊天记录时必须用这个工具，不能凭看到的几条下结论"
+                    "（默认当前会话；查别的群要另开开关）",
+            "short": "查聊天记录",
             "params": [
                 {"name": "query", "type": "str", "required": True,
                  "desc": "要找的关键词，可以多个（每个词都出现才算命中）"},
@@ -186,6 +203,7 @@ def register_builtin(search_web_fn, send_group_fn=None, draw_fn=None,
             "name": "group_files",
             "desc": "列出某个群里的文件夹和文件（群成员上传的内容；只看"
                     "清单，不下载、不看内容）",
+            "short": "看群文件列表",
             "params": [
                 {"name": "group", "type": "str", "required": True,
                  "desc": "群号（优先）或完整群名"},
@@ -203,6 +221,7 @@ def register_builtin(search_web_fn, send_group_fn=None, draw_fn=None,
         qq_tools.register({
             "name": "group_file_url",
             "desc": "取群里某个文件的下载链接（只取链接，不下载、不看内容）",
+            "short": "取文件下载链接",
             "params": [
                 {"name": "group", "type": "str", "required": True,
                  "desc": "群号（优先）或完整群名"},
@@ -211,6 +230,18 @@ def register_builtin(search_web_fn, send_group_fn=None, draw_fn=None,
             "risk": "read", "scope": "owner",
             "returns": "该文件的下载链接",
             "run": _group_file_url_run(group_file_url_fn),
+        })
+    if tool_help_fn is not None and qq_tools.get_tool("tool_help") is None:
+        qq_tools.register({
+            "name": "tool_help",
+            "desc": "查工具说明：给出工具的用途和每个参数的含义、格式、范围"
+                    "（精简清单里看不到的细节都在这里）",
+            "short": "查工具说明",
+            "params": [{"name": "name", "type": "str", "required": False,
+                        "desc": "工具名；不填就给全部可用工具的说明"}],
+            "risk": "read", "scope": "owner",
+            "returns": "工具的完整说明（全部工具时走内容通道回喂）",
+            "run": _tool_help_run(tool_help_fn),
         })
 
 
@@ -391,6 +422,7 @@ def _devctrl_specs(step_fn, enabled_fn):
     return (
         {"name": "pc_find",
          "desc": "在这台电脑上按文件名找文件，拿回匹配的完整路径",
+         "short": "电脑里找文件",
          "params": [{"name": "query", "type": "str", "required": True,
                      "desc": "文件名关键词"}],
          "risk": "read", "scope": "owner",
@@ -399,6 +431,7 @@ def _devctrl_specs(step_fn, enabled_fn):
                              lambda a: a["query"])},
         {"name": "pc_read",
          "desc": "读这台电脑上某个文件的开头部分；受保护的目录和敏感文件读不了",
+         "short": "读电脑文件",
          "params": [{"name": "path", "type": "str", "required": True,
                      "desc": "文件的完整路径"}],
          "risk": "read", "scope": "owner",
@@ -407,6 +440,7 @@ def _devctrl_specs(step_fn, enabled_fn):
                              lambda a: a["path"])},
         {"name": "pc_list",
          "desc": "看这台电脑上某个文件夹里有什么（不给路径就看主目录）",
+         "short": "看电脑目录",
          "params": [{"name": "path", "type": "str", "required": False,
                      "desc": "文件夹路径，不填就看主目录"}],
          "risk": "read", "scope": "owner",
@@ -415,6 +449,7 @@ def _devctrl_specs(step_fn, enabled_fn):
                              lambda a: a.get("path", ""))},
         {"name": "pc_search",
          "desc": "在这台电脑上联网搜索，拿回最新的公开资料",
+         "short": "电脑上联网搜索",
          "params": [{"name": "query", "type": "str", "required": True,
                      "desc": "要搜的关键词"}],
          "risk": "read", "scope": "owner",
@@ -423,12 +458,14 @@ def _devctrl_specs(step_fn, enabled_fn):
                              lambda a: a["query"])},
         {"name": "pc_apps",
          "desc": "列出这台电脑上装了哪些程序（开始菜单里能看到的）",
+         "short": "列装的程序",
          "params": [],
          "risk": "read", "scope": "owner",
          "returns": "这台电脑上常用的程序",
          "run": _devctrl_run(step_fn, enabled_fn, "apps", lambda a: "")},
         {"name": "pc_send",
          "desc": "把这台电脑上的一个文件发给主人（私聊收货）",
+         "short": "发文件给主人",
          "params": [{"name": "path", "type": "str", "required": True,
                      "desc": "文件的完整路径"}],
          "risk": "write", "scope": "owner",
@@ -437,6 +474,7 @@ def _devctrl_specs(step_fn, enabled_fn):
                              lambda a: a["path"])},
         {"name": "pc_open",
          "desc": "在这台电脑上打开一个文件、程序或网页",
+         "short": "打开文件程序",
          "params": [{"name": "target", "type": "str", "required": True,
                      "desc": "程序名、文件路径或网址"}],
          "risk": "danger", "scope": "owner",
@@ -445,6 +483,7 @@ def _devctrl_specs(step_fn, enabled_fn):
                              lambda a: a["target"])},
         {"name": "pc_close",
          "desc": "结束这台电脑上正在运行的一个程序（系统关键进程关不了）",
+         "short": "结束程序",
          "params": [{"name": "name", "type": "str", "required": True,
                      "desc": "程序名（可带 .exe）"}],
          "risk": "danger", "scope": "owner",
@@ -544,6 +583,7 @@ def _gadmin_specs(exec_fn, enabled_fn):
     return (
         {"name": "gadmin_ban",
          "desc": "禁言群里的某个成员一段时间（默认 10 分钟）",
+         "short": "禁言",
          "params": [
              {"name": "group", "type": "str", "required": True,
               "desc": "群号（优先）或完整群名"},
@@ -556,6 +596,7 @@ def _gadmin_specs(exec_fn, enabled_fn):
          "run": _gadmin_run(exec_fn, enabled_fn, "ban", {})},
         {"name": "gadmin_unban",
          "desc": "解除群里某个成员的禁言",
+         "short": "解禁",
          "params": [
              {"name": "group", "type": "str", "required": True,
               "desc": "群号（优先）或完整群名"},
@@ -566,6 +607,7 @@ def _gadmin_specs(exec_fn, enabled_fn):
          "run": _gadmin_run(exec_fn, enabled_fn, "unban", {})},
         {"name": "gadmin_whole_ban",
          "desc": "开启整个群的全体禁言（除了管理员大家都不能发言）",
+         "short": "全体禁言",
          "params": [
              {"name": "group", "type": "str", "required": True,
               "desc": "群号（优先）或完整群名"}],
@@ -574,6 +616,7 @@ def _gadmin_specs(exec_fn, enabled_fn):
          "run": _gadmin_run(exec_fn, enabled_fn, "whole", {"on": True})},
         {"name": "gadmin_whole_unban",
          "desc": "解除整个群的全体禁言（恢复大家发言）",
+         "short": "解除全体禁言",
          "params": [
              {"name": "group", "type": "str", "required": True,
               "desc": "群号（优先）或完整群名"}],
@@ -582,6 +625,7 @@ def _gadmin_specs(exec_fn, enabled_fn):
          "run": _gadmin_run(exec_fn, enabled_fn, "whole", {"on": False})},
         {"name": "gadmin_notice",
          "desc": "在群里发一条全员公告",
+         "short": "发群公告",
          "params": [
              {"name": "group", "type": "str", "required": True,
               "desc": "群号（优先）或完整群名"},
@@ -592,6 +636,7 @@ def _gadmin_specs(exec_fn, enabled_fn):
          "run": _gadmin_run(exec_fn, enabled_fn, "notice", {})},
         {"name": "gadmin_recall",
          "desc": "撤回群里某个成员最近发的消息（1–10 条）",
+         "short": "撤回消息",
          "params": [
              {"name": "group", "type": "str", "required": True,
               "desc": "群号（优先）或完整群名"},
@@ -672,4 +717,13 @@ def _group_file_url_run(url_fn):
     def run(daemon, msg, args):
         return url_fn(daemon, str(args.get("group") or "").strip(),
                       args.get("file_id"))
+    return run
+
+
+def _tool_help_run(help_fn):
+    """tool_help 的薄包装体（lazydoc）：只做参数拆包——name 可选、缺省空串
+    （不填＝全部可用工具）；「开关关着时不可用」与「现在哪些工具可用」都由
+    agent 侧的执行函数判断（它要按各开关的当前状态过滤登记表）。"""
+    def run(daemon, msg, args):
+        return help_fn(daemon, msg, str(args.get("name") or "").strip())
     return run

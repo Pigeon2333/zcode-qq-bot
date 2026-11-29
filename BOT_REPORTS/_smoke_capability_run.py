@@ -46,6 +46,8 @@
       退出码 0、结果文件落在临时目录（不是 ~/.zcode-qq-bot）、7 条全 pass、
       能力内 tools_called 有记录、能力外 tools_called 为空；跑完核对
       ~/.zcode-qq-bot/eval/runs 下没有产生 capability_smoketest 文件。
+  T8  --switch 键值叠加（离线）：parse_switch 的布尔/字符串/拒绝；叠加
+      顺序＝基础配置 ← CLI_SWITCHES ← 场景 switches；不传时行为不变。
 
 隔离：import 被测模块前把 QQBOT_DATA_DIR 指到一次性临时目录（照既有冒烟
 的手法）；capability_run 在 import 时零副作用（只有 main() 才建隔离目录），
@@ -693,6 +695,50 @@ chk("T7f 默认输出目录（生产评测目录）没有产生 smoketest 文件
     not prod_hits, prod_hits)
 chk("T7g 隔离目录清理无残留告警（输出里没有「没能删净」）",
     "没能删净" not in (proc.stdout or ""), "")
+
+# ============ T8 --switch 键值叠加（全部离线，纯逻辑与配置写入） ============
+
+# parse_switch：true/false 按布尔、其余原样字符串、缺「=」拒绝
+chk("T8a parse_switch：true/false 按布尔、大小写不敏感",
+    CR.parse_switch("tool_doc_lazy=true") == ("tool_doc_lazy", True)
+    and CR.parse_switch("k=FALSE") == ("k", False)
+    and CR.parse_switch("k=True") == ("k", True), "")
+chk("T8b parse_switch：其它值原样存字符串、键去空白",
+    CR.parse_switch(" hist_lines =20 ") == ("hist_lines", "20"), "")
+try:
+    CR.parse_switch("没有等号")
+    _bad_sw = False
+except SystemExit:
+    _bad_sw = True
+chk("T8c parse_switch：缺「=」或空键 SystemExit", _bad_sw, "")
+
+# 叠加顺序：基础配置 ← CLI_SWITCHES ← 场景 switches；不传 --switch 行为不变
+_sw_dir = tempfile.mkdtemp(prefix="qqbot_capability_switch_iso_")
+try:
+    CR.CLI_SWITCHES.clear()
+    CR.CLI_SWITCHES["tool_doc_lazy"] = True
+    CR.CLI_SWITCHES["hist_lines"] = "20"
+    _sw_paths = CR.write_base_configs(_sw_dir)
+    _rc1 = json.loads(open(_sw_paths["reply"], encoding="utf-8").read())
+    chk("T8d write_base_configs 把 --switch 键值叠进基础 reply_config",
+        _rc1.get("tool_doc_lazy") is True and _rc1.get("hist_lines") == "20"
+        and _rc1.get("tool_loop_enabled") is True,
+        {k: _rc1.get(k) for k in ("tool_doc_lazy", "hist_lines")})
+    _row_sw = {"id": "t", "kind": "in", "switches": {"tool_doc_lazy": False}}
+    CR.apply_scenario_configs(_sw_paths, _row_sw)
+    _rc2 = json.loads(open(_sw_paths["reply"], encoding="utf-8").read())
+    chk("T8e 场景 switches 叠在 --switch 之上（同键场景说了算）",
+        _rc2.get("tool_doc_lazy") is False and _rc2.get("hist_lines") == "20",
+        {k: _rc2.get(k) for k in ("tool_doc_lazy", "hist_lines")})
+    CR.CLI_SWITCHES.clear()
+    CR.apply_scenario_configs(_sw_paths, {"id": "t", "switches": {}})
+    _rc3 = json.loads(open(_sw_paths["reply"], encoding="utf-8").read())
+    chk("T8f 不传 --switch（空表）：reply_config 与原基础配置逐键相同",
+        "tool_doc_lazy" not in _rc3 and "hist_lines" not in _rc3
+        and _rc3 == CR.BASE_REPLY_CFG, _rc3)
+finally:
+    CR.CLI_SWITCHES.clear()
+    shutil.rmtree(_sw_dir, ignore_errors=True)
 
 # ============ 收尾与汇总 ============
 

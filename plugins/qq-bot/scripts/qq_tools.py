@@ -10,9 +10,11 @@
 不读配置开关，不生成/校验授权码，不做任何内置工具：
 
   - 登记表 register/get_tool/tools_for：每张工具说明书（spec）写明
-    name/desc/params/risk/scope/returns/run（可选 verify）。登记时全量
+    name/desc/params/risk/scope/returns/run（可选 verify，可选 short——
+    精简清单的一句短用途）。登记时全量
     校验；danger 级的 scope 必须是 owner——非主人连授权那一步都走不到
-    （不变量 I3）。
+    （不变量 I3）。清单 list_doc（lazy=True 走精简版）；完整说明
+    full_doc（精简模式下没做成的调用附它，tool_help 查询返回它）。
   - 权限闸 gate：先看谁在用（scope），再看风险等级：read 只读直接做、
     soft 恢复性动作（会改状态但随时可反悔）与 read 同一支直接做、write
     看 confirm_write（开着就先复述等确认）、danger 要授权码。权限由调用
@@ -56,6 +58,10 @@ _FEED_TOTAL_MAX = 4000
 # 并计入整条回喂 4000 字的预算（先到先占；放不下时后面的条目换「略」）。
 _FEED_CONTENT_MAX = 2000
 _CONTENT_NOTE = "…（内容过长，已截断）"
+
+# 精简清单模式（lazy）：调用没做成时把该工具的完整说明（full_doc）附在这条
+# 结果下面一起回喂——摘要行截 500 字装不下的东西另起一段，不受那个上限管。
+_DOC_HEAD = "\n\n工具说明：\n"
 
 # 工具输出里的 [TOOL] 一律改写成 [TOOL·]：防止上一轮的结果被当成新的调用。
 _TOOL_MARK = "[TOOL]"
@@ -184,6 +190,11 @@ def register(spec):
         "returns": spec["returns"],
         "run": spec["run"],
     }
+    short = spec.get("short")
+    if short is not None:
+        if not isinstance(short, str):
+            raise ValueError("short 要是字符串（工具：%s）" % name)
+        stored["short"] = short
     if verify is not None:
         stored["verify"] = verify
     _REG[name] = stored
@@ -220,15 +231,23 @@ def _param_head(spec):
     return ",".join(parts)
 
 
-def list_doc(specs, max_chars=1200):
+def list_doc(specs, max_chars=1200, lazy=False):
     """给模型看的工具清单，每个工具一行「name(参数名…): desc」，可选参数
     名后加「?」。超过 max_chars 时按整行截掉，末尾加一行说明还剩几个
-    （那行说明不计入预算）。一个整行都放不下时只留说明行。"""
+    （那行说明不计入预算）。一个整行都放不下时只留说明行。
+    lazy=True 时走精简清单：每行只留「name(参数名…)」，登记表里有 short
+    就在后面跟「: short」（截 10 字）——完整说明改由 full_doc 在调用出错
+    或 tool_help 查询时给。"""
     lines = []
     for spec in specs:
-        lines.append("%s(%s): %s" % (spec.get("name", ""),
-                                     _param_head(spec if isinstance(spec, dict) else {}),
-                                     spec.get("desc", "") if isinstance(spec, dict) else ""))
+        d = spec if isinstance(spec, dict) else {}
+        if lazy:
+            short = str(d.get("short") or "")[:10]
+            lines.append("%s(%s)%s" % (d.get("name", ""), _param_head(d),
+                                       (": " + short) if short else ""))
+        else:
+            lines.append("%s(%s): %s" % (d.get("name", ""), _param_head(d),
+                                         d.get("desc", "")))
     kept = []
     for line in lines:
         if len("\n".join(kept + [line])) > max_chars:
@@ -238,6 +257,21 @@ def list_doc(specs, max_chars=1200):
     if rest > 0:
         kept.append("（还有 %d 个工具没列出）" % rest)
     return "\n".join(kept)
+
+
+def full_doc(spec):
+    """一个工具的完整说明（精简清单模式下调用出错时附给模型、tool_help
+    查询时返回）：第一行与清单同格式「name(参数名…): desc」，之后每个参数
+    一行「参数名（必填/可选）：参数说明」。内容全部来自登记表已有的 desc，
+    不另写文案。"""
+    d = spec if isinstance(spec, dict) else {}
+    lines = ["%s(%s): %s" % (d.get("name", ""), _param_head(d),
+                             d.get("desc", ""))]
+    for p in d.get("params", []):
+        lines.append("%s（%s）：%s" % (p.get("name", ""),
+                                      "必填" if p.get("required") else "可选",
+                                      p.get("desc", "")))
+    return "\n".join(lines)
 
 
 # ---- 参数校验（就地归一化） ----
@@ -455,13 +489,12 @@ def _content_indent(text):
     return "\n".join(("  " + ln) if ln else "" for ln in text.splitlines())
 
 
-def _content_block(content, room):
-    """带 content 的条目的回喂段：「\\n\\n内容：\\n」＋缩进后的正文。正文
-    先过 _sanitize（[TOOL] → [TOOL·]——网页和聊天记录都是不可信内容），
-    超过 _FEED_CONTENT_MAX 截断并在末尾注明；整段放不进 room（这条剩下的
-    预算）时再截到 room 内（同样注明）。room 连「内容：」头和注明都放不下
-    时返回 None（调用方按放不下处理，整条让位给「其余略」）。"""
-    head = "\n\n内容：\n"
+def _content_block(content, room, head="\n\n内容：\n"):
+    """带 content 的条目的回喂段：head（缺省「\\n\\n内容：\\n」）＋缩进后的
+    正文。正文先过 _sanitize（[TOOL] → [TOOL·]——网页和聊天记录都是不可信
+    内容），超过 _FEED_CONTENT_MAX 截断并在末尾注明；整段放不进 room（这条
+    剩下的预算）时再截到 room 内（同样注明）。room 连头和注明都放不下时
+    返回 None（调用方按放不下处理，整条让位给「其余略」）。"""
     if room < len(head) + len(_CONTENT_NOTE):
         return None
     text = _sanitize(content if isinstance(content, str) else str(content))
@@ -479,11 +512,13 @@ def _content_block(content, room):
 def _feedback(entries, overflow_n):
     """拼回喂消息（role=user）：固定头、每条结果一行（带 data["content"]
     的条目在其摘要行下空一行接「内容：」＋缩进正文，正文截 2000 字、超出
-    注明）、本轮多出来的调用写一句、固定尾。整条超过 4000 字时裁剪：固定
-    头尾和「其余略」那句不参与；条目先到先占预算，后面的整条放不下就换成
-    「（其余 N 条结果略）」；带内容的条目整段放不下时保住摘要行、正文截到
-    剩余预算并注明（连注明都放不下才整条让位）。不带 content 的条目回喂
-    文本与从前逐字节相同。"""
+    注明；带完整说明（第 6 位，精简清单模式下没做成的调用才带）的条目在
+    摘要行下先接「工具说明：」段、再接内容段，都不受摘要 500 字上限管）、
+    本轮多出来的调用写一句、固定尾。整条超过 4000 字时裁剪：固定头尾和
+    「其余略」那句不参与；条目先到先占预算，后面的整条放不下就换成
+    「（其余 N 条结果略）」；带内容/说明的条目整段放不下时保住摘要行、
+    截到剩余预算并注明（连注明都放不下才整条让位）。不带 content 与说明
+    的条目回喂文本与从前逐字节相同。"""
     tail = []
     if overflow_n > 0:
         tail.append("本轮最多执行 %d 个，其余 %d 个没有执行，需要的话下一轮"
@@ -497,18 +532,28 @@ def _feedback(entries, overflow_n):
     for e in entries:
         line = _format_entry(*e[:4])
         content = e[4] if len(e) > 4 and e[4] else None
+        doc = e[5] if len(e) > 5 and e[5] else None
         prefix = sum(len(l) + 1 for l in body)
         room_full = _FEED_TOTAL_MAX - tail_len - prefix - 1
-        if content is None:
+        if content is None and doc is None:
             if len(line) > room_full:
                 break
             body.append(line)
             kept += 1
             continue
-        block = _content_block(content, room_full - len(line))
-        if block is None:
-            break
-        body.append(line + block)
+        room_left = room_full - len(line)
+        doc_block = ""
+        if doc is not None:
+            doc_block = _content_block(doc, room_left, head=_DOC_HEAD)
+            if doc_block is None:
+                break
+            room_left -= len(doc_block)
+        block = ""
+        if content is not None:
+            block = _content_block(content, room_left)
+            if block is None:
+                break
+        body.append(line + doc_block + block)
         kept += 1
     out = [_FEED_HEAD] + body
     if len(entries) - kept > 0:
@@ -549,23 +594,30 @@ def _closing(last_rest, actions, leftovers):
 
 def _run_round(call_list, by_name, ctx, opts, actions, resume_mode=False):
     """执行一轮解析出来的调用。返回 (entries, overflow, confirm_info)：
-      entries      每条调用的回喂条目 (name, args, ok, summary[, content])
-                   （第 5 位＝工具结果 data["content"] 的长内容，见 _feedback；
-                   只有真正执行过 run 的条目才可能带）
+      entries      每条调用的回喂条目 (name, args, ok, summary[, content
+                   [, doc]])（第 5 位＝工具结果 data["content"] 的长内容，
+                   见 _feedback，只有真正执行过 run 的条目才可能带；第 6 位
+                   ＝该工具的完整说明 full_doc，只在 opts["doc_on_fail"] 开
+                   且这条调用没做成（参数校验不过、执行返回没做成、执行
+                   出错）时带——给模型补上参数的含义、格式与范围）
       overflow     超过每轮上限没轮到的调用（原样；给「还没做」/复述）
       confirm_info (spec, call, args, remaining)——write 级要复述确认时
                    立即停才返回，其余时候是 None
     没登记的名字、解析出错、参数不对、闸拒掉的：不执行，只出「没做成」
-    条目。actions 在这里记，只记真正调用过 run 的（成功与执行出错都在；
+    条目（解析错没有说明书可给；闸拒的原因已经说清，也不附说明）。
+    actions 在这里记，只记真正调用过 run 的（成功与执行出错都在；
     被拒/参数不算）——与 run 调用一一对应（I5）。
     resume_mode：主人已确认的续跑——闸照过（scope/danger 照拦），只是不再
     重复要复述确认（confirm_write 视为关）。
     """
     entries = []
     executed = 0
-    # 条目是 (name, args, ok, summary) 或 5 元组（末位＝data["content"]，
-    # 长内容通道；不带内容的条目是 None，回喂与从前逐字节相同）——见
-    # _feedback。没登记/解析错/参数不对/闸拒掉的条目不带内容。
+    # 精简清单模式：没做成的调用附完整说明（opts 缺这个键＝关，回喂与
+    # 从前逐字节相同）。
+    doc_on_fail = bool(opts.get("doc_on_fail")) if isinstance(opts, dict) else False
+    # 条目是 (name, args, ok, summary)、5 元组（末位＝data["content"]，长
+    # 内容通道）或 6 元组（再附 full_doc）——不带内容/说明的条目回喂与从前
+    # 逐字节相同，见 _feedback。没登记/解析错/闸拒掉的条目不带说明。
     for i, call in enumerate(call_list):
         if executed >= MAX_CALLS_PER_ROUND:
             return entries, list(call_list[i:]), None
@@ -582,7 +634,8 @@ def _run_round(call_list, by_name, ctx, opts, actions, resume_mode=False):
         args = dict(raw_args) if isinstance(raw_args, dict) else {}
         ok, err = check_args(spec, args)
         if not ok:
-            entries.append((name, args, False, err))
+            entries.append((name, args, False, err,
+                            None, full_doc(spec) if doc_on_fail else None))
             continue
         gate_opts = opts
         if resume_mode and isinstance(opts, dict):
@@ -597,11 +650,13 @@ def _run_round(call_list, by_name, ctx, opts, actions, resume_mode=False):
         executed += 1
         data = result.get("data")
         content = data.get("content") if isinstance(data, dict) else None
+        entry_ok = bool(result.get("ok"))
         actions.append({"tool": name, "args": args,
-                        "ok": bool(result.get("ok")),
+                        "ok": entry_ok,
                         "summary": result.get("summary", "")})
-        entries.append((name, args, bool(result.get("ok")),
-                        result.get("summary", ""), content))
+        entries.append((name, args, entry_ok,
+                        result.get("summary", ""), content,
+                        full_doc(spec) if doc_on_fail and not entry_ok else None))
     return entries, [], None
 
 
