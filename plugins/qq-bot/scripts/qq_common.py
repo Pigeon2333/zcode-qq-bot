@@ -131,6 +131,7 @@ DEFAULT_CONFIG = {
     "zcode_watch_enabled": False,      # ZCode 进程监控（退出/重启时 QQ 提醒）
     "zcode_cron_enabled": False,       # 定时 ZCode 任务（定时 HH:MM zcode 任务）
     "zcode_context_enabled": False,    # 主动消息感知主人在 ZCode 的近期项目（默认关，隐私）
+    "ui_allow_sandbox_cors": False,    # 允许 ZCode 侧栏插件面板调用管理台接口（沙箱来源跨域，默认关）
     "update_check": True,          # 启动时检查 GitHub Release 新版本（只查一次，不自动装）
     "update_repo": DEFAULT_UPDATE_REPO,  # 更新源仓库 owner/name（可改成自己的 fork/镜像）
     "update_token": "",            # 私有仓库读取 Release 用的 GitHub Token（留空=公开仓库匿名读）

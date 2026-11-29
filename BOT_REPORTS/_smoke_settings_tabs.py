@@ -74,8 +74,9 @@ KEYS_FIX = {"keys": [{"id": "k1", "label": "测试", "mask": "sk-***", "provider
 # model 分页 2026-11-25 起多了一张「识图模型」卡（识图模型与每日上限从「聊天风格」搬来）；
 # 2026-11-27 起又多一张「同时处理」卡（WP-04 主循环并行的并发数输入）；
 # 同日再多一张「按用途选模型」卡（WP-05 路由表）；
-# style 分页 2026-11-27 起多一张「工具循环（实验性）」卡（WP-07 A2a-2）
-EXPECT_CARDS = {"general": 8, "model": 8, "style": 9, "safe": 4, "maint": 4}
+# style 分页 2026-11-27 起多一张「工具循环（实验性）」卡（WP-07 A2a-2）；
+# safe 分页 2026-11-29 起多一张「允许 ZCode 侧栏面板调用」卡（侧栏嵌入第二单·甲）
+EXPECT_CARDS = {"general": 8, "model": 8, "style": 9, "safe": 5, "maint": 4}
 EXPECT_SECTIONS = {
     "general": ["身份与称呼", "运行环境", "功能开关", "应用行为"],
     "model": ["API Key 与代理", "识图模型（后台识图与看图用）",

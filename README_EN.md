@@ -201,7 +201,7 @@ Upgrades go through in-app update and never touch the data directory. Plugin upd
 
 ## Security & risks
 
-The console binds to 127.0.0.1 only; every API sits behind token auth. Device control has three layers: owner-only QQ, a rotating one-time code, and hard walls around critical processes and protected directories.
+The console binds to 127.0.0.1 only; every API sits behind token auth. Settings → Security & privacy also has an off-by-default "Allow ZCode sidebar panel" switch — turn it on only when you need the ZCode sidebar panel; even then only ZCode plugin-sandbox origins are accepted and token auth stays unchanged. Device control has three layers: owner-only QQ, a rotating one-time code, and hard walls around critical processes and protected directories.
 
 A few things to keep in mind yourself:
 

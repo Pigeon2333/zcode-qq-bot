@@ -2512,7 +2512,7 @@ async function vSettings(){
   :__ST_TAB==='safe'
   ?stSec('防滥用')+stAbuse(rv)+stBlack(c)
   +stSec('账号风控')+stRisk(rv)
-  +stSec('隐私与数据')+stPrivacy(rv)
+  +stSec('隐私与数据')+stPrivacy(rv)+stUicors(c)
   :__ST_TAB==='maint'
   ?stSec('自动化')+stReview(c,rv)+stBackup(c)
   +stSec('维护')+stCache()+stWatchdog(c)
@@ -2923,6 +2923,9 @@ function stPrivacy(rv){return `
    <div style="display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;margin-top:8px"><span class="badge" style="background:var(--tint);color:var(--dim);flex:none">群成员画像、电脑状态感知 · ${(rv.member_profiles_enabled||rv.env_pulse_enabled)?'有开启的':'都未开启'}</span><span class="k">把群成员的昵称和部分发言、或这台电脑的状态放进发给模型的上下文。它们是插件，开关在「插件」页，默认关闭</span></div>
   </div>
   <div class="k" style="margin-top:10px;padding-top:8px;border-top:1px dashed var(--line)">API Key 只存在本机数据目录，自动备份不含密钥。</div></div>`}
+function stUicors(c){return `
+ <div class="card"><label class="master"><input type="checkbox" ${c.ui_allow_sandbox_cors?'checked':''} onchange="saveKVLoad('/api/app-config',{ui_allow_sandbox_cors:this.checked?1:0},'允许 ZCode 侧栏面板调用：已'+(this.checked?'开启':'关闭'))">
+  <span><b>允许 ZCode 侧栏面板调用</b><div class="k" style="margin-top:3px">开着时，ZCode 插件面板里的这份控制台可以调用管理台接口。只在需要侧栏面板时打开。</div></span></label></div>`}
 // ---- 按用途选模型（model_routes.json）：回复/该不该接话/判定/记忆四类活
 // 各自可点名模型链里的一个条目，默认全部跟随主链；看图/识图不在这里——
 // 它就是上面的「识图模型」格。下拉选项只来自用户自己的模型链（不预置任何模型名）。
@@ -5725,16 +5728,69 @@ def proxy_post(host, port, path, body, token="", timeout=30):
         conn.close()
 
 
+# ---- ZCode 沙箱来源跨域（设置键 ui_allow_sandbox_cors，默认关）----
+# 侧栏试验插件（qq-bot-sidebar-test）把管理台页面本身当插件页返回，页面脚本
+# 要从 ZCode 沙箱来源跨域调本机管理台接口。开关开着且请求带 Origin 时按
+# 「ZCode 插件沙箱来源」形态放行：scheme 恰为 zcode-sandbox、host 为
+# plugin- 后面全是十六进制字符。其余来源（http/https/null/空/shell 壳/别的
+# scheme）一律不放行。鉴权与该开关无关：带令牌的请求照旧必须过 _authed。
+_SANDBOX_SCHEME = "zcode-sandbox://"
+_SANDBOX_HEX = frozenset("0123456789abcdef")
+
+
 class UiHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt, *args):
         pass
 
+    def _cors_origin(self):
+        """开关开着且 Origin 是 ZCode 插件沙箱来源 → 返回该 Origin（要回跨域头）；
+        其余（开关关、来源不符、没带 Origin）一律 None——一个跨域头都不加。
+        开关只认布尔 true（app_config.json 里手写 1 不算开）。
+        来源匹配：scheme 前缀逐字小写（浏览器发出去的 scheme 恒为小写，对它做
+        大小写不敏感放行没有安全收益）；host 形如 plugin-<十六进制>，十六进制
+        字母大小写都算（宿主实际发哪种大小写未核实，两种都认）。"""
+        if C.load_app_config().get("ui_allow_sandbox_cors") is not True:
+            return None
+        origin = str(self.headers.get("Origin") or "").strip()
+        if not origin.startswith(_SANDBOX_SCHEME):
+            return None
+        host = origin[len(_SANDBOX_SCHEME):].lower()
+        if not host.startswith("plugin-"):
+            return None
+        rest = host[len("plugin-"):]
+        if rest and all(c in _SANDBOX_HEX for c in rest):
+            return origin
+        return None
+
+    def _cors_apply(self):
+        """实际请求的响应出口（_reply / _reply_bytes / _html）统一走这里：
+        条件满足才加两个跨域头，否则什么都不加（与从前逐字节一致）。"""
+        origin = self._cors_origin()
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+
+    def do_OPTIONS(self):
+        # 跨域预检：只在开关开着且来源是 ZCode 插件沙箱时放行（204+四个头，
+        # 不带 Allow-Credentials——鉴权走请求头令牌，不走 cookie）。
+        # 预检不鉴权、不读请求体。其余情况与未知路径同款 404、零跨域头。
+        origin = self._cors_origin()
+        if not origin:
+            return self._reply(404, {"ok": False, "error": "not found"})
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", origin)
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-UI-Token")
+        self.send_header("Access-Control-Max-Age", "600")
+        self.end_headers()
+
     def _reply(self, code, obj):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self._cors_apply()
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -5744,6 +5800,7 @@ class UiHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-cache")
+        self._cors_apply()
         self.end_headers()
         self.wfile.write(raw)
 
@@ -5755,6 +5812,7 @@ class UiHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+        self._cors_apply()
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -8045,6 +8103,7 @@ class UiHandler(BaseHTTPRequestHandler):
                       "zcode_notify_enabled", "zcode_reports_enabled",
                       "zcode_sticker_enabled", "zcode_watch_enabled",
                       "zcode_cron_enabled", "zcode_context_enabled",
+                      "ui_allow_sandbox_cors",
                       "device_ctrl_actions", "device_ctrl_open_allow_exe",
                       "plugin_page_sandbox"):
                 if k in cfg_in:
