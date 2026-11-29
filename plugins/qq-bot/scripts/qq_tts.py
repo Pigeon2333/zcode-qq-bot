@@ -302,7 +302,10 @@ def gsv_stop(cfg=None):
     自动/手动启动抢端口、应用内更新后的孤儿引擎都能正确停止）。
     占用进程的可执行文件在本应用的引擎目录（gsv 目录下的 runtime）内
     才结束：按 PID，不按映像名（仿 qq_services.stop_llonebot 的
-    taskkill /PID 做法）；目录外的进程一律不动。"""
+    taskkill /PID 做法）；目录外的进程一律不动。
+    /T 结束整棵进程树需要系统枚举子进程，系统查询接口卡顿时可能失败，
+    此时回退为不带 /T 只结束引擎进程本身（返回里 fallback 标记是否走了
+    回退）。"""
     cfg = cfg or C.load_app_config()
     port = _gsv_port(cfg)
     pid, ppath = _gsv_port_listener(port)
@@ -312,16 +315,22 @@ def gsv_stop(cfg=None):
         return {"ok": True, "stopped": False,
                 "note": "没有由本应用启动的引擎（外部启动的进程不受管理）"}
     import subprocess
-    try:
-        r = subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
-                           capture_output=True, timeout=10, shell=False,
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        ok = (r.returncode == 0)
-    except Exception:
-        ok = False
-    if not ok:
-        return {"ok": False, "stopped": False,
-                "error": "结束引擎进程（PID %d）失败" % pid}
+
+    def _kill(flags):
+        try:
+            r = subprocess.run(["taskkill", "/PID", str(pid)] + flags,
+                               capture_output=True, timeout=10, shell=False,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            return (r.returncode == 0)
+        except Exception:
+            return False
+
+    fallback = False
+    if not _kill(["/T", "/F"]):
+        fallback = True
+        if not _kill(["/F"]):
+            return {"ok": False, "stopped": False,
+                    "error": "结束引擎进程（PID %d）失败" % pid}
     _GSV_OURS_CACHE.pop(port, None)
     # 等端口真正释放，最多 10 秒（直接查占用者，不走 gsv_status 的缓存）
     deadline = time.time() + 10.0
@@ -329,7 +338,7 @@ def gsv_stop(cfg=None):
         pid2, _path2 = _gsv_port_listener(port)
         if pid2 <= 0:
             _GSV_PROC["p"] = None
-            return {"ok": True, "stopped": True}
+            return {"ok": True, "stopped": True, "fallback": fallback}
         time.sleep(0.25)
     return {"ok": False, "stopped": False,
             "error": "引擎进程已结束，但端口 %d 仍被占用" % port}

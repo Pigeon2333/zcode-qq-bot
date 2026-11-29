@@ -290,6 +290,57 @@ try:
 finally:
     T._GSV_KEEPALIVE.clear()
 
+# --- 场景 K/L/M（Z-9）：/T 结束进程树失败时回退到 /F 只结束本进程 ---
+
+
+def make_run_seq(codes):
+    """fake_run 按调用次序返回 returncode，末项兜底。"""
+    calls = []
+    state = {"n": 0}
+
+    def fake_run(args, **kwargs):
+        calls.append({"args": list(args), "kwargs": kwargs})
+        i = state["n"]
+        state["n"] += 1
+        return FakeCompleted(returncode=codes[i] if i < len(codes) else codes[-1])
+    return calls, fake_run
+
+
+calls, guard = make_run_seq([1, 0])
+ostate, lstate, p1, p2, p3 = patched(True, [(4242, IN_PATH), (0, "")], guard)
+reset_cache()
+with p1, p2, p3:
+    r = T.gsv_stop(CFG)
+tk = [c for c in calls if c["args"] and c["args"][0] == "taskkill"]
+chk("K1 /T 失败回退 /F 成功 → ok/stopped 真、fallback 真、第二次不带 /T",
+    r.get("ok") is True and r.get("stopped") is True
+    and r.get("fallback") is True
+    and len(tk) == 2
+    and tk[0]["args"] == ["taskkill", "/PID", "4242", "/T", "/F"]
+    and tk[1]["args"] == ["taskkill", "/PID", "4242", "/F"],
+    (r, tk))
+
+calls, guard = make_run_seq([1, 1])
+ostate, lstate, p1, p2, p3 = patched(True, [(4242, IN_PATH)], guard)
+reset_cache()
+with p1, p2, p3:
+    r = T.gsv_stop(CFG)
+tk = [c for c in calls if c["args"] and c["args"][0] == "taskkill"]
+chk("L1 /T 与 /F 都失败 → ok/stopped 假、带原错误文案、共试两次",
+    r.get("ok") is False and r.get("stopped") is False
+    and "结束引擎进程（PID 4242）失败" in str(r.get("error"))
+    and len(tk) == 2, (r, len(tk)))
+
+calls, guard = make_run_seq([0])
+ostate, lstate, p1, p2, p3 = patched(True, [(4242, IN_PATH), (0, "")], guard)
+reset_cache()
+with p1, p2, p3:
+    r = T.gsv_stop(CFG)
+tk = [c for c in calls if c["args"] and c["args"][0] == "taskkill"]
+chk("M1 /T 成功 → 只调一次 taskkill、不回退、fallback 假",
+    len(tk) == 1 and r.get("fallback") is False
+    and r.get("ok") is True and r.get("stopped") is True, (r, tk))
+
 # --- 清理：只删本脚本建的前缀临时目录 ---
 for _i in range(3):          # Windows 上刚写完的文件可能被杀软短暂锁住
     try:
