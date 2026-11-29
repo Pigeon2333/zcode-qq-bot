@@ -411,13 +411,23 @@ def _gfu(daemon, group, fid):
 
 ISO = pathlib.Path(_SMOKE_OWN_DATA_DIR)
 _PAD = [0]
+_SIZE = {}
 
 
 def _w(path, obj):
-    _PAD[0] += 1
-    pathlib.Path(path).write_text(
-        json.dumps(obj, ensure_ascii=False, indent=2) + ("\n" * _PAD[0]),
-        encoding="utf-8")
+    """写配置文件。被测代码按「修改时间＋文件大小」判断文件变没变（签名缓存），
+    所以同一文件前后两次写的字节数必须不同，否则落在同一个时间戳刻度里就会被
+    当成没变、读到上一次的值。原先靠「每次多垫一行」保证，但 Windows 上文本模式
+    的换行是 2 字节，内容正好缩 2 字节时（如 "true" → true）两次的大小相同——
+    2026-11-29 负载下复现了 4 项偶发失败。现在写完核对大小，相同就再垫一行。"""
+    text = json.dumps(obj, ensure_ascii=False, indent=2)
+    for _ in range(8):
+        _PAD[0] += 1
+        pathlib.Path(path).write_text(text + ("\n" * _PAD[0]), encoding="utf-8")
+        size = os.path.getsize(path)
+        if _SIZE.get(path) != size:
+            _SIZE[path] = size
+            return
 
 
 _w(ISO / "app_config.json", {"owner_qq": "10001", "device_ctrl_enabled": False})
