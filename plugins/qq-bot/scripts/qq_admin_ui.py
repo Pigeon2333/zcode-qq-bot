@@ -2623,7 +2623,14 @@ function stKeys(c,keysL){return `
    <span class="k">供 OpenAI / Grok / Gemini 等境外供应商出站用；国内供应商建议留空直连</span></div></div>`}
 function stLean(rv){return `
  <div class="card"><label class="master"><input type="checkbox" ${rv.lean_ctx_enabled!==false?'checked':''} onchange="saveLeanCtx(this.checked)">
-   <span><b>精简上下文（推荐开启）</b><div class="k" style="margin-top:3px">开启后：旁观消息先经约 0.5k token 的轻量判定决定是否开口（决定开口才用全量提示词生成），回复时按<b>模型链第一个模型自己的上下文大小</b>裁剪历史与记忆（模型 8k→最近 10 条历史+4 条记忆；16k→10 条+5 条；128k 大模型仍按精简档注入）——人设/风格/安全规则始终全量，回复质量不受影响。关闭后：<b>固定按最高档注入</b>（历史 14 条×100 字+记忆 8/6 条，不看模型窗口大小），追求最佳表现，token 消耗大约 +50%~80%</div></span></label></div>`}
+   <span><b>精简上下文（推荐开启）</b><div class="k" style="margin-top:3px">开启后：旁观消息先经约 0.5k token 的轻量判定决定是否开口（决定开口才用全量提示词生成），回复时按<b>模型链第一个模型自己的上下文大小</b>裁剪历史与记忆（模型 8k→最近 10 条历史+4 条记忆；16k→10 条+5 条；128k 大模型仍按精简档注入）——人设/风格/安全规则始终全量，回复质量不受影响。关闭后：<b>固定按最高档注入</b>（历史 14 条×100 字+记忆 8/6 条，不看模型窗口大小），追求最佳表现，token 消耗大约 +50%~80%</div></span></label>
+  <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line);display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+   <span class="k" style="flex:none">按话题挑记忆</span>
+   <select class="mini" style="width:150px;flex:none" onchange="saveKVLoad('/api/reply-config',{memory_recall:this.value},'按话题挑记忆已保存')">
+    <option value="recent" ${rv.memory_recall!=='keyword'?'selected':''}>只带最近的</option>
+    <option value="keyword" ${rv.memory_recall==='keyword'?'selected':''}>先挑与话题相关的</option>
+   </select>
+   <span class="k">只带最近的＝现在的做法；先挑与话题相关的＝先挑和当前话题有关的旧记忆，不够再用最近的补，总条数不变。挑出来的旧记忆会带日期，模型看得到新旧。</span></div></div>`}
 function stDyn(rv){return `
  <div class="card"><label class="master"><input type="checkbox" ${rv.dyn_ctx_enabled!==false?'checked':''} onchange="saveKVLoad('/api/reply-config',{dyn_ctx_enabled:this.checked?1:0},'动态上下文预算已'+(this.checked?'开启':'关闭'))">
    <span><b>动态上下文预算（推荐开启）</b><div class="k" style="margin-top:3px">注入量感知的双向自适应，两层：<b>升档</b>（精简上下文开启时）——本条回复的注入量大（热点速览/风格参考/成员画像等大块头）自动升到最高档（历史 10→14 条），多带历史帮模型消化大话题；<b>降档守卫</b>（任何档位都生效，含精简关闭的最高档）——固定开销逼近模型窗口时反向减历史（砍到 5 条+记忆 2 条），宁可少带历史也绝不截断注入与对话。普通聊天维持原档不动。<b>关闭本开关</b>＝完全按上面的档位固定注入，不做任何自动调整。运行日志可搜 CTX_ADAPT 看每次决策</div></span></label>
@@ -6544,6 +6551,11 @@ class UiHandler(BaseHTTPRequestHandler):
                                      "bili_scroll_keywords": str(data.get("bili_scroll_keywords", "")),
                                      "lean_ctx_enabled": data.get("lean_ctx_enabled", True),
                                      "dyn_ctx_enabled": data.get("dyn_ctx_enabled", True),
+                                     # 按话题挑记忆（WP-12）：没写过的键（或值非法）
+                                     # 按 recent 显示＝从前的做法
+                                     "memory_recall": (str(data.get("memory_recall") or "")
+                                                       if str(data.get("memory_recall") or "")
+                                                       in ("recent", "keyword") else "recent"),
                                      # 上下文日志的开关：设置页「隐私与数据」卡要显示当前状态
                                      # （写入仍走 /api/ctx-log-toggle，运行日志页那个开关是同一个）
                                      "context_log_enabled": bool(data.get("context_log_enabled", True)),
@@ -7758,6 +7770,11 @@ class UiHandler(BaseHTTPRequestHandler):
                 data["lean_ctx_enabled"] = bool(body["lean_ctx_enabled"])
             if "dyn_ctx_enabled" in body:
                 data["dyn_ctx_enabled"] = bool(body["dyn_ctx_enabled"])
+            # 按话题挑记忆（WP-12）：只接受 recent / keyword 两个值，
+            # 别的值按 recent 存
+            if "memory_recall" in body:
+                _mr = str(body["memory_recall"] or "")
+                data["memory_recall"] = _mr if _mr in ("recent", "keyword") else "recent"
             # 对话架构 v2 的四个开关 + 识图模型 / 每日上限
             for _v2 in C.ARCH_V2_BOOL_KEYS:
                 if _v2 in body:

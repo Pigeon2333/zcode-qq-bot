@@ -1219,13 +1219,32 @@ def call_glm_with_fallback(messages, text_ctx="", budget_sec=None, route="reply"
     raise RuntimeError(_final_err)
 
 
-def memory_snippets(scope, cid, limit=12):
-    """从记忆流水（常量路径 JSONL）取该对象最近记忆。
-    实现已收口 qq_memory（WP-11）：recall(recent) 倒序读 + 攒够 limit*3 即停
-    ——新记忆在文件尾，顺序全量扫描在活跃对象上白读 99% 的旧行；render 出
-    「[MM-DD] 文本（截150字）」。返回值与改前逐字节一致（只换实现不换表现）。"""
-    return qq_memory.render(
-        qq_memory.recall(MEMORY_STREAM_PATH, scope, cid, limit))[-limit:]
+def _memory_recall_mode():
+    """记忆召回模式（WP-12）：reply_config.memory_recall，只认字符串 "keyword"
+    （区分大小写），其余一律 "recent"——缺省、数字、布尔、别的词都算
+    recent＝从前的做法。"""
+    return "keyword" if _reply_cfg().get("memory_recall") == "keyword" else "recent"
+
+
+def memory_snippets(scope, cid, limit=12, topic=""):
+    """从记忆流水（常量路径 JSONL）取该对象的记忆（J5′：前三个位置参数与
+    默认值不变，尾部只追加可选 topic）。
+    模式由 reply_config.memory_recall 控制（_memory_recall_mode）：
+    recent＝只带最近的（默认；topic 不影响结果，输出与 WP-11 逐字节一致，
+    **也不写记忆文件**——默认模式下流水仍是只读的，保持从前）；
+    keyword＝先挑和当前话题相关的（得分>0 按分降序），不够用最近的补，
+    总条数不变，按 ts 升序输出（本体在 qq_memory.recall / _recall_keyword）；
+    只有这一模式下，被注入的条目才记 last_hit/hits（qq_memory.mark_hit：
+    按条目节流 10 分钟、写失败静默——记忆统计出任何岔子都不许影响回复）。"""
+    _mode = _memory_recall_mode()
+    recs = qq_memory.recall(MEMORY_STREAM_PATH, scope, cid, limit,
+                            mode=_mode, topic=topic)[-limit:]
+    if _mode == "keyword":
+        try:
+            qq_memory.mark_hit(MEMORY_STREAM_PATH, [r.get("mid") for r in recs])
+        except Exception:
+            pass
+    return qq_memory.render(recs)
 
 
 def load_persona_collection():
@@ -3692,8 +3711,20 @@ def _build_messages_impl(daemon, msg, ctx_k=32, v2=False):
         if _shrink_hist:
             n_hist = min(n_hist, 10)
 
-    g_mem = memory_snippets("group", msg["chat_id"])
-    c_mem = memory_snippets("contact", msg["sender_id"])
+    # WP-12 按话题挑记忆：topic＝当前消息文本＋最近 3 条对方（非机器人）消息
+    # 文本（daemon.history 返回新→旧，取头部非机器人行）；群记忆与发言者记忆
+    # 用同一个 topic；没有任何历史时只有当前消息。
+    _mem_topic = str(msg.get("text") or "")
+    try:
+        _peer = [str(h.get("text") or "")
+                 for h in daemon.history(msg["chat_type"], msg["chat_id"],
+                                         limit=20) if not h.get("is_bot")][:3]
+        if _peer:
+            _mem_topic = "\n".join([_mem_topic] + _peer)
+    except Exception:
+        pass
+    g_mem = memory_snippets("group", msg["chat_id"], topic=_mem_topic)
+    c_mem = memory_snippets("contact", msg["sender_id"], topic=_mem_topic)
     mem_block = ""
     if g_mem or c_mem:
         mem_block = "\n\n## 长期记忆（此前互动积累）"

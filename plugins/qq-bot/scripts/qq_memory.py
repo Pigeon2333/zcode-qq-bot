@@ -19,8 +19,8 @@
   存储层  load / append / rewrite / rewrite_lines / rotate_if_needed
   条目    make_record / normalize / same_fact / same_source / infer_kind
   写入口  remember（persist_memo 的本体）/ forget（_memory_forget 的本体）
-  读入口  recall（memory_snippets 的本体）/ mark_hit / render
-  打分    score（WP-12 用，本版无调用方）
+  读入口  recall（memory_snippets 的本体，recent / keyword 两模式）/ mark_hit / render
+  打分    score（keyword 模式的相关性打分，纯函数）
 
 评测隔离（16.5）与本模块无关；kind / src 本版不进提示词，表现零变化。
 """
@@ -402,11 +402,61 @@ def forget(path, keywords, scope=None, cid=None):
 
 # ---------------- 读入口（memory_snippets 的本体） ----------------
 
+def _ts_of(rec):
+    """条目 ts 的安全取值（排序键用；坏值按 0）。"""
+    try:
+        return int(rec.get("ts", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _recall_keyword(path, scope, cid, limit, topic, now):
+    """keyword 模式（WP-12）：读该 scope + id 的全量条目（不早停——8MB 上限、
+    单对象通常几百条，可接受），score() 打分后：得分 > 0（至少命中一个话题
+    关键词）的按分降序取前 limit 条，不足 limit 用「最近的」补足；总条数
+    不变（仍 ≤ limit）；按 ts 升序输出（保持时间顺序，模型读起来自然）。
+    topic 为空 / 一条都不命中时退化为最近 limit 条——与 recent 模式完全一致。"""
+    recs = []
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for i, ln in enumerate(f):
+                try:
+                    rec = json.loads(ln)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict) and rec.get("scope") == scope \
+                        and str(rec.get("id")) == str(cid):
+                    recs.append(normalize(rec, i))
+    except OSError:
+        return []
+    if not recs or limit <= 0:
+        return []
+    scores = score(recs, topic, now)
+    # 得分 > 0 的按（分数降序、同分新者优先）排；同分先后不影响总条数与升序输出
+    ranked = sorted((i for i in range(len(recs)) if scores[i] > 0),
+                    key=lambda i: (-scores[i], -_ts_of(recs[i])))
+    chosen = ranked[:limit]
+    if len(chosen) < limit:
+        have = set(chosen)
+        for i in range(len(recs) - 1, -1, -1):   # 从文件尾（最近）往回补足
+            if len(chosen) >= limit:
+                break
+            if i not in have:
+                chosen.append(i)
+                have.add(i)
+    chosen.sort(key=lambda i: (_ts_of(recs[i]), i))   # 稳定：同 ts 保持文件顺序
+    return [recs[i] for i in chosen]
+
+
 def recall(path, scope, cid, limit=12, mode="recent", topic="", now=None):
     """取该对象（scope + id）的记忆，返回条目 dict 列表（旧 → 新）。
     mode="recent"：倒序读 + 攒够 limit*3 即停（新记忆在文件尾，顺序全量扫描
     在活跃对象上白读 99% 的旧行）——与改前的 memory_snippets 逐字节等价
-    （配合 render）。keyword 模式由 WP-12 在此扩展。"""
+    （配合 render）。
+    mode="keyword"（WP-12，由 reply_config.memory_recall 控制）：见
+    _recall_keyword——先挑和当前话题相关的，不够用最近的补，总条数不变。"""
+    if mode == "keyword":
+        return _recall_keyword(path, scope, cid, limit, topic, now)
     items = []
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -434,7 +484,7 @@ def render(records):
             for r in records]
 
 
-# ---------------- 命中统计（WP-12 起有调用方，本版无） ----------------
+# ---------------- 命中统计（WP-12：被注入的记忆记 last_hit / hits） ----------------
 
 _MARK_THROTTLE = {}   # mid -> 上次写盘时刻（同一条 10 分钟内只写一次盘）
 _MARK_THROTTLE_SEC = 600
@@ -488,7 +538,7 @@ def mark_hit(path, mids, now=None):
         pass
 
 
-# ---------------- 相关性打分（WP-12 用，本版无调用方） ----------------
+# ---------------- 相关性打分（WP-12 keyword 模式用；纯函数） ----------------
 
 STOPWORDS = set("了吗呢吧呀哦啊哈嗯嘿呢嘛啦咯咯的了是我你他她它们这个那个什么怎么"
                 "要不要没有有点挺蛮好很挺再又就都还也和跟被把让想去说的"

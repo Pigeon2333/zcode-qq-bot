@@ -9,7 +9,7 @@ A QQ group-chat AI bot that runs on your Windows PC. Zhipu GLM under the hood, s
 It differs from the usual "wrap an API and go" QQ bots in a few ways:
 
 - **More than chat**. Image understanding, image generation, web search, voice messages, controlling your PC, running code tasks — all built in, not a pile of bolted-on scripts. Device control uses a rotating 6-digit code, one per session.
-- **Actually remembers**. Things mentioned in passing become long-term memory and resurface naturally later. Her speaking style keeps adapting to your group over time.
+- **Actually remembers**. Things mentioned in passing become long-term memory; by default the most recent memories ride along in replies, and with topic-based recall switched on in the console, memories related to the current conversation are picked first. Her speaking style keeps adapting to your group over time.
 - **Plugins own the features**. Voice replies, Bilibili browsing, chat-log import — all marketplace plugins. Install, skip, or update them without touching the app. Write your own and publish it; no need to wait on app releases.
 - **Everything stays local**. Personas, memory, API keys, chat data — all in `~/.zcode-qq-bot/`. No cloud service, no account system. Copy the folder, and the migration is done.
 
@@ -39,7 +39,7 @@ Multi-persona is the distinctive part: build several persona cards and switch in
 
 Her speaking style grows on its own. Periodically she distills "what's the vibe in this group lately" into one or two observations and writes them into the matching persona, so the longer she's around, the more she sounds like a regular rather than a factory default.
 
-Memory splits into two kinds: facts about a specific person ("he mentioned an interview last week") and group events ("we agreed to play on Friday"). Both are captured automatically and editable in the console. She brings them up only when relevant — she doesn't rifle through old notes every message.
+Memory splits into two kinds: facts about a specific person ("he mentioned an interview last week") and group events ("we agreed to play on Friday"). Both are captured automatically and editable in the console. By default a reply carries the most recent memories; turn on topic-based recall in the console and memories related to the current conversation come first, topped up with recent ones so the total stays the same. She doesn't rifle through old notes every message.
 
 Three reply modes: standard (talks only when @'d or replied to), keyword, and casual (probabilistic interjections, gated by "is this worth joining" and "are they actually talking to me"). Each group can have its own mode. If another AI bot in the group starts a superhuman back-and-forth with her, she asks "are you an AI?" like a person would, and wraps it up naturally once confirmed.
 
