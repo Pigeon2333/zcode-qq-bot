@@ -8100,6 +8100,18 @@ class UiHandler(BaseHTTPRequestHandler):
                 cleaned["device_ctrl_2fa"] = bool(cfg_in["device_ctrl_2fa"])
             if "owner_auth_code_enabled" in cfg_in:
                 cleaned["owner_auth_code_enabled"] = bool(cfg_in["owner_auth_code_enabled"])
+            # 修复：这两个键此前不在白名单里，自进化卡上「保留上限 / 注入条数」
+            # 两个输入框保存的值一直被静默丢弃（取整、钳范围、坏值回默认）
+            if "evolved_max_notes" in cfg_in:
+                try:
+                    cleaned["evolved_max_notes"] = max(30, min(300, int(cfg_in["evolved_max_notes"])))
+                except (TypeError, ValueError):
+                    cleaned["evolved_max_notes"] = 30
+            if "evolved_inject_notes" in cfg_in:
+                try:
+                    cleaned["evolved_inject_notes"] = max(4, min(40, int(cfg_in["evolved_inject_notes"])))
+                except (TypeError, ValueError):
+                    cleaned["evolved_inject_notes"] = 12
             if "device_ctrl_protected_dirs" in cfg_in:
                 dirs = cfg_in["device_ctrl_protected_dirs"]
                 if not isinstance(dirs, list) or len(dirs) > 20:
