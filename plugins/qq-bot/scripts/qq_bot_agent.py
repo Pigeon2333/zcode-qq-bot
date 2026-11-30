@@ -42,6 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import qq_commands
 import qq_common as C
+import qq_evolved
 import qq_memory
 import qq_scheduler
 import qq_tools
@@ -2297,6 +2298,30 @@ EVOLVED_PATH = os.path.join(DATA_DIR, "styles", "evolved.json")
 _EVOLVE_EVERY = 6       # 每 N 次成功回复触发一次风格提炼
 _EVOLVE_MAX_NOTES = 30  # 默认上限（可在设置页调高到 300；提示词只注入最近 ≤12 条）
 
+# 自进化的条目存储/反馈/归纳收口 qq_evolved（WP-13，写法同 qq_memory）：
+# 模块内一把锁 + 临时文件→os.replace 原子写；本模块只留薄包装与开关读取。
+qq_evolved.PATH = EVOLVED_PATH
+
+
+def _evolve_feedback_on():
+    """自进化反馈总开关（app_config.evolve_feedback_enabled，默认关）。
+    关着时整条反馈链路不运行：evolve_tick 与注入与从前逐字一致（新条目仍
+    写新格式但 status 一律 active）；开着时反馈采集、日报归纳、注入只带
+    active、教训类与风格类分两段。"""
+    try:
+        return bool(C.load_app_config().get("evolve_feedback_enabled"))
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
+def _evolved_active_max():
+    """生效（active）观察封顶（app_config.evolved_active_max，20-100；默认 20）。
+    开关开着时由日报的 settle 一步执行：超出的按 score 退回 candidate。"""
+    try:
+        return max(20, min(100, int(C.load_app_config().get("evolved_active_max") or 20)))
+    except (TypeError, ValueError, AttributeError):
+        return 20
+
 
 def _evolve_max_notes():
     """自进化上限（app_config.evolved_max_notes，30-300；默认 30）。
@@ -2312,7 +2337,7 @@ def _evolve_max_notes():
 def _evolved_inject_n():
     """自进化注入条数（app_config.evolved_inject_notes，4-40；默认 12）。
     直接决定每条回复的提示词大小：每条观察 ≤60 字 ≈ 35 token，
-    默认 12 条 ≈ 0.4k token；调到 40 ≈ 1.4k token/条回复。"""
+    默认 12 条 ≈ 0.4k token/条回复。"""
     try:
         cfg = C.load_app_config()
         return max(4, min(40, int(cfg.get("evolved_inject_notes") or 12)))
@@ -2321,7 +2346,8 @@ def _evolved_inject_n():
 
 
 def evolved_notes(persona):
-    """读某人设的自进化风格观察：{"enabled": bool, "notes": [...]}。"""
+    """读某人设的自进化风格观察：{"enabled": bool, "notes": [...]}。
+    （签名不变——既有调用点很多；条目本体在 qq_evolved，旧条目读时兜底。）"""
     data = load_json_const(EVOLVED_PATH, {})
     entry = data.get(persona) if isinstance(data, dict) else None
     if not isinstance(entry, dict):
@@ -2331,30 +2357,13 @@ def evolved_notes(persona):
     return {"enabled": bool(entry.get("enabled", True)), "notes": notes}
 
 
-_evolved_lock = threading.Lock()
-
-
 def evolved_append(persona, new_notes):
-    """追加风格观察（去重、封顶）；仅写数据目录内常量路径。"""
-    with _evolved_lock:
-        data = load_json_const(EVOLVED_PATH, {})
-        if not isinstance(data, dict):
-            data = {}
-        entry = data.get(persona)
-        if not isinstance(entry, dict):
-            entry = {"enabled": True, "notes": []}
-            data[persona] = entry
-        existing = {str(n.get("note", "")) for n in entry.get("notes", [])}
-        for note in new_notes:
-            note = str(note).strip()[:60]
-            if note and note not in existing:
-                existing.add(note)
-                entry["notes"].append({"ts": int(time.time()), "note": note})
-        entry["notes"] = entry["notes"][-_evolve_max_notes():]
-        tmp = pathlib.Path(EVOLVED_PATH + ".tmp")
-        tmp.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(str(tmp), EVOLVED_PATH)
+    """追加风格观察（去重、封顶）；仅写数据目录内常量路径。
+    本体在 qq_evolved.append（模块锁 + 临时文件→os.replace）；总开关关着时
+    新条目一律 active（与从前行为一致），开着时 candidate（等反馈归纳生效）。"""
+    return qq_evolved.append(persona, new_notes,
+                             status="candidate" if _evolve_feedback_on() else "active",
+                             max_notes=_evolve_max_notes())
 
 
 def composed_style(persona_name):
@@ -3575,6 +3584,16 @@ def _build_messages_impl(daemon, msg, ctx_k=32, v2=False):
     if ev["enabled"] and ev["notes"]:
         evolved_block = ("\n\n## 自进化风格观察（你在真实聊天中积累的经验，"
                          "指导以后怎么说更自然）\n" + "\n".join("- %s" % n for n in ev["notes"][-_evolved_inject_n():]))
+    # 总开关开着时换成结构化注入：只带 active、教训类与风格类分两段，并登记
+    # 本次注入的条目 mid（process 末尾登记对方接续观察用）。关着时保持上面
+    # 的旧拼装逐字不变。
+    if _evolve_feedback_on() and active_name and ev["enabled"] and ev["notes"]:
+        evolved_block, _ev_mids = _evolved_block_v2(
+            active_name,
+            "## 自进化风格观察（你在真实聊天中积累的经验，指导以后怎么说更自然）")
+        with _EVOLVE_PENDING_LOCK:
+            _EVOLVE_INJECTED[str(msg.get("id") or "")] = {
+                "persona": active_name, "mids": _ev_mids, "ts": time.time()}
     skip_block = ""
     if msg.get("trigger_reason") == "chat_random":
         anti = chat_anti_interrupt_enabled()
@@ -4683,6 +4702,13 @@ def _semantic_dup_check(msg, text, recent_bot):
         if v.startswith("Y"):
             out("AGENT_SEMANTIC_DUP msg_id=%s prev=%.30s now=%.30s"
                 % (msg.get("id"), str(prev)[:30], t[:30]))
+            # 去重器信号（WP-13）：教出来的话和刚才说的重复了——给当前人设
+            # 最近 1 小时内产出的观察各记一次负反馈（开关关着链路不运行）
+            if _evolve_feedback_on():
+                _p = _persona_for_msg(msg)
+                if _p:
+                    qq_evolved.add_feedback(
+                        _p, lambda e, _n=time.time(): _n - e.get("ts", 0) <= 3600, -1)
             return True
     except Exception:
         pass
@@ -4808,6 +4834,9 @@ def _proactive_compose(daemon, chat_type, chat_id):
     ev = evolved_notes(persona_name) if persona_name else {"enabled": False, "notes": []}
     evolved_block = ("\n\n## 自进化风格观察\n" + "\n".join("- %s" % n for n in ev["notes"][-_evolved_inject_n():])
                      if ev["enabled"] and ev["notes"] else "")
+    # 总开关开着时：只带 active、教训与风格分两段（关着保持上面旧拼装不变）
+    if _evolve_feedback_on() and persona_name and ev["enabled"] and ev["notes"]:
+        evolved_block, _ = _evolved_block_v2(persona_name, "## 自进化风格观察")
     mem_scope, mem_id = (("group", chat_id) if chat_type == "group"
                          else ("contact", chat_id))
     mems = memory_snippets(mem_scope, mem_id)
@@ -4869,6 +4898,9 @@ def _proactive_compose_v2(daemon, chat_type, chat_id):
     ev = evolved_notes(persona_name) if persona_name else {"enabled": False, "notes": []}
     evolved_block = ("\n\n## 自进化风格观察\n" + "\n".join("- %s" % n for n in ev["notes"][-_evolved_inject_n():])
                      if ev["enabled"] and ev["notes"] else "")
+    # 总开关开着时：只带 active、教训与风格分两段（关着保持上面旧拼装不变）
+    if _evolve_feedback_on() and persona_name and ev["enabled"] and ev["notes"]:
+        evolved_block, _ = _evolved_block_v2(persona_name, "## 自进化风格观察")
     mem_scope, mem_id = (("group", chat_id) if chat_type == "group"
                          else ("contact", chat_id))
     mems = memory_snippets(mem_scope, mem_id)
@@ -5482,6 +5514,8 @@ _BOTLOOP_QUIET_NOTIFY_TS = {}  # 键：sender_id → 上次私聊主人的时间
 _BOTLOOP_PENDING_LOCK = threading.Lock()
 _BOTLOOP_QUIET_VERDICT_RE = re.compile(
     r"^\s*(真人|机器人)\s*[:：]?\s*(\S.{0,39}?)\s*$")
+# 主人纠正信号（WP-13）的否定词：互聊改判的原话带这些词 = 在否定上一句结论
+_NEG_VERDICT_RE = re.compile(r"不对|你搞错了")
 
 
 def _botloop_quiet_cfg():
@@ -6027,8 +6061,14 @@ def _persona_stack_text(route=None):
     if style:
         parts.append("## 说话风格卡（严格模仿语言风格，不改变身份）\n%s" % style)
     ev = evolved_notes(active_name) if active_name else {"enabled": False, "notes": []}
-    if ev["enabled"] and ev["notes"]:
+    _ev_two = _evolve_feedback_on() and active_name and ev["enabled"] and ev["notes"]
+    if ev["enabled"] and ev["notes"] and not _ev_two:
         parts.append("## 自进化风格观察\n" + "\n".join("- %s" % n for n in ev["notes"][-_evolved_inject_n():]))
+    # 总开关开着时：只带 active、教训与风格分两段（关着保持上面旧拼装不变）
+    if _ev_two:
+        _ev_blk, _ = _evolved_block_v2(active_name, "## 自进化风格观察")
+        if _ev_blk:
+            parts.append(_ev_blk[2:])   # 去掉块首空行（parts 之间由 join 补）
     try:
         parts.append(C.tz_now_info()["line"])
     except Exception:
@@ -6582,6 +6622,10 @@ def _memory_forget(daemon, msg, keywords):
         out("AGENT_MEM_FORGET_FAIL %r" % e)
         return 0
     out("AGENT_MEM_FORGET dropped=%d kw=%s" % (dropped, ",".join(kws)))
+    # 主人纠正信号（WP-13）：真的删掉了条目才记（纠正说明它记错了东西）——
+    # 当前人设最近 24 小时内产出的观察各记一次负反馈；开关关着链路不运行
+    if dropped:
+        _evolve_owner_correction(msg)
     return dropped
 
 
@@ -7378,32 +7422,244 @@ def _caption_loop(daemon):
 
 
 def evolve_tick(daemon, msg, persona):
-    """后台低频提炼：从近期对话总结该人设的风格观察（失败静默）。"""
+    """后台低频提炼：从近期对话总结该人设的风格观察（失败静默）。
+    总开关开着时产出结构化对象（kind/note/evidence，新条目 status=candidate，
+    解析失败退回纯文本：note 照收、kind=style）；关着时提示词与解析写法
+    与从前逐字一致（新条目写新格式但 status=active）。"""
     try:
         history = daemon.history(msg["chat_type"], msg["chat_id"], limit=20)
         conv = "\n".join(("我" if h.get("is_bot") else str(h.get("sender_name", "?"))) +
                           ": " + str(h.get("text", ""))[:80] for h in history)
         if len(conv) < 60:
             return
+        structured = _evolve_feedback_on()
         existing = evolved_notes(persona)["notes"]
-        sys_p = ("你是机器人「%s」的风格观察器。根据以下近期群聊（以\"我\"开头的行是你自己的发言），"
-                 "提炼1-2条你的说话风格观察：哪类表达效果好/群友回应多/什么该多说什么该少说。"
-                 "每条不超过40字，输出纯 JSON 数组（如 [\"观察1\",\"观察2\"]），不要其他文字。"
-                 % persona)
+        if structured:
+            sys_p = ("你是机器人「%s」的风格观察器。根据以下近期群聊（以\"我\"开头的行是你自己的发言），"
+                     "提炼1-2条观察，每条是一个对象："
+                     "kind=lesson（聊砸了/被纠正过的教训）或 style（说话风格：哪类表达效果好/什么该多说少说）；"
+                     "note=观察本身，不超过40字；"
+                     "evidence=触发这条观察的原话摘要，不超过40字，不要带任何昵称或QQ号。"
+                     "输出纯 JSON 数组（如 [{\"kind\":\"style\",\"note\":\"观察\",\"evidence\":\"原话\"}]），不要其他文字。"
+                     % persona)
+        else:
+            sys_p = ("你是机器人「%s」的风格观察器。根据以下近期群聊（以\"我\"开头的行是你自己的发言），"
+                     "提炼1-2条你的说话风格观察：哪类表达效果好/群友回应多/什么该多说什么该少说。"
+                     "每条不超过40字，输出纯 JSON 数组（如 [\"观察1\",\"观察2\"]），不要其他文字。"
+                     % persona)
         if existing:
             sys_p += "\n已有观察（勿重复）：\n" + "\n".join("- " + n for n in existing[-10:])
         _model, text = call_glm_with_fallback(
             [{"role": "system", "content": sys_p},
              {"role": "user", "content": conv[:4000]}], route="memo")
-        m = re.search(r"\[.*?\]", text, re.S)
-        if not m:
-            return
-        notes = [n.strip() for n in json.loads(m.group(0)) if isinstance(n, str) and n.strip()][:2]
+        if structured:
+            notes = _evolve_parse_structured(text)
+        else:
+            m = re.search(r"\[.*?\]", text, re.S)
+            if not m:
+                return
+            notes = [n.strip() for n in json.loads(m.group(0)) if isinstance(n, str) and n.strip()][:2]
         if notes:
             evolved_append(persona, notes)
             out("AGENT_EVOLVE persona=%s +%d" % (persona, len(notes)))
     except Exception as e:
         out("AGENT_EVOLVE_FAIL %r" % e)
+
+
+def _evolve_parse_structured(text):
+    """解析 evolve_tick 的结构化输出（总开关开着时）：[{"kind","note","evidence"}]。
+    数组元素是纯字符串（解析退化的旧写法）→ 照收、kind=style；完全解析不出
+    JSON 数组 → 空列表（静默丢弃，同从前）。最多 2 条。"""
+    m = re.search(r"\[.*?\]", str(text or ""), re.S)
+    if not m:
+        return []
+    try:
+        got = json.loads(m.group(0))
+    except ValueError:
+        return []
+    if not isinstance(got, list):
+        return []
+    out = []
+    for x in got[:2]:
+        if isinstance(x, dict):
+            note = str(x.get("note", "")).strip()
+            if not note:
+                continue
+            kind = str(x.get("kind", "")).strip()
+            out.append({"note": note[:60],
+                        "kind": kind if kind in qq_evolved.KINDS else "style",
+                        "evidence": qq_evolved.clean_evidence(x.get("evidence"))})
+        else:
+            s = str(x).strip()
+            if s:
+                out.append(s[:60])
+    return out[:2]
+
+
+_EVOLVE_LESSON_TITLE = "## 自进化教训（此前聊天中总结的教训，遇到类似情形先想到这些）"
+
+
+def _evolved_block_v2(persona_name, style_title):
+    """总开关开着时的自进化注入：只带 active，风格类与教训类分两段
+    （两段共享 evolved_inject_notes 条数预算，注入总条数不变）。
+    返回 (block, mids)：block 段落拼接格式与单段版一致（段间空一行），
+    mids 是本次注入条目的 mid（对方接续观察登记与 uses 计数用）。
+    没有 active 条目 → ("", [])。"""
+    items = qq_evolved.entries_for_inject(persona_name, _evolved_inject_n(), True)
+    if not items:
+        return "", []
+    style = [e for e in items if e.get("kind") != "lesson"]
+    lesson = [e for e in items if e.get("kind") == "lesson"]
+    segs = []
+    if style:
+        segs.append(style_title + "\n" + "\n".join("- %s" % e["note"] for e in style))
+    if lesson:
+        segs.append(_EVOLVE_LESSON_TITLE + "\n" + "\n".join("- %s" % e["note"] for e in lesson))
+    mids = [e["mid"] for e in items]
+    qq_evolved.touch_uses(persona_name, mids)
+    return "\n\n" + "\n\n".join(segs), mids
+
+
+# ---------------- 自进化反馈（WP-13；总开关 evolve_feedback_enabled，默认关） ----------------
+# 反馈信号全部是本地就能算的（不调模型）：主人纠正（记忆纠错删除/互聊改判
+# 原话带否定词）、去重器命中、对方接续。对方接续是新建采集点：回复发出后
+# 登记待观察（内存表），看门狗线程满 5 分钟后只读聊天历史——绝不发消息、
+# 不碰收件箱、不确认消息（确认收件是水位语义，碰了会重复回复）。任何异常
+# 都吞掉记一行日志：它是旁路观察者，不能拖垮回复。
+_EVOLVE_INJECTED = {}        # msg_id -> {"persona","mids","ts"}（本次回复注入的条目）
+_EVOLVE_INJECTED_MAX = 256
+_EVOLVE_INJECTED_TTL = 600   # 注入登记 10 分钟没人领就过期（回复早该发出/判定过了）
+_EVOLVE_PENDING = []         # 待观察 [{"chat_type","chat_id","sender_id","ts","persona","mids"}]
+_EVOLVE_PENDING_LOCK = threading.Lock()
+_EVOLVE_PENDING_MAX = 200    # 表上限：满了丢最旧的（无界内存表跑几天就是泄漏）
+_EVOLVE_PENDING_TTL = 1800   # 待观察最长留 30 分钟（正常满 5 分钟就会被查掉）
+_EVOLVE_FOLLOWUP_WAIT = 300  # 回复发出后等 5 分钟再看对方接没接
+_EVOLVE_FEEDBACK_THREAD = {"t": None}
+
+
+def _persona_for_msg(msg):
+    """反馈信号记到「当前人设」：与 _build_messages_impl 同一条路由规则
+    （分对象路由 → 全局激活）。观察是按人设积累的，串了会把 A 人设的教训
+    算到 B 头上。"""
+    try:
+        routed, _src = persona_for(msg.get("chat_type"), msg.get("chat_id"),
+                                   msg.get("sender_id"))
+        return routed or load_persona_collection()[1]
+    except Exception:
+        return ""
+
+
+def _evolve_owner_correction(msg):
+    """主人纠正信号：当前人设最近 24 小时内产出的条目各记一次负反馈
+    （纠正说明它记错了东西/说错了话）。调用点：_memory_forget 删除成功处、
+    互聊改判原话含否定词处。开关关着时整条链路不运行。"""
+    if not _evolve_feedback_on():
+        return
+    _p = _persona_for_msg(msg)
+    if not _p:
+        return
+    qq_evolved.add_feedback(_p, lambda e, _n=time.time(): _n - e.get("ts", 0) <= 86400, -1)
+
+
+def _evolve_injected_for(msg_id):
+    """取出（并清掉）这条消息注入的观察 mid；表有上限、按时间过期。"""
+    key = str(msg_id or "")
+    now = time.time()
+    with _EVOLVE_PENDING_LOCK:
+        for k in [k for k, v in _EVOLVE_INJECTED.items()
+                  if now - v.get("ts", 0) > _EVOLVE_INJECTED_TTL]:
+            _EVOLVE_INJECTED.pop(k, None)
+        while len(_EVOLVE_INJECTED) >= _EVOLVE_INJECTED_MAX:
+            _EVOLVE_INJECTED.pop(next(iter(_EVOLVE_INJECTED)))
+        rec = _EVOLVE_INJECTED.pop(key, None) if key else None
+    return rec or {"persona": "", "mids": [], "ts": 0.0}
+
+
+def _evolve_watch_register(daemon, msg, persona, mids):
+    """回复真的发出后登记待观察（只登记，不发任何东西）。表满丢最旧，
+    登记时顺手清过期。首次登记时拉起看门狗线程。"""
+    now = time.time()
+    with _EVOLVE_PENDING_LOCK:
+        _EVOLVE_PENDING[:] = [p for p in _EVOLVE_PENDING
+                              if now - p.get("ts", 0) < _EVOLVE_PENDING_TTL]
+        while len(_EVOLVE_PENDING) >= _EVOLVE_PENDING_MAX:
+            _EVOLVE_PENDING.pop(0)
+        _EVOLVE_PENDING.append({"chat_type": msg["chat_type"], "chat_id": msg["chat_id"],
+                                "sender_id": msg.get("sender_id"), "ts": now,
+                                "persona": persona, "mids": list(mids or [])})
+    _evolve_feedback_start()
+
+
+def _evolve_feedback_tick(daemon, now=None):
+    """处理满 5 分钟的待观察：对每条查一次聊天历史（只读）——同一发送者在
+    回复后 5 分钟内又说话 → 注入的条目各记一次正反馈；没有 → 不记（不说话
+    的原因太多，不做负反馈）。查完（或超窗）即从表里清掉。daemon.history
+    抛异常只记一行日志，条目照常清掉，绝不抛到调用方。"""
+    now = time.time() if now is None else float(now)
+    due = []
+    with _EVOLVE_PENDING_LOCK:
+        keep = []
+        for p in _EVOLVE_PENDING:
+            age = now - p.get("ts", 0)
+            if age >= _EVOLVE_FOLLOWUP_WAIT:
+                due.append(p)
+            elif age >= _EVOLVE_PENDING_TTL:
+                pass    # 过期丢弃（理论上到不了：满 5 分钟就该被查掉）
+            else:
+                keep.append(p)
+        _EVOLVE_PENDING[:] = keep
+    for p in due:
+        try:
+            hist = daemon.history(p["chat_type"], p["chat_id"], limit=40)
+            followed = False
+            for h in hist or []:
+                if h.get("is_bot"):
+                    continue
+                if str(h.get("sender_id")) != str(p.get("sender_id")):
+                    continue
+                if p["ts"] < float(h.get("ts", 0) or 0) <= p["ts"] + _EVOLVE_FOLLOWUP_WAIT:
+                    followed = True
+                    break
+            if followed and p.get("persona") and p.get("mids"):
+                qq_evolved.add_feedback(p["persona"],
+                                        lambda e, _m=set(p["mids"]): e.get("mid") in _m,
+                                        1, now=now)
+                out("AGENT_EVOLVE_FOLLOWUP persona=%s +1 mids=%d"
+                    % (p["persona"], len(p["mids"])))
+        except Exception as e:
+            try:
+                out("AGENT_EVOLVE_FEEDBACK_ERR %r" % e)
+            except Exception:
+                pass
+
+
+def _evolve_feedback_loop():
+    """看门狗：每 30 秒一拍。守护线程；任何异常都吞掉记一行日志，绝不抛到
+    主流程（它只是个旁路观察者）。"""
+    while True:
+        time.sleep(30)
+        try:
+            _evolve_feedback_tick(_ADMIN_DAEMON.get("d"))
+        except Exception as e:
+            try:
+                out("AGENT_EVOLVE_FEEDBACK_LOOP_FAIL %r" % e)
+            except Exception:
+                pass
+
+
+def _evolve_feedback_start():
+    """拉起看门狗（只在真的登记了待观察时发生——开关关着整条链路不运行，
+    不会有线程空转）。已在跑就不重复起。"""
+    t = _EVOLVE_FEEDBACK_THREAD["t"]
+    if t is not None and t.is_alive():
+        return
+    with _EVOLVE_PENDING_LOCK:
+        t = _EVOLVE_FEEDBACK_THREAD["t"]
+        if t is None or not t.is_alive():
+            t = threading.Thread(target=_evolve_feedback_loop, daemon=True,
+                                 name="evolve-feedback")
+            _EVOLVE_FEEDBACK_THREAD["t"] = t
+            t.start()
 
 
 # ---------------- MCP 服务桥（主人专属外部工具；协议同 [CMD]：动作行+结果回喂） ----------------
@@ -8355,6 +8611,10 @@ def process(daemon, msg):
                 _bbot = _iv[0] == "bot"
                 _bent = _iv[1]
                 _via = "intent"
+                # 主人纠正信号（WP-13）：改判原话带否定词（不对/你搞错了）
+                # = 此前的结论错了——给当前人设最近 24h 的观察记负反馈
+                if _NEG_VERDICT_RE.search(str(msg.get("text") or "")):
+                    _evolve_owner_correction(msg)
         if _bent is not None:
             _vok = True
             try:
@@ -9337,6 +9597,13 @@ def process(daemon, msg):
                 _tool_commit_pending(msg, _send_r)
                 # A·记录本次话题（供 60 秒内同话题二次触发的轻提示判定）
                 _topic_remember(msg, " ".join(texts))
+                # 对方接续观察（WP-13）：回复真的发出才登记待观察；开关关=
+                # 整条反馈链路不运行（不登记、不起看门狗、之后也不读历史）
+                if _evolve_feedback_on() and (
+                        not isinstance(_send_r, dict) or _send_r.get("ok", True)):
+                    _inj = _evolve_injected_for(msg.get("id"))
+                    if _inj["persona"] and _inj["mids"]:
+                        _evolve_watch_register(daemon, msg, _inj["persona"], _inj["mids"])
         if stickers:
             for sid in stickers:
                 path = sticker_file_path(sid, active_persona)
@@ -10461,7 +10728,10 @@ def _review_window_lines():
 
 def _daily_review_once(daemon):
     """复盘上次以来的运行表现 → GLM 提炼风格观察 → 写入自进化 → 日报发主人。
-    顺带：刷新今日热点简报（C2）+ 增量更新群成员画像（E）。"""
+    （热点简报只读 hot_brief.json——文件由热点插件写，本函数不刷新；群成员
+    画像归「插件 → 群成员画像」，也不在本函数内。末尾对自进化条目做一次
+    归纳：候选攒够正反馈转生效、连续负反馈停用、删过期的、生效封顶——
+    总开关 evolve_feedback_enabled 开着才运行。）"""
     import io
     lines, end_pos = _review_window_lines()
     if end_pos:
@@ -10569,6 +10839,17 @@ def _daily_review_once(daemon):
                     f.unlink(missing_ok=True)
     except Exception as e:
         out("AGENT_SUMMARY_SAVE_FAIL %r" % e)
+    # 自进化归纳（WP-13）：candidate 攒够正反馈转 active、连续 3 天负反馈
+    # 停用、retired 满 30 天删除、生效条目封顶——只在总开关开着时运行
+    if _evolve_feedback_on():
+        try:
+            _st = qq_evolved.settle(active, time.time(), max_active=_evolved_active_max())
+            if _st and any(_st.values()):
+                out("AGENT_EVOLVE_SETTLE persona=%s promoted=%d retired=%d deleted=%d demoted=%d"
+                    % (active, _st["promoted"], _st["retired"], _st["deleted"],
+                       _st["demoted"]))
+        except Exception as e:
+            out("AGENT_EVOLVE_SETTLE_FAIL %r" % e)
     out("AGENT_REVIEW_DONE done=%d skip=%d err=%d notes=%d"
         % (done, skip, err, len(notes)))
 

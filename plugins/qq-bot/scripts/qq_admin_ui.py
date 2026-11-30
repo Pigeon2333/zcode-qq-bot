@@ -31,6 +31,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import qq_common as C
+import qq_evolved
 import qq_memory
 import qq_services as S
 
@@ -2200,8 +2201,9 @@ async function vFile(kind){
    const per=10, pages=Math.max(1,Math.ceil(all.length/per));
    const pg=Math.min(window['_evPg_'+p.name]||1,pages);
    const shown=all.slice((pg-1)*per,pg*per);
+   const stLabel={candidate:'候选',active:'生效',retired:'已停用'};
    const notesHtml=all.length
-    ?('<div class="k" style="margin-top:8px">'+shown.map(n=>'- '+esc(n)).join('<br>')+'</div>'
+    ?('<div class="k" style="margin-top:8px">'+shown.map(n=>'- '+esc(n.note||'')+' <span style="opacity:.75">（'+(stLabel[n.status]||n.status||'生效')+(n.kind==='lesson'?' · 教训':'')+'，+'+(n.pos||0)+' / -'+(n.neg||0)+(n.uses?' · 注入'+n.uses+'次':'')+'）</span>').join('<br>')+'</div>'
       +(pages>1?'<div style="display:flex;gap:8px;align-items:center;margin-top:6px"><button class="act ghost" style="margin:0;padding:2px 10px;font-size:12px" onclick="evPage(\''+esc(p.name)+'\','+(pg-1)+')" '+(pg<=1?'disabled':'')+'>上一页</button><span class="k">第 '+pg+'/'+pages+' 页（共 '+all.length+' 条，注入最新 '+inj+' 条）</span><button class="act ghost" style="margin:0;padding:2px 10px;font-size:12px" onclick="evPage(\''+esc(p.name)+'\','+(pg+1)+')" '+(pg>=pages?'disabled':'')+'>下一页</button></div>':''))
     :'<div class="k" style="margin-top:6px">（尚无积累：机器人每 6 次回复会自动从群聊中提炼 1-2 条风格观察）</div>';
    const clearBtn=all.length
@@ -2216,8 +2218,9 @@ async function vFile(kind){
   }).join('');
   const injTok=Math.round(inj*35);
   evHtml='<div class="card"><div class="k">自进化风格（绑定人设：机器人聊天中自动积累表达经验，注入到对应人设的提示词；可随时开关/清空，与人设卡叠加生效）<br>'
+   +'用聊天反馈筛选 <input type="checkbox" '+(ev.feedback_enabled?'checked':'')+' onchange="saveKVLoad(\'/api/app-config\',{evolve_feedback_enabled:this.checked},this.checked?\'已开启：新观察先记为候选，攒够正反馈才生效、连续负反馈停用，注入只带生效的\':\'已关闭：全部观察照旧注入（行为同从前）\')">　'
    +'保留上限 <input type="number" min="30" max="300" step="10" value="'+mx+'" style="width:64px" onchange="saveEvMax(this.value)"> 条（30–300；只影响存档保留与回看，上限满了自动挤掉最旧的）　'
-   +'注入 <input type="number" min="4" max="40" step="1" value="'+inj+'" style="width:56px" onchange="saveEvInj(this.value)"> 条（4–40）</div>'
+   +'注入 <input type="number" min="4" max="40" step="1" value="'+inj+'" style="width:56px" onchange="saveEvInj(this.value)"> 条（4–40；生效封顶 '+ (ev.active_max||20) +' 条）</div>'
    +'<div class="k" style="margin-top:4px">⚠ <b>注入条数直接影响消耗</b>：每条观察 ≈35 token，注入 '+inj+' 条 ≈ '+injTok+' token/条回复。调高=她带着更多积累说话（语气更稳定），但每次回复都更贵、更慢；过多的旧观察也可能和当前话题不搭。调低则反之。改完即时生效。</div>'
    +'<div style="margin-top:10px">'+(rows||'<i class="k">暂无人设</i>')+'</div></div>';
  }
@@ -6112,8 +6115,19 @@ class UiHandler(BaseHTTPRequestHandler):
                     if str(name).startswith("_"):
                         continue
                     entry = data.get(name) if isinstance(data, dict) else None
-                    notes = [str(n.get("note", "")) for n in (entry or {}).get("notes", [])
-                             if isinstance(n, dict) and n.get("note")] if isinstance(entry, dict) else []
+                    notes = []
+                    if isinstance(entry, dict):
+                        for i, n in enumerate(entry.get("notes", [])):
+                            # 读时兜底（qq_evolved.normalize）：旧 {ts,note} 条目
+                            # 补 kind/status/score/uses/feedback 的缺省值
+                            if not (isinstance(n, dict) and str(n.get("note", "")).strip()):
+                                continue
+                            e = qq_evolved.normalize(n, i)
+                            notes.append({"note": e["note"], "kind": e["kind"],
+                                          "status": e["status"], "score": e["score"],
+                                          "uses": e["uses"], "evidence": e["evidence"],
+                                          "pos": e["feedback"]["pos"],
+                                          "neg": e["feedback"]["neg"]})
                     rows.append({"name": str(name), "active": name == active,
                                  "enabled": bool(entry.get("enabled", True)) if isinstance(entry, dict) else True,
                                  "notes": notes})
@@ -6126,9 +6140,15 @@ class UiHandler(BaseHTTPRequestHandler):
                 inj = max(4, min(40, int(cfg2.get("evolved_inject_notes") or 12)))
             except (TypeError, ValueError):
                 inj = 12
+            try:
+                amax = max(20, min(100, int(cfg2.get("evolved_active_max") or 20)))
+            except (TypeError, ValueError):
+                amax = 20
             return self._reply(200, {"ok": True, "personas": rows,
                                      "max_notes": maxn,
-                                     "inject_notes": inj})
+                                     "inject_notes": inj,
+                                     "feedback_enabled": bool(cfg2.get("evolve_feedback_enabled")),
+                                     "active_max": amax})
         if u.path == "/api/file":
             kind = q.get("kind")
             if kind == "persona":
@@ -8100,8 +8120,11 @@ class UiHandler(BaseHTTPRequestHandler):
                 cleaned["device_ctrl_2fa"] = bool(cfg_in["device_ctrl_2fa"])
             if "owner_auth_code_enabled" in cfg_in:
                 cleaned["owner_auth_code_enabled"] = bool(cfg_in["owner_auth_code_enabled"])
-            # 修复：这两个键此前不在白名单里，自进化卡上「保留上限 / 注入条数」
-            # 两个输入框保存的值一直被静默丢弃（取整、钳范围、坏值回默认）
+            # 自进化（WP-13）：反馈总开关＋生效封顶；顺带修复既有缺陷——
+            # 「保留上限 / 注入条数」两个键此前不在白名单里，自进化卡上那两个
+            # 输入框保存的值一直被静默丢弃（取整、钳范围、坏值回默认）
+            if "evolve_feedback_enabled" in cfg_in:
+                cleaned["evolve_feedback_enabled"] = bool(cfg_in["evolve_feedback_enabled"])
             if "evolved_max_notes" in cfg_in:
                 try:
                     cleaned["evolved_max_notes"] = max(30, min(300, int(cfg_in["evolved_max_notes"])))
@@ -8112,6 +8135,11 @@ class UiHandler(BaseHTTPRequestHandler):
                     cleaned["evolved_inject_notes"] = max(4, min(40, int(cfg_in["evolved_inject_notes"])))
                 except (TypeError, ValueError):
                     cleaned["evolved_inject_notes"] = 12
+            if "evolved_active_max" in cfg_in:
+                try:
+                    cleaned["evolved_active_max"] = max(20, min(100, int(cfg_in["evolved_active_max"])))
+                except (TypeError, ValueError):
+                    cleaned["evolved_active_max"] = 20
             if "device_ctrl_protected_dirs" in cfg_in:
                 dirs = cfg_in["device_ctrl_protected_dirs"]
                 if not isinstance(dirs, list) or len(dirs) > 20:
