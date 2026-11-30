@@ -1976,9 +1976,12 @@ with patched(A, log_usage=lambda *x, **k: None, _log_context_dump=lambda *x, **k
         _memo_seq[0] += 1
         dm = NullDaemon(history=history or [])
         msg = group_msg("好的", "m23", [], sender=sender)
+        # WP-11：写入已收口 qq_memory（A._append_memory 已删）；桩改打在新实现
+        # 被 remember 调用的无锁写入口上（断言与 chk 一字未动，2026-11-30 授权）
         with patched(A, MEMORY_STREAM_PATH=os.path.join(_tmp23, "mem_%d.jsonl" % _memo_seq[0]),
-                     _append_memory=lambda rec: recs.append(rec),
-                     is_owner=lambda m: owner):
+                     is_owner=lambda m: owner), \
+                patched(A.qq_memory,
+                        _append_locked=lambda path, rec: recs.append(rec)):
             LOG.clear()
             A._emit_memo(dm, msg, memo)
         return recs, [x for x in LOG if x.startswith("MEMO_DROP_FOREIGN")]

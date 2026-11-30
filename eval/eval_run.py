@@ -16,14 +16,25 @@
 
 v2 / json 直接调用被测代码里的 _reply_gate_v2 / _generate_reply_v2，
 模型调用替换成「固定单模型 + 记账」的实现，所以评测的就是将来上线的那条路径。
-只读生产配置与人设；不写任何生产文件，不发送任何消息。
-结果写到 ~/.zcode-qq-bot/eval/runs/<tag>.jsonl。
+不发送任何消息；结果写到 ~/.zcode-qq-bot/eval/runs/<tag>.jsonl。
+
+评测隔离（16.5，随 WP-11 修）：import 被测模块之前，若调用方没给
+QQBOT_DATA_DIR，自动指到 <系统临时目录>/qqbot_eval_iso_<时间戳>_<pid>/
+（不往 ~/.zcode-qq-bot/eval/ 顶层写任何新条目），并从生产数据目录只读复制
+比对需要的配置白名单（reply_config / app_config / model_chain / personas /
+styles / group_whitelist / botloop_verdicts；不含生产记忆 memory_stream /
+evolved，也绝不含 api_keys / token / ui_token / private_config / mcp 等密钥
+隐私文件）——导出的提示词里因此不再有生产记忆，golden_compare 比对不会随
+生产记忆变化假红。正常跑完删掉自建的隔离目录。调用方已设 QQBOT_DATA_DIR 时
+不动它。--dry 只构造提示词不调模型，不受影响。
 """
 import argparse
+import atexit
 import concurrent.futures
 import functools
 import json
 import os
+import shutil
 import statistics
 import sys
 import threading
@@ -133,6 +144,22 @@ def main():
     # 走被测代码的真实处理流程（--no-reply-v2 时只开 v2 提示词）
     pipe = a.mode in ("v2", "json") and not a.no_reply_v2
 
+    # 评测隔离（16.5）：必须在 import 被测模块之前生效（DATA_DIR 在 import 时定死）
+    iso_dir = EC.setup_agent_isolation()
+    if iso_dir:
+        def _rm_iso_dir():
+            """正常跑完删掉本次自建的隔离目录（调用方自设的不删）。先关 agent
+            的 usage_log 句柄——Windows 下句柄不关删不掉文件；异常退出不清理，
+            目录留在系统临时目录里，不在 eval/ 下。"""
+            try:
+                import qq_bot_agent as _loaded
+                for _h in list(_loaded._usage_log.handlers):
+                    _h.close()
+                    _loaded._usage_log.removeHandler(_h)
+            except Exception:
+                pass
+            shutil.rmtree(iso_dir, ignore_errors=True)
+        atexit.register(_rm_iso_dir)
     A, D, C = load_agent(a.src)
     # 评测进程不得产生任何生产副作用
     A.log_usage = lambda *x, **k: None

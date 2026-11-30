@@ -42,6 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import qq_commands
 import qq_common as C
+import qq_memory
 import qq_scheduler
 import qq_tools
 import qq_tools_builtin
@@ -176,57 +177,9 @@ COOLDOWN_SECONDS = 300
 
 BOT_NAME = "藤原妹紅"
 
-
-_MEM_MAX_BYTES = 8 * 1024 * 1024   # 记忆流水轮转阈值（8MB；超出保最近 4MB）
-_MEM_ROTATE_OK = {"ts": 0.0}        # 上次轮转时刻（1 小时节流，避免频繁重写）
-_MEM_LOCK = threading.Lock()        # 追加/查重/轮转/纠错重写共用（并行工作线程）
-
-
-def _append_memory(rec):
-    """追加一条记忆到 JSONL：每次即开即闭（不用常驻 FileHandler——
-    长期持有句柄会挡住管理 UI 对该文件的原子重写，Windows 下 replace 被拒）。
-    调用方须已持 _MEM_LOCK（persist_memo / 本函数的轮转分支各自包好）。
-    P2：超 8MB 自动轮转保最近一半（memory_snippets 每消息全量扫描，
-    无限增长会线性拖慢；8MB≈3 万条，日常几年也够，真超了也只留新一半）。"""
-    try:
-        with open(MEMORY_STREAM_PATH, "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        now = time.time()
-        if now - _MEM_ROTATE_OK["ts"] > 3600 and \
-                os.path.getsize(MEMORY_STREAM_PATH) > _MEM_MAX_BYTES:
-            _MEM_ROTATE_OK["ts"] = now
-            try:
-                with open(MEMORY_STREAM_PATH, "r", encoding="utf-8") as f:
-                    lines = f.readlines()
-                # （本函数整体在 _MEM_LOCK 内执行：轮转重写期间不会有并发追加
-                # 插进 readlines 与 replace 之间丢行）
-                keep = _MEM_MAX_BYTES // 2
-                kept, size = [], 0
-                for ln in reversed(lines):
-                    size += len(ln.encode("utf-8"))
-                    kept.append(ln)
-                    if size >= keep:
-                        break
-                kept.reverse()
-                import tempfile as _tf
-                _fd, _tpath = _tf.mkstemp(
-                    dir=os.path.dirname(MEMORY_STREAM_PATH) or ".",
-                    prefix="memrot_", suffix=".tmp")
-                try:
-                    with os.fdopen(_fd, "w", encoding="utf-8") as f:
-                        f.writelines(kept)
-                    os.replace(_tpath, MEMORY_STREAM_PATH)
-                except OSError:
-                    try:
-                        os.unlink(_tpath)
-                    except OSError:
-                        pass
-                    raise
-                out("MEMORY_ROTATED %d->%d lines" % (len(lines), len(kept)))
-            except OSError as e:
-                out("MEMORY_ROTATE_FAIL %r" % e)
-    except OSError:
-        pass
+# 记忆的存储 / 检索 / 打分已收口 qq_memory（WP-11）：追加、24h 查重、同一条
+# 事实更新、纠错、轮转、命中统计全部走模块内同一把锁与原子写；本模块只留
+# 薄包装（persist_memo / memory_snippets / _memory_forget，签名不变）。
 
 
 class Runtime:
@@ -440,6 +393,9 @@ def out(line):
     日期不能省：agent.log 多天累积 + 多进程交错追加，只带时分秒的历史行
     会和今天的行混排，把已修复的旧崩溃当成现行故障（11-09 排查实录）。"""
     print("[%s] %s" % (time.strftime("%m-%d %H:%M:%S"), line), flush=True)
+
+
+qq_memory.log = out   # 记忆模块的轮转/失败日志走同一个出口（MEMORY_ROTATED 等）
 
 
 _RE_RESET_AT = re.compile(r"(\d{4}-\d{2}-\d{2})\s+(\d{1,2}:\d{2}:\d{2})")
@@ -1265,27 +1221,11 @@ def call_glm_with_fallback(messages, text_ctx="", budget_sec=None, route="reply"
 
 def memory_snippets(scope, cid, limit=12):
     """从记忆流水（常量路径 JSONL）取该对象最近记忆。
-    P2：倒序读 + 攒够 limit*3 即停——新记忆在文件尾，顺序全量扫描
-    （文件随年月无限增长）在活跃对象上白读 99% 的旧行。"""
-    items = []
-    try:
-        with open(MEMORY_STREAM_PATH, "r", encoding="utf-8") as f:
-            lines = f.readlines()
-        for ln in reversed(lines):
-            try:
-                rec = json.loads(ln)
-            except ValueError:
-                continue
-            if rec.get("scope") == scope and str(rec.get("id")) == str(cid):
-                items.append("[%s] %s" % (
-                    time.strftime("%m-%d", time.localtime(rec.get("ts", 0))),
-                    str(rec.get("text", ""))[:150]))
-                if len(items) >= limit * 3:
-                    break
-        items.reverse()
-    except OSError:
-        return []
-    return items[-limit:]
+    实现已收口 qq_memory（WP-11）：recall(recent) 倒序读 + 攒够 limit*3 即停
+    ——新记忆在文件尾，顺序全量扫描在活跃对象上白读 99% 的旧行；render 出
+    「[MM-DD] 文本（截150字）」。返回值与改前逐字节一致（只换实现不换表现）。"""
+    return qq_memory.render(
+        qq_memory.recall(MEMORY_STREAM_PATH, scope, cid, limit))[-limit:]
 
 
 def load_persona_collection():
@@ -4530,29 +4470,12 @@ def _norm_dup(s):
     return re.sub(r"\s+", "", str(s or ""))
 
 
-_STOPWORDS = set("了吗呢吧呀哦啊哈嗯嘿呢嘛啦咯咯的了是我你他她它们这个那个什么怎么"
-                 "要不要没有有点挺蛮好很挺再又就都还也和跟被把让想去说的"
-                 "一二三四五六七八九十现在刚才然后所以但是因为如果".split()) | \
-    {"我们", "你们", "他们", "可以", "一下", "有点", "感觉", "今天", "明天",
-     "还是", "或者", "东西", "时候", "什么", "怎么", "可能"}
-
 _TOPIC_KW_RE = re.compile(r"[\u4e00-\u9fff]{2,4}|[a-zA-Z]{3,}")
 
 
-def _content_keywords(text):
-    """内容关键词（用于主题复读判定）：中文段切成 2/3 字滑窗 n-gram（去停用词），
-    英文取 3+ 字母词。n-gram 天然对齐，不受贪婪切词错位影响。"""
-    text = str(text or "")
-    out = set()
-    for run in re.findall(r"[\u4e00-\u9fff]+", text):
-        for n in (2, 3):
-            for i in range(len(run) - n + 1):
-                g = run[i:i + n]
-                if g not in _STOPWORDS:
-                    out.add(g)
-    for w in re.findall(r"[a-zA-Z]{3,}", text):
-        out.add(w.lower())
-    return set(list(out)[:48])
+# 内容关键词已搬 qq_memory.content_keywords（WP-11；WP-12 打分也用它），
+# 原处留别名，现有调用点不动：
+_content_keywords = qq_memory.content_keywords
 
 
 # 历史行格式「- 名字(QQ:xxx): 内容」——模型照抄历史行/触发行时都要能识别剔除
@@ -5163,14 +5086,8 @@ def _proactive_tick(daemon):
         out("AGENT_PROACTIVE_FAIL chat=%s/%s %r" % (chat_type, chat_id, e))
 
 
-def _memo_same_source(a, b):
-    """同源判定：归一化后互为前缀（公共前缀≥6字且一方是另一方前缀），
-    抓住同文、截断变体、加语气词变体。"""
-    a, b = _norm_dup(a), _norm_dup(b)
-    n = min(len(a), len(b))
-    if n < 6:
-        return False
-    return a[:n] == b[:n]
+# 同源判定（24h 查重用）已搬 qq_memory.same_source（WP-11），原处留别名：
+_memo_same_source = qq_memory.same_source
 
 
 
@@ -6595,69 +6512,46 @@ def _devctrl_search(pattern):
 
 
 def persist_memo(scope, cid, text):
-    """写一条记忆；同源文本 24 小时内已写过则跳过（互为前缀防变体绕过）。
-    查重→追加整段持 _MEM_LOCK：多个工作线程同时写记忆时不会双双过查重
-    或在轮转重写窗口里丢行（锁内只有文件 IO，不调模型不发网络）。"""
-    key = _norm_dup(text)[:18]
-    with _MEM_LOCK:
-        if key:
-            try:
-                with open(MEMORY_STREAM_PATH, "r", encoding="utf-8") as f:
-                    lines = f.readlines()[-400:]
-                now = time.time()
-                for ln in lines:
-                    try:
-                        r = json.loads(ln)
-                    except ValueError:
-                        continue
-                    if r.get("ts", 0) > now - 86400 \
-                            and _memo_same_source(r.get("text", ""), text):
-                        out("AGENT_MEMO_DUP skip（24h 内已记过同源记忆）")
-                        return
-            except OSError:
-                pass
-        _append_memory({"ts": int(time.time()), "scope": scope,
-                        "id": str(cid), "text": text})
+    """写一条记忆；同源文本 24 小时内已写过则跳过（互为前缀防变体绕过）；
+    同一条事实（白名单相对时间词变体 / ≥10 字前缀，判定见 qq_memory.same_fact）
+    改旧条目而不是追加。查重→判定→写整段在 qq_memory 模块锁内：多个工作线程
+    同时写记忆时不会双双过查重、不会在轮转重写窗口里丢行（锁内只有文件 IO，
+    不调模型不发网络）。kind / src 用确定性规则（本版只写不用）：主人私聊
+    主人说的 → owner，其余 → heard；kind 由 qq_memory.infer_kind 按文本+src 推。"""
+    src = "owner" if (scope == "contact" and str(cid) == str(owner_qq())) else "heard"
+    try:
+        result, _mid = qq_memory.remember(
+            MEMORY_STREAM_PATH, scope, cid, text,
+            qq_memory.infer_kind(text, src), src, 0.5)
+    except Exception as e:
+        out("AGENT_MEMO_FAIL %r" % e)
+        return
+    if result == "dup":
+        out("AGENT_MEMO_DUP skip（24h 内已记过同源记忆）")
+        return
+    if result == "skip":
+        return
     out("AGENT_MEMO scope=%s id=%s text=%.40s" % (scope, cid, text))
 
 
 def _memory_forget(daemon, msg, keywords):
     """记忆纠错（仅主人）：删掉文本含关键词的记忆行（物理重写流水文件）。
     模型记错张冠李戴时，主人一句"我没说过"即可让它自愈——错误记忆继续
-    存在只会被反复引用，越描越黑（草莓糖事故）。"""
+    存在只会被反复引用，越描越黑（草莓糖事故）。删除实现已收口
+    qq_memory.forget（模块锁 + 原子重写），本函数只留主人判定、关键词
+    归一与日志（AGENT_MEM_FORGET / _FAIL 两行日志保持不变）。"""
     if not keywords or not is_owner(msg):
         return 0
     kws = [k.strip().lower() for k in keywords if len(k.strip()) >= 2][:3]
     if not kws:
         return 0
     try:
-        with _MEM_LOCK:
-            with open(MEMORY_STREAM_PATH, "r", encoding="utf-8") as f:
-                lines = f.readlines()
-            keep, dropped = [], 0
-            for ln in lines:
-                try:
-                    rec = json.loads(ln)
-                    txt = str(rec.get("text") or "").lower()
-                except ValueError:
-                    keep.append(ln)
-                    continue
-                if txt and any(k in txt for k in kws):
-                    dropped += 1
-                    continue
-                keep.append(ln)
-            if dropped:
-                import tempfile as _tf
-                _fd, _tp = _tf.mkstemp(dir=os.path.dirname(MEMORY_STREAM_PATH) or ".",
-                                        prefix="memfg_", suffix=".tmp")
-                with os.fdopen(_fd, "w", encoding="utf-8") as f:
-                    f.writelines(keep)
-                os.replace(_tp, MEMORY_STREAM_PATH)
-        out("AGENT_MEM_FORGET dropped=%d kw=%s" % (dropped, ",".join(kws)))
-        return dropped
+        dropped = qq_memory.forget(MEMORY_STREAM_PATH, kws)
     except Exception as e:
         out("AGENT_MEM_FORGET_FAIL %r" % e)
         return 0
+    out("AGENT_MEM_FORGET dropped=%d kw=%s" % (dropped, ",".join(kws)))
+    return dropped
 
 
 def _sanitize_memo_text(text):

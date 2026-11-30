@@ -730,7 +730,8 @@ def reset_state():
       _BOTLOOP_QUIET_PENDING/_NOTIFY_TS(5376-5377)  待改判表与限频——跨消息。
       _MCP_IDX_CACHE(9713)         MCP 索引 60 秒缓存——跨场景。
       _task_hist/_task_busy(1901-1902)  任务桥限频——进程级。
-      _MEM_ROTATE_OK(181)          记忆轮转节流——进程级；
+      qq_memory._ROTATE_OK         记忆轮转节流——进程级（WP-11 起状态搬进
+                                   qq_memory，A 侧不再有 _MEM_ROTATE_OK）。
       MEMORY_STREAM_PATH 文件      记忆流水在临时数据目录，删除防跨场景注入。
       _VISION_PROBE/_REMINDED(6678-6679)、_NO/_OK_VISION_MODELS(1954-1955)
                                    识图探测缓存——跨消息。
@@ -750,10 +751,13 @@ def reset_state():
                        ("_DEVCTRL_AUTH", {"ok_until": 0.0}),
                        ("_DEVCTRL_ASK", {"until": 0.0}),
                        ("_DEVCTRL_SESSION", {"msgs": [], "noticed": False}),
-                       ("_MEM_ROTATE_OK", {"ts": 0.0}),
                        ("_MCP_IDX_CACHE", {"ts": 0.0, "rows": None})):
         getattr(A, name).clear()
         getattr(A, name).update(init)
+    # 记忆轮转节流自 WP-11 起住在 qq_memory（A._MEM_ROTATE_OK 已删）：
+    # 清单里只剩这一个搬家的，就地清 qq_memory 的同构状态（{"ts": 0.0}）
+    A.qq_memory._ROTATE_OK.clear()
+    A.qq_memory._ROTATE_OK.update({"ts": 0.0})
     A._TOPIC_LAST.clear()
     with A._CAP["lock"]:
         A._CAP["by_mid"].clear()

@@ -31,6 +31,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import qq_common as C
+import qq_memory
 import qq_services as S
 
 DATA_DIR = C.DATA_DIR
@@ -3510,7 +3511,7 @@ async function vMemory(){
  const memAll=_memFilter(window._memData);
  const total=memAll.length;
  const paged=memAll.slice(_memPage*_PAGE,(_memPage+1)*_PAGE);
- const rows=paged.map(r=>`<tr><td class="mono">${esc(r.time)}</td><td>${r.scope==='group'?'群':'人'}</td><td class="mono">${esc(String(r.id))}</td><td>${esc(r.text)}</td>
+ const rows=paged.map(r=>`<tr><td class="mono">${esc(r.time)}</td><td>${r.scope==='group'?'群':'人'}</td><td class="mono">${esc(String(r.id))}</td><td class="k">${esc(r.kind||'')}</td><td class="k">${esc(r.src||'')}</td><td>${esc(r.text)}</td>
   <td><button class="act ghost" style="margin:0;padding:3px 10px;font-size:12px" onclick="editMemo(${r.idx})">编辑</button>
   <button class="act ghost danger" style="margin:0;padding:3px 10px;font-size:12px" onclick="delMemo(${r.idx})">删除</button></td></tr>`).join('');
  const profAll=_profFilter(window._profData);
@@ -3531,7 +3532,7 @@ async function vMemory(){
  $('#view').innerHTML=head('长期记忆流水（自治大脑自动写入；改动即时生效，机器人下一轮对话即用新记忆）')+saveHint('每条记忆可单独编辑/删除（删除需确认）；也可手动新增一条（选择群或联系人）。')+
  `<div class="card">
  ${srchBox('mem','搜索记忆内容（模糊）','群号/人QQ','memQSet')}
- <table class="memtbl"><tr><th>时间</th><th>类型</th><th>对象</th><th>内容</th><th>操作</th></tr>${rows||'<tr><td colspan=5 class="k">空</td></tr>'}</table>
+ <table class="memtbl"><tr><th>时间</th><th>类型</th><th>对象</th><th>类别</th><th>来源</th><th>内容</th><th>操作</th></tr>${rows||'<tr><td colspan=7 class="k">空</td></tr>'}</table>
  ${pgn(_memPage,total,'memPage')}
  <div style="display:flex;gap:8px;margin-top:10px"><button class="act" onclick="addMemo()">手动新增一条记忆</button>
  <button class="act ghost danger" onclick="clearMem()">清空全部记忆流水</button></div></div>
@@ -6138,6 +6139,7 @@ class UiHandler(BaseHTTPRequestHandler):
                             r = json.loads(ln)
                         except ValueError:
                             continue
+                        r = qq_memory.normalize(r, i)  # 旧条目补 kind/src/conf/hits/mid
                         r["idx"] = i  # 文件全局行号（编辑/删除定位用）
                         r["time"] = time.strftime(
                             "%m-%d %H:%M", time.localtime(r.get("ts", 0)))
@@ -9195,7 +9197,8 @@ class UiHandler(BaseHTTPRequestHandler):
             saved = _A.save_devctrl_flow(patch)
             return self._reply(200, {"ok": True, "flow": saved})
         if u.path == "/api/memory/clear":
-            write_const(MEMORY_STREAM_PATH, "")
+            # 清空也走 qq_memory（WP-11）：与 agent 写入同一把模块锁 + 原子重写
+            qq_memory.rewrite(MEMORY_STREAM_PATH, [])
             return self._reply(200, {"ok": True})
         if u.path == "/api/plugins/market-install":
             name = str(body.get("name", "")).strip()
@@ -9448,17 +9451,9 @@ class UiHandler(BaseHTTPRequestHandler):
                     return []
 
             def _flush(lines):
-                tmp = pathlib.Path(MEMORY_STREAM_PATH + ".tmp")
-                tmp.write_text("".join(lines), encoding="utf-8")
-                last = None
-                for _ in range(3):  # 与 agent 追加写的微竞态：短暂重试
-                    try:
-                        os.replace(str(tmp), MEMORY_STREAM_PATH)
-                        return
-                    except PermissionError as e:
-                        last = e
-                        time.sleep(0.2)
-                raise last
+                # 写入收口 qq_memory（WP-11）：原子重写 + 与 agent 同一把模块锁
+                # （旧实现自写 tmp+replace，不与 agent 互斥，并发下会丢行）
+                qq_memory.rewrite_lines(MEMORY_STREAM_PATH, lines)
 
             try:
                 if u.path == "/api/memory/update":
@@ -9500,11 +9495,9 @@ class UiHandler(BaseHTTPRequestHandler):
                             not text or len(text) > 300:
                         return self._reply(400, {"ok": False,
                                                  "error": "scope/id/text 非法（1-300字）"})
-                    rec = {"ts": int(time.time()), "scope": scope,
-                           "id": cid, "text": text}
-                    _lines_append = _lines()
-                    _lines_append.append(json.dumps(rec, ensure_ascii=False) + "\n")
-                    _flush(_lines_append)
+                    # 走 qq_memory：原子追加（不再整文件重写），新条目带全字段
+                    qq_memory.append(MEMORY_STREAM_PATH,
+                                     qq_memory.make_record(scope, cid, text))
                 return self._reply(200, {"ok": True})
             except (ValueError, OSError) as e:
                 return self._reply(400, {"ok": False, "error": repr(e)})

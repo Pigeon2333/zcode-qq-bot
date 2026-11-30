@@ -12,15 +12,121 @@
    "expect": {"speak": "yes|maybe"}}
 
 题库与结果都放在 ~/.zcode-qq-bot/eval/ 下（含群聊原文，不进仓库）。
+
+评测隔离（16.5）：eval_run 在 import 被测模块之前调 setup_agent_isolation()——
+调用方没给 QQBOT_DATA_DIR 时自动指到系统临时目录下的 qqbot_eval_iso_*_*/
+（不在 eval/ 顶层留东西），只读复制比对需要的配置白名单（不含生产记忆与
+任何密钥文件）；eval_run 正常跑完删掉自建的隔离目录。
 """
 import json
+import os
 import pathlib
 import re
+import shutil
 import statistics
+import tempfile
+import time
 
 EVAL_DIR = pathlib.Path.home() / ".zcode-qq-bot" / "eval"
 RUNS_DIR = EVAL_DIR / "runs"
 BOT_QQ = "3126940548"
+
+# ---------------- 评测隔离（16.5，随 WP-11 一起做） ----------------
+# 从生产数据目录只读复制、比对需要的配置白名单；密钥/隐私文件与生产记忆
+# 一律不进隔离目录（评测结果与隔离目录可能被拷走、贴出来）。
+ISO_COPY_FILES = ("reply_config.json", "app_config.json", "model_chain.json",
+                  "group_whitelist.json", "botloop_verdicts.json")
+ISO_COPY_DIRS = ("personas", "styles")
+# 复制后自检名单：隔离目录里出现这些名字即实现缺陷，直接报错。
+ISO_NEVER_COPY = ("api_keys.json", "token", "ui_token", "private_config.json",
+                  "mcp.json", "bilibili_cookies.json", "zhipu_api_key",
+                  "memory_stream.jsonl", "evolved.json", "memory")
+
+# 密钥样字段名（不分大小写）；配合「值是长度 ≥16 的字符串」才置空——
+# models[].key 这类钥匙编号（长度 2）与 keywords 之类的列表不受影响。
+_SECRET_KEY_RE = re.compile(r"key|token|secret|password|passwd|cookie|credential",
+                            re.I)
+
+
+def scrub_secrets(obj):
+    """递归遍历配置对象，把「键名像密钥（key/token/secret/password/passwd/
+    cookie/credential，不分大小写）且值是长度 ≥16 的字符串」的字段值置成
+    空串——评测目录里不出现任何密钥（I5 按字段防，不按文件名防）。
+    返回处理后的对象（原地改值并返回，供测试断言）。"""
+    if isinstance(obj, dict):
+        for k, v in list(obj.items()):
+            if isinstance(v, str) and len(v) >= 16 and _SECRET_KEY_RE.search(str(k)):
+                obj[k] = ""
+            else:
+                scrub_secrets(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            scrub_secrets(v)
+    return obj
+
+
+def _copy_config_scrubbed(src, dst):
+    """JSON 配置逐字段复制：先 scrub_secrets 再落盘。解析失败（不是合法
+    JSON、或顶层不是对象）时不复制——宁可评测跑不起来，也不把一份读不懂、
+    可能带着密钥字段的文件原样抄进评测目录（主会话审查时补，2026-11-30）。"""
+    try:
+        data = json.loads(src.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        print("评测隔离：跳过读不懂的配置 %s（%s）——它不会进隔离目录" % (
+            src.name, type(e).__name__))
+        return
+    if not isinstance(data, dict):
+        print("评测隔离：跳过顶层不是对象的配置 %s——它不会进隔离目录" % src.name)
+        return
+    dst.write_text(json.dumps(scrub_secrets(data), ensure_ascii=False, indent=2),
+                   encoding="utf-8")
+
+
+def setup_agent_isolation(prod_dir=None):
+    """import 被测模块之前调用：调用方没给 QQBOT_DATA_DIR 时，把它指到评测
+    隔离目录 <系统临时目录>/qqbot_eval_iso_<时间戳>_<pid>/（不放进
+    ~/.zcode-qq-bot/eval/ 顶层——评测不许在那里留新条目），并从生产数据目录
+    只读复制比对需要的那几份配置（白名单见 ISO_COPY_FILES / ISO_COPY_DIRS；
+    styles/ 里的 evolved.json 除外；JSON 配置逐字段复制，键名像密钥且值为
+    长度 ≥16 字符串的字段置空串，见 scrub_secrets）——memory_stream.jsonl
+    给一份空文件、
+    evolved.json 给空对象，导出的提示词里因此不再有生产记忆，golden_compare
+    比对才不会随生产记忆变化假红。密钥与隐私文件（api_keys / token /
+    ui_token / private_config / mcp / bilibili_cookies 等）一律不复制。
+    调用方已经设了 QQBOT_DATA_DIR 时不动它（也不复制任何东西），返回 None；
+    否则返回隔离目录路径（eval_run 正常跑完会删掉自建的那个）。--dry 不调
+    模型，不受影响。"""
+    if os.environ.get("QQBOT_DATA_DIR"):
+        return None
+    prod = pathlib.Path(prod_dir) if prod_dir \
+        else pathlib.Path.home() / ".zcode-qq-bot"
+    iso = pathlib.Path(tempfile.gettempdir()) / \
+        ("qqbot_eval_iso_%s_%d" % (time.strftime("%Y%m%d_%H%M%S"), os.getpid()))
+    iso.mkdir(parents=True, exist_ok=True)
+    for name in ISO_COPY_FILES:
+        src = prod / name
+        if src.is_file():
+            _copy_config_scrubbed(src, iso / name)   # 密钥样字段置空（I5）
+    for d in ISO_COPY_DIRS:
+        src = prod / d
+        if src.is_dir():
+            # evolved.json（自进化观察）不随目录进来，下面统一给空对象
+            shutil.copytree(src, iso / d,
+                            ignore=shutil.ignore_patterns("evolved.json"))
+    # 复制后自检：白名单之外混进密钥/隐私/记忆文件名的，属于实现缺陷，
+    # 宁可报错也不把密钥留在评测目录（在写自带的空 evolved/memory_stream
+    # 之前扫——那两个空文件是本函数有意为之的，不算命中）。
+    _never = set(ISO_NEVER_COPY)
+    for p in iso.rglob("*"):
+        if p.name in _never:
+            raise RuntimeError("评测隔离自检失败：隔离目录出现 %s"
+                               "（密钥/隐私/记忆文件不得进评测目录）" % p.name)
+    (iso / "styles" / "evolved.json").write_text("{}", encoding="utf-8")
+    (iso / "memory_stream.jsonl").write_text("", encoding="utf-8")
+    os.environ["QQBOT_DATA_DIR"] = str(iso)
+    print("评测隔离：QQBOT_DATA_DIR → %s（系统临时目录；生产数据只读复制"
+          "白名单配置，不含记忆与任何密钥文件；eval_run 正常跑完自删）" % iso)
+    return iso
 
 # 与审计文档第 0 章「回复风格对照」同一口径
 CARE_WORDS = ("记得", "别忘", "穿", "冷", "吃饭", "早点睡", "别熬", "小心", "注意")
