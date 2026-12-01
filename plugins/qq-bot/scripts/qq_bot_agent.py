@@ -3739,19 +3739,19 @@ def _build_messages_impl(daemon, msg, ctx_k=32, v2=False):
             n_hist = min(n_hist, 10)
 
     # WP-12 按话题挑记忆：topic＝当前消息文本＋最近 3 条对方（非机器人）消息
-    # 文本（daemon.history 返回新→旧，取头部非机器人行）；群记忆与发言者记忆
-    # 用同一个 topic；没有任何历史时只有当前消息。
+    # 文本（daemon.history 返回旧→新，取尾部最近的三条非机器人行）；群记忆与
+    # 发言者记忆用同一个 topic；没有任何历史时只有当前消息。
     _mem_topic = str(msg.get("text") or "")
     try:
         _peer = [str(h.get("text") or "")
                  for h in daemon.history(msg["chat_type"], msg["chat_id"],
-                                         limit=20) if not h.get("is_bot")][:3]
+                                         limit=20) if not h.get("is_bot")][-3:]
         if _peer:
             _mem_topic = "\n".join([_mem_topic] + _peer)
     except Exception:
         pass
-    g_mem = memory_snippets("group", msg["chat_id"], topic=_mem_topic)
-    c_mem = memory_snippets("contact", msg["sender_id"], topic=_mem_topic)
+    g_mem = memory_snippets("group", msg["chat_id"], limit=n_gmem, topic=_mem_topic)
+    c_mem = memory_snippets("contact", msg["sender_id"], limit=n_cmem, topic=_mem_topic)
     mem_block = ""
     if g_mem or c_mem:
         mem_block = "\n\n## 长期记忆（此前互动积累）"

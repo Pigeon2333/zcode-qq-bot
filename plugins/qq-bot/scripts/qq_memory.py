@@ -547,21 +547,38 @@ STOPWORDS = set("了吗呢吧呀哦啊哈嗯嘿呢嘛啦咯咯的了是我你他
      "还是", "或者", "东西", "时候", "什么", "怎么", "可能"}
 
 
+_KW_TOKEN_RE = re.compile(r"([\u4e00-\u9fff]+)|([a-zA-Z]{3,})")
+
+
 def content_keywords(text):
     """内容关键词（自 qq_bot_agent._content_keywords 原样搬入，原处留别名）：
-    中文段切成 2/3 字滑窗 n-gram（去停用词），英文取 3+ 字母词。
-    n-gram 天然对齐，不受贪婪切词错位影响。"""
+    中文段切成 2/3 字滑窗 n-gram（去停用词），英文取 3+ 字母词，上限 48 个。
+    n-gram 天然对齐，不受贪婪切词错位影响。
+    按首次出现位置截断（同一位置先 2 字后 3 字，英文词按出现位置排在相应位置）：
+    不用 set 切片是为了不受 PYTHONHASHSEED 影响，保证跨进程召回结果确定可复现。"""
     text = str(text or "")
     out = set()
-    for run in re.findall(r"[\u4e00-\u9fff]+", text):
-        for n in (2, 3):
-            for i in range(len(run) - n + 1):
-                g = run[i:i + n]
-                if g not in STOPWORDS:
-                    out.add(g)
-    for w in re.findall(r"[a-zA-Z]{3,}", text):
-        out.add(w.lower())
-    return set(list(out)[:48])
+    for m in _KW_TOKEN_RE.finditer(text):
+        run = m.group(1)
+        if run is not None:
+            rlen = len(run)
+            for i in range(rlen - 1):
+                g2 = run[i:i + 2]
+                if g2 not in STOPWORDS:
+                    out.add(g2)
+                    if len(out) >= 48:
+                        return out
+                if i + 2 < rlen:
+                    g3 = run[i:i + 3]
+                    if g3 not in STOPWORDS:
+                        out.add(g3)
+                        if len(out) >= 48:
+                            return out
+        else:
+            out.add(m.group(2).lower())
+            if len(out) >= 48:
+                return out
+    return out
 
 
 def _recency(ts, now):

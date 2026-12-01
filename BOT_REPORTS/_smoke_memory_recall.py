@@ -28,6 +28,16 @@
   J4=R2 流水里的跨对象条目（R2 组内）＋ 专门用例（另一 scope/id 永不串）；
   J5′=T0 签名断言 + 主动消息两个调用点源码不带 topic=（inspect.getsource）
   + 主路径两处调用点带 topic=；J6=读流水失败返回空列表不抛异常。
+2026-12-01 缺陷修复追加（每个新用例钉哪条规格）：
+  S1 = t10 端到端：主路径 memory_snippets 传 limit=n_gmem/n_cmem 后，相关旧
+       记忆不再被「补足的最近无关记忆」从注入块里挤掉。
+  S2 = t11 话题方向：daemon.history 实际返回旧→新，[:3]→[-3:] 后 topic 取
+       尾部最近三条非机器人行；只有 2 条对方行时两条都进 topic。
+  默认模式不变 = t12：recent 模式 memory_snippets(limit=5) == 默认 12 条输出
+       的最后 5 行；端到端注入块在「传 limit」前后逐字节一致。
+  S3 = t13 content_keywords 按首次出现位置截断，结果与 PYTHONHASHSEED 无关，
+       上限仍 48、保留文本开头的关键词。
+  附带 = t14 keyword 注入后记忆文件里 hits>0 的条目数 ≤ limit。
 
 隔离：import 被测模块前把 QQBOT_DATA_DIR 指到一次性临时目录（照
 _smoke_commands.py / _smoke_memory_store.py 的做法），零真实数据读写、零联网、
@@ -211,8 +221,8 @@ import qq_memory as QM  # noqa: E402
 
 # ---- R7 桩（照 _smoke_arch.py 的 NullDaemon / group_msg） ------------------
 class NullDaemon(object):
-    """只提供 build_messages 需要的 history（列表按新→旧给，同 daemon.history
-    的返回顺序——wp12 实测：daemon.history 返回最新在前）；其余方法空操作。"""
+    """只提供 build_messages 需要的 history（列表按旧→新给，同 daemon.history
+    与评测桩 _NullDaemon.history 的返回顺序——两者都 reversed 过/取尾部）。"""
 
     def __init__(self, history=None):
         self._history = history or []
@@ -294,9 +304,11 @@ def t0():
             [ln.strip() for ln in src.splitlines() if "memory_snippets(" in ln])
     src_main = inspect.getsource(A._build_messages_impl)
     chk("T0f J5′ 主路径群记忆调用点带 topic=_mem_topic",
-        'memory_snippets("group", msg["chat_id"], topic=_mem_topic)' in src_main)
+        'memory_snippets("group", msg["chat_id"], limit=n_gmem, topic=_mem_topic)'
+        in src_main)
     chk("T0f' J5′ 主路径发言者记忆调用点带 topic=_mem_topic",
-        'memory_snippets("contact", msg["sender_id"], topic=_mem_topic)' in src_main)
+        'memory_snippets("contact", msg["sender_id"], limit=n_cmem, topic=_mem_topic)'
+        in src_main)
 
 
 # ----------------------------------------------------------- R1 / J1
@@ -580,21 +592,22 @@ def t6():
 
 # ----------------------------------------------------------- R7 topic 来源
 def t7():
-    hist = [
-        {"ts": 1006, "text": "机器人回的话BT", "is_bot": True,
-         "sender_name": "bot", "sender_id": "bot"},
-        {"ts": 1005, "text": "对方新话P1", "is_bot": False,
-         "sender_name": "小张", "sender_id": "10001"},
-        {"ts": 1004, "text": "机器人插话AT", "is_bot": True,
-         "sender_name": "bot", "sender_id": "bot"},
-        {"ts": 1003, "text": "对方话P2", "is_bot": False,
+    hist = [   # 旧→新（daemon.history / _NullDaemon.history 的真实返回顺序）
+        {"ts": 1001, "text": "对方更早的话P4", "is_bot": False,
          "sender_name": "小张", "sender_id": "10001"},
         {"ts": 1002, "text": "对方话P3", "is_bot": False,
          "sender_name": "小王", "sender_id": "10002"},
-        {"ts": 1001, "text": "对方更早的话P4", "is_bot": False,
+        {"ts": 1003, "text": "对方话P2", "is_bot": False,
          "sender_name": "小张", "sender_id": "10001"},
+        {"ts": 1004, "text": "机器人插话AT", "is_bot": True,
+         "sender_name": "bot", "sender_id": "bot"},
+        {"ts": 1005, "text": "对方新话P1", "is_bot": False,
+         "sender_name": "小张", "sender_id": "10001"},
+        {"ts": 1006, "text": "机器人回的话BT", "is_bot": True,
+         "sender_name": "bot", "sender_id": "bot"},
     ]
-    want_topic = "现在的话Q\n对方新话P1\n对方话P2\n对方话P3"
+    # 最近三条非机器人 = P3、P2、P1（旧→新拼进 topic，机器人的话与第 4 条不进）
+    want_topic = "现在的话Q\n对方话P3\n对方话P2\n对方新话P1"
     real_recall = QM.recall
 
     def cap_recall(path, scope, cid, limit=12, mode="recent", topic="", now=None):
@@ -616,15 +629,15 @@ def t7():
         [x["topic"] for x in g])
     chk("R7 缺省配置下 mode=recent", all(x["mode"] == "recent" for x in g), g)
     # 私聊消息同题
-    phist = [
-        {"ts": 2002, "text": "机器人私聊回话BT2", "is_bot": True,
-         "sender_name": "bot", "sender_id": "bot"},
-        {"ts": 2001, "text": "私聊对方话P1", "is_bot": False,
-         "sender_name": "小张", "sender_id": "10001"},
+    phist = [   # 旧→新（同上）
         {"ts": 2000, "text": "私聊对方话P2", "is_bot": False,
          "sender_name": "小张", "sender_id": "10001"},
+        {"ts": 2001, "text": "私聊对方话P1", "is_bot": False,
+         "sender_name": "小张", "sender_id": "10001"},
+        {"ts": 2002, "text": "机器人私聊回话BT2", "is_bot": True,
+         "sender_name": "bot", "sender_id": "bot"},
     ]
-    want_priv = "私聊现在的话\n私聊对方话P1\n私聊对方话P2"
+    want_priv = "私聊现在的话\n私聊对方话P2\n私聊对方话P1"
     with patched(QM, recall=cap_recall), \
             patched(A, PROMPT_V2_FORCE=True, VCAP_FORCE=False,
                     log_usage=_noop, _log_context_dump=_noop):
@@ -758,6 +771,208 @@ def t9():
     set_rc({})
 
 
+# --------------------------------------- S1/S2/S3/默认不变（2026-12-01 追加）
+def _mem_lines(system, header):
+    """从 system 提示词里抠出某段记忆行（「### 关于本群」/「### 关于发言者」）。
+    记忆行是单行文本（150 字截断）；下一个「### 关于发言者」段头或块间空行
+    （\n\n）之前的内容就是本段。抠不到 → []。"""
+    i = system.find(header + "\n")
+    if i < 0:
+        return []
+    rest = system[i + len(header) + 1:]
+    for sep in ("\n### 关于发言者", "\n\n"):
+        j = rest.find(sep)
+        if j >= 0:
+            rest = rest[:j]
+    return rest.split("\n")
+
+
+_BUILD_STUBS = dict(PROMPT_V2_FORCE=True, VCAP_FORCE=False,
+                    log_usage=_noop, _log_context_dump=_noop)
+
+
+def t10():
+    """S1 端到端：keyword 模式下相关旧记忆不再被补足的无关记忆挤掉。
+    6 条相关旧记忆（3–60 天前，都含话题词）+ 20 条更新无关记忆（1–2 天前）；
+    修前（不传 limit）：recall 攒 12 条、注入块只取尾部 n_gmem=5 条 → 全是注水；
+    修后（传 limit=n_gmem=5）：5 个名额全给得分最高的相关条目。"""
+    now = int(time.time())
+    day = 86400
+    lines = []
+    for i, d in enumerate((3, 10, 17, 24, 38, 60)):
+        lines.append(jline(ts=now - d * day - i, scope="group", id="660001",
+                           text="披萨旧事%d（%d天前的相关记忆）" % (i, d),
+                           mid="rel-%d" % i))
+    for i in range(20):
+        lines.append(jline(ts=now - 3600 * (i + 1), scope="group", id="660001",
+                           text="注水条目%d（与话题无关）" % i, mid="fill-%d" % i))
+    flow = newfile(lines)
+    hist = [{"ts": now - 60 * (20 - i), "text": "群里聊披萨的话%d" % (i + 1),
+             "is_bot": False, "sender_name": "小张", "sender_id": "10001"}
+            for i in range(20)]   # 旧→新
+    set_rc({"memory_recall": "keyword"})
+    with patched(A, MEMORY_STREAM_PATH=flow, dyn_ctx_enabled=lambda: False,
+                 **_BUILD_STUBS), patched(QM, _MARK_THROTTLE={}):
+        msgs, _ = A.build_messages(
+            NullDaemon(history=hist),
+            group_msg("聊聊披萨聚会吧", "s10a", chat_id="660001"))
+    g_lines = _mem_lines(msgs[0]["content"], "### 关于本群")
+    n_rel = sum(1 for x in g_lines if "披萨旧事" in x)
+    chk("S1 端到端 keyword：「关于本群」注入至少 3 条相关旧记忆（修前为 0）",
+        n_rel >= 3, g_lines)
+    chk("S1 端到端 keyword：注入行数不超过 n_gmem=5（ctx_k=32 档、dyn_ctx 关）",
+        0 < len(g_lines) <= 5, g_lines)
+    chk("S1 相关条数(6)超过名额(5)时按分取最高（最旧的 60 天那条出局）",
+        n_rel == 5 and "披萨旧事5" not in "".join(g_lines), g_lines)
+    set_rc({})
+
+
+def t11():
+    """S2 话题方向：daemon.history 旧→新，[-3:] 取尾部最近三条非机器人行；
+    对照：只有 2 条对方行时两条都进 topic；两处调用分别带 limit=n_gmem/n_cmem。"""
+    now = int(time.time())
+    captured = []
+
+    def cap_snippets(scope, cid, limit=12, topic=""):
+        captured.append({"scope": scope, "cid": cid,
+                         "limit": limit, "topic": topic})
+        return []
+
+    hist = [{"ts": now - 60 * (20 - i), "text": "对方行%d" % (i + 1),
+             "is_bot": False, "sender_name": "小张", "sender_id": "10001"}
+            for i in range(20)]   # 旧→新：行1 最旧、行20 最新
+    set_rc({})
+    with patched(A, memory_snippets=cap_snippets, dyn_ctx_enabled=lambda: False,
+                 **_BUILD_STUBS):
+        captured.clear()
+        A.build_messages(NullDaemon(history=hist), group_msg("现在这句", "s11a"))
+        topics = [x["topic"] for x in captured]
+        limits = [x["limit"] for x in captured]
+    chk("S2 群消息截获两处 memory_snippets 调用", len(topics) == 2, topics)
+    chk("S2 topic 含第 18/19/20 行（最近三条，不是最早的 1/2/3）",
+        all({"对方行18", "对方行19", "对方行20"} <= set(t.split("\n"))
+            for t in topics), topics)
+    chk("S2 topic 不含第 1/2/3 行（近 20 条里最早的三条，按整行比对）",
+        all(not ({"对方行1", "对方行2", "对方行3"} & set(t.split("\n")))
+            for t in topics), topics)
+    chk("S2 两处调用传 limit=n_gmem=5 / n_cmem=4（ctx_k=32 档、dyn_ctx 关）",
+        limits == [5, 4], limits)
+    with patched(A, memory_snippets=cap_snippets, dyn_ctx_enabled=lambda: False,
+                 **_BUILD_STUBS):
+        captured.clear()
+        A.build_messages(NullDaemon(history=hist[:2]),
+                         group_msg("现在这句", "s11b"))
+        topics2 = [x["topic"] for x in captured]
+    chk("S2 对照：只有 2 条对方行 → 两条都进 topic（行为不变）",
+        len(topics2) == 2
+        and all(("对方行1" in t and "对方行2" in t) for t in topics2), topics2)
+
+
+def t12():
+    """默认（recent）模式逐字节不变：limit=5 输出 == 默认 12 条输出的最后
+    5 行；端到端注入块（群 + 发言者两段）等于默认输出的对应尾部。"""
+    now = int(time.time())
+    lines = [jline(ts=now - 3600 * (30 - i), scope="group", id="770001",
+                   text="本群条目%02d" % i, mid="g-%02d" % i) for i in range(30)]
+    lines += [jline(ts=now - 3600 * (30 - i), scope="contact", id="10001",
+                    text="发言者条目%02d" % i, mid="c-%02d" % i) for i in range(30)]
+    flow = newfile(lines)
+    set_rc({})
+    with patched(A, MEMORY_STREAM_PATH=flow):
+        full_g = A.memory_snippets("group", "770001")
+        five_g = A.memory_snippets("group", "770001", 5)
+        full_c = A.memory_snippets("contact", "10001")
+        five_c = A.memory_snippets("contact", "10001", 5)
+    chk("S默认 group：limit=5 输出 = 默认 12 条输出的最后 5 行",
+        five_g == full_g[-5:], (five_g, full_g[-5:]))
+    chk("S默认 contact：limit=5 输出 = 默认 12 条输出的最后 5 行",
+        five_c == full_c[-5:], (five_c, full_c[-5:]))
+    hist = [{"ts": now - 30, "text": "随便一句", "is_bot": False,
+             "sender_name": "小张", "sender_id": "10001"}]
+    with patched(A, MEMORY_STREAM_PATH=flow, dyn_ctx_enabled=lambda: False,
+                 **_BUILD_STUBS):
+        msgs, _ = A.build_messages(
+            NullDaemon(history=hist),
+            group_msg("现在这句", "s12", chat_id="770001"))
+    g_lines = _mem_lines(msgs[0]["content"], "### 关于本群")
+    c_lines = _mem_lines(msgs[0]["content"], "### 关于发言者")
+    with patched(A, MEMORY_STREAM_PATH=flow):
+        want_g = full_g[-len(g_lines):] if g_lines else []
+        want_c = full_c[-len(c_lines):] if c_lines else []
+    chk("S默认 端到端：「关于本群」注入块 = 默认输出的尾部（传 limit 前后逐字节一致）",
+        bool(g_lines) and g_lines == want_g, (g_lines, want_g))
+    chk("S默认 端到端：「关于发言者」注入块 = 默认输出的尾部（逐字节一致）",
+        bool(c_lines) and c_lines == want_c, (c_lines, want_c))
+
+
+def t13():
+    """S3 确定序：content_keywords 跨进程与 PYTHONHASHSEED 无关（子进程两遍
+    seed=1/2 同果）；截断保留文本开头的关键词、上限仍 48。"""
+    scripts_dir = os.path.abspath(os.path.join("plugins", "qq-bot", "scripts"))
+    work = pathlib.Path(tempfile.mkdtemp(prefix="qqbot_kwdet_"))
+    try:
+        # 首段专有词（玄铁令牌…）→ 40 个互不相同、非停用词的中段汉字（≈77 个
+        # n-gram，总 n-gram 远超 48）→ 尾段专有词（夸克墨水…）排在最后
+        text = ("玄铁令牌馆开张了"
+                + "甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥"
+                  "金木水火土风雨雷电山川湖海春夏秋冬晨昏昼夜"
+                + "夸克墨水铺收摊了")
+        tf = work / "kw_text.txt"
+        tf.write_text(text, encoding="utf-8")
+        child = (
+            "import sys, json\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import qq_memory as QM\n"
+            "text = open(sys.argv[2], encoding='utf-8').read()\n"
+            "print(json.dumps(sorted(QM.content_keywords(text)),"
+            " ensure_ascii=False))\n"
+        )
+        cf = work / "kw_child.py"
+        cf.write_text(child, encoding="utf-8")
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1",
+                   PYTHONIOENCODING="utf-8")
+        outs = []
+        for seed in ("1", "2"):
+            r = subprocess.run(
+                [sys.executable, str(cf), scripts_dir, str(tf)],
+                capture_output=True, encoding="utf-8",
+                env=dict(env, PYTHONHASHSEED=seed), timeout=120)
+            if r.returncode != 0:
+                chk("S3 子进程能跑起来（seed=%s）" % seed, False,
+                    (r.stderr or "")[:300])
+                return
+            outs.append(json.loads(r.stdout))
+        chk("S3 PYTHONHASHSEED=1 与 =2 两次结果相同（改前受哈希种子影响）",
+            outs[0] == outs[1], outs)
+        chk("S3 截断保留文本最前面那段的关键词（开头专有词在）",
+            all(w in outs[0] for w in ("玄铁", "铁令", "令牌", "玄铁令")),
+            outs[0])
+        chk("S3 结尾专有词被截掉（不在 48 个里）",
+            not any(w in outs[0] for w in ("夸克", "克墨", "墨水")), outs[0])
+        chk("S3 上限仍是 48", len(outs[0]) == 48, len(outs[0]))
+    finally:
+        shutil.rmtree(str(work), ignore_errors=True)
+
+
+def t14():
+    """附带：keyword 注入只记注入的——hits>0 的条目数 ≤ limit。"""
+    now = int(time.time())
+    lines = [jline(ts=now - 86400 * (10 - i) - i, scope="contact", id="u20",
+                   text="披萨命中条目%d" % i, mid="hk-%d" % i) for i in range(8)]
+    flow = newfile(lines)
+    set_rc({"memory_recall": "keyword"})
+    with patched(A, MEMORY_STREAM_PATH=flow), patched(QM, _MARK_THROTTLE={}):
+        got = A.memory_snippets("contact", "u20", 4, topic="聊聊披萨")
+    recs = load_recs(flow)
+    hit_mids = sorted(r["mid"] for r in recs
+                      if int(r.get("hits", 0) or 0) > 0)
+    chk("S5 keyword 注入 limit=4：hits>0 的条目恰好 4 条且都是注入的那批",
+        len(got) == 4 and len(hit_mids) == 4
+        and set(hit_mids) <= {"hk-%d" % i for i in range(8)},
+        (len(got), hit_mids))
+    set_rc({})
+
+
 def main():
     with cleanup_tmp():
         chk("0 隔离生效：数据目录在临时目录",
@@ -773,6 +988,11 @@ def main():
         t7()
         t8()
         t9()
+        t10()
+        t11()
+        t12()
+        t13()
+        t14()
     print()
     print("失败 %d 项" % len(fails) if fails else "全部通过 ✓")
     sys.exit(1 if fails else 0)
