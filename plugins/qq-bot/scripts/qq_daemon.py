@@ -533,10 +533,14 @@ def segments_of(message):
     return []
 
 
-def _flatten_forward_subs(subs):
+def _flatten_forward_subs(subs, mark_images=False, img_base=0):
     """把合并转发的内部消息列表（完整消息对象）展平：返回 (行, 图片URL)。
     兼容三种来源：转发段内联 content / get_forward_msg 的 data.messages /
-    老形态 dict.message、dict.content、裸 list。每条限 120 字、最多 30 条。"""
+    老形态 dict.message、dict.content、裸 list。每条限 120 字、最多 30 条。
+    mark_images=True 时，有 url 的图占位写成 [图片n]（n = img_base + 这张图
+    在返回 imgs 里的序号，1 起）——与本条消息 image_urls 的下标对应，识图
+    映射注靠它指明「附上的图是记录里的第几张」；没有 url 的图仍写 [图片]、
+    不编号。默认不加标记（结果与不带标记的旧版逐字一致）。"""
     lines, imgs = [], []
     if not isinstance(subs, list):
         return lines, imgs
@@ -563,7 +567,10 @@ def _flatten_forward_subs(subs):
                 u = str(d.get("url") or "")
                 if u:
                     imgs.append(u)
-                parts.append("[图片]")
+                    parts.append("[图片%d]" % (img_base + len(imgs))
+                                 if mark_images else "[图片]")
+                else:
+                    parts.append("[图片]")
             elif t == "file":
                 fn = str(d.get("file") or d.get("name") or "").strip()
                 parts.append("[文件]" + ((" " + fn) if fn else ""))
@@ -645,7 +652,12 @@ def extract_message_info(segments, self_id, chat_ctx=("", "")):
             if isinstance(fc, list) and fc:
                 ls, im = _flatten_forward_subs(fc)
                 if ls:
-                    texts.append(_forward_flattened_text(ls))
+                    # 进 text 的那份带 [图片n] 标记（n=图在 image_urls 里的序号，
+                    # 识图时的映射注靠它对上号）；forward_lines 仍用不带标记的
+                    # 行（「合并转发导入」按它取原文）
+                    lsm, _im2 = _flatten_forward_subs(
+                        fc, mark_images=True, img_base=len(info["image_urls"]))
+                    texts.append(_forward_flattened_text(lsm))
                     info["image_urls"].extend(im)
                     info["forward_inline"] = True  # 已展平，无需再拉
                     # 完整展平行（不截断）供「合并转发导入」用；text 里是 1200 字截断版
@@ -1014,8 +1026,14 @@ class Daemon:
                     info["_fwd_merge_hold"] = True
                 self._nearby_img[_ck] = {
                     "ts": _now, "urls": info["image_urls"][:2], "n": 0}
-        elif _txt.strip():
+        elif _txt.strip() and not info.get("forward_inline") \
+                and not info.get("forward_ids"):
             # 纯文字条 → 捞 180s 内同发送者的图并入（"这个/它"类指代即指此图）。
+            # 转发消息两种形态（就地展平的记录 / 只带 id 待补拉的卡片）都不进
+            # 这一支：记录文字非空会命中 elif，把发送者刚发的照片整组替换进
+            # image_urls——而记录 text 里的 [图片n] 是按记录自己的图编的号，
+            # 序号必须与 image_urls 严格对应，并入照片会让识图附错图、映射注
+            # 对不上号（2026-12-01 随「记录有选择地看」修的漏网口子）。
             # 2026-11-17 修复：此前缓存"一次性消费"（并入即 pop）——用户发图后
             # 连发"继续"（未触发/失败）把缓存吞掉，再发"重试"触发时已无图可并，
             # 机器人对着明显存在的图说"没看到图"（用户实测截图实锤）。改为
@@ -1056,16 +1074,20 @@ class Daemon:
                              sender_name, info)
 
     def _enrich_forward(self, info):
-        """把合并转发的内部消息展平进 info：文本进 text（人名标注），
-        内部图片 URL 进 image_urls（沿用既有识图通道）。拉不到至少留个卡片标记，
-        让模型知道"这里有个打不开的转发"而不是什么都看不到。"""
-        lines, imgs = [], []
+        """把合并转发的内部消息展平进 info：文本进 text（人名标注），内部
+        图片 URL 进 image_urls（沿用既有识图通道）。拉不到至少留个卡片标记，
+        让模型知道"这里有个打不开的转发"而不是什么都看不到。
+        进 text 的是带 [图片n] 标记的行（n=图在 image_urls 里的序号，与就地
+        展平路径的 text 形态一致）；forward_lines 仍是不带标记的行。"""
+        lines, imgs, lines_marked = [], [], []
         for fid in (info.get("forward_ids") or [])[:2]:
             try:
-                ls, im = self._fetch_forward_content(fid)
+                ls, im, lsm = self._fetch_forward_content(
+                    fid, img_base=len(info["image_urls"]) + len(imgs))
                 lines.extend(ls)
                 imgs.extend(im)
-                # 完整展平行（不截断）供「合并转发导入」用
+                lines_marked.extend(lsm)
+                # 完整展平行（不截断，不带图片序号标记）供「合并转发导入」用
                 info.setdefault("forward_lines", []).extend(ls)
             except Exception as e:
                 out("AGENT_LOG {\"msg\": \"forward_fetch_fail\", \"id\": %s,"
@@ -1073,21 +1095,25 @@ class Daemon:
                     % (json.dumps(str(fid)[:24]), json.dumps(repr(e)[:120])))
         prefix = info["text"] + "\n" if info["text"] else ""
         if lines:
-            info["text"] = (prefix + _forward_flattened_text(lines))[:1200]
+            info["text"] = (prefix + _forward_flattened_text(lines_marked))[:1200]
             info["image_urls"].extend(imgs)
         else:
             info["text"] = prefix + "[合并转发消息（内容拉取失败，只有卡片）]"
 
-    def _fetch_forward_content(self, fid):
-        """get_forward_msg 拉取合并转发内容：返回 (行列表, 图片URL列表)。
-        NapCat 各版本返回形态不一，逐一兼容（实测本机 NapCat 为
-        data.messages；另有 list / dict.message / dict.content 形态）。"""
+    def _fetch_forward_content(self, fid, img_base=0):
+        """get_forward_msg 拉取合并转发内容：返回 (行列表, 图片URL列表,
+        带图片序号标记的行列表)。NapCat 各版本返回形态不一，逐一兼容（实测
+        本机 NapCat 为 data.messages；另有 list / dict.message / dict.content
+        形态）。标记行的 [图片n] 与本条消息 image_urls 的序号对应（img_base
+        =此前已有的图片数）。"""
         data = self._call_action("get_forward_msg", {"id": str(fid)},
                                  timeout=8)
         subs = data if isinstance(data, list) else (
             data.get("messages") or data.get("message") or data.get("content")
             if isinstance(data, dict) else None)
-        return _flatten_forward_subs(subs)
+        ls, im = _flatten_forward_subs(subs)
+        lsm, _ = _flatten_forward_subs(subs, mark_images=True, img_base=img_base)
+        return ls, im, lsm
 
     def _ingest_message(self, ev, chat_type, chat_id, chat_name,
                         user_id, sender_name, info):

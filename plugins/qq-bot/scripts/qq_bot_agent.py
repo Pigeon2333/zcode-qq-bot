@@ -1329,9 +1329,11 @@ def vision_enabled():
 def vision_mode():
     """看图模式三档：all=识不识跟着群触发概率走（触发才看图，不掷点）；
     all_prob=带图消息绕过闲聊概率送达，先按 vision_prob 掷点、掷中才看图；
-    ask=仅 @/回复机器人才看图（点名看图、私聊发图都不例外）。
+    ask=要回的时候才看图——决定接一条带图消息就先把图看了再开口
+    （关键词、闲聊抽样、私聊都不例外；不在后台预先识别所有图，最省资源）。
     （all 全识显突兀、ask 全不识变笨——选民证只凭"我们领证啦"文字被当成
-    结婚证，用户要求加中间档：看是真看，说不说另算。）"""
+    结婚证，用户要求加中间档：看是真看，说不说另算。2026-12-01 起三档统一
+    「要回的时候先看图」，档位只差在看不看由概率管还是全看；私聊一律看图。）"""
     cfg = load_json_const(REPLY_CONFIG_PATH, {})
     v = str(cfg.get("vision_mode") or "all")
     return v if v in ("all", "all_prob", "ask") else "all"
@@ -1350,20 +1352,26 @@ def chat_max_len():
 
 # 上下文明确提及"这张图"的表达（all_prob 档跳过概率骰子的依据）：
 # 对话正在等图的信息，此时沉默等于答非所问。
+# 「看得懂/看得到」一族（2026-12-01）：问机器人能不能看图的问法
+# （「群里智谱娘看得懂吗」）同样说明这条对话在等图的信息。
 _IMG_REF_RE = re.compile(
     r"这[张个幅附]?[图片]|看[一这]?.{0,3}(图|张|照片)|如图|图[里中上]"
     r"|截图|发[的个一]?图|什[么么]图|哪[个张]图|photo|pic|图呢"
-    r"|这是什么|这是啥|这是什么梗|这是什么意思")
+    r"|这是什么|这是啥|这是什么梗|这是什么意思"
+    r"|看得懂|看得到|看得见|看不到|能看到|能看懂|看不懂")
 
 # 合并转发记录的判定前缀：daemon 把转发记录展平成文字时以它开头
-# （qq_daemon.py 的 _forward_flattened_text）。记录里的 [图片] 占位对应的
-# 原图对机器人不可见——带此前缀的消息按纯文字处理（不走识图、不等后台
-# 描述、不登记速写、「话里提到图」规则一律判否）。
+# （qq_daemon.py 的 _forward_flattened_text）。记录里带 url 的图占位写成
+# [图片n]（n = 这张图在本条消息 image_urls 里的序号）；要回复这条记录时
+# 按「有选择地看」识图（call_vision record=True：最多带 4 张、跳过 GIF
+# 表情，映射注指明附上的图对应哪个 [图片n]），但不等后台描述、不登记
+# 速写，「话里提到图」规则仍一律判否（不让记录跳过骰子）。
 _FWD_RECORD_PREFIX = "[合并转发记录"
 
-_FWD_RECORD_NOTE = ("（系统注：这是一段转发的聊天记录，记录里标 [图片] 的地方"
-                    "原图你看不到；对方没有明确在问的话，不要就这些图发问，"
-                    "也不要猜测图的内容。）")
+_FWD_RECORD_NOTE = ("（系统注：这是一段转发的聊天记录，记录里标 [图片n] 的地方"
+                    "是记录里的第 n 张图——附在下方了你就能看到，没附的你看不到。"
+                    "对方没有明确在问的话，不要主动说图没显示、不要追问发了什么，"
+                    "也不要猜测没附的图的内容。）")
 
 
 def _is_fwd_record_text(text):
@@ -7008,13 +7016,29 @@ def _vision_tick():
                else "模型链里的模型都不能看图（%s）" % ",".join(st["text_only_models"])))
 
 
-def call_vision(messages_text, image_urls, daemon=None):
+class _VisionNothing(RuntimeError):
+    """转发记录识图的「没图可带」：记录里的图**全部**是 GIF 表情、已按规则
+    跳过（没有一张取图失败、也没有一张带不上的非 GIF 图）。只用于这一种
+    情形——调用方按「不识图但不算失败」处理：不注入更正注，后面的文本链
+    照常生成（记录文字本身还在）。混有取不到的图时不抛这个（有图没加载
+    就得如实说，见 call_vision record 分支）。"""
+
+
+def call_vision(messages_text, image_urls, daemon=None, record=False):
     """视觉调用：user 内容转 multimodal（图片本地下载转 base64 直传——
     模型端拉 QQ 临时图链常 400，见 _img_to_datauri 注）。
 
     模型选择见 _vision_candidates：「视觉模型」配置了就先用它（主 Key，再到模型链里
     给它绑定的 Key），然后按模型链降级（glm-5.3-flash 等新模型原生支持图像输入）。
     失败抛异常由调用方降级纯文本。
+    record=True（转发记录，2026-12-01 起）：按顺序遍历全部候选图，GIF 表情
+    （data:image/gif; 开头）跳过，其余附上、附满 4 张停；系统注改为映射注——
+    指明附上的图对应记录文字里的哪个 [图片n]，带不上的如实说。一张都附不上
+    且**全部候选都是 GIF 表情**（没有取图失败、也没有带不上的非 GIF 图）时抛
+    _VisionNothing——不算失败：GIF 表情本就不必看（2026-11-27 一次 12k token
+    的识图带的就是 2 张 GIF 对不上号）；只要混有一张取不到的非 GIF 图，就照
+    常抛「图片全部获取失败」走失败路径——有图没加载就得如实说，不能当成
+    「没图可带」悄悄按文字回。
     接地指令：小模型对"文字+图"容易只按文字字面回复（用户实测"窜了是我
     肠胃不好"是在调侃图里华莱士低价，它没看图答非所问）——显式要求结合图。
     """
@@ -7028,26 +7052,66 @@ def call_vision(messages_text, image_urls, daemon=None):
     _parts = []
     _total = len(image_urls or [])
     _ok_last = 0    # 已附图中最大的原始序号（1 起）：用于判断附上的是否恰好是前 M 张
-    for _pos, u in enumerate(image_urls[:4], start=1):
-        _du = _img_to_datauri(u, daemon)
-        if _du:
+    _gif = 0        # record 模式：被跳过的 GIF 表情数（有意跳过，不算「看不到」）
+    _miss = 0       # record 模式：取不到的非 GIF 图数（含没有 url 的——永远取不到）
+    _attached = []  # record 模式：附上的图在 image_urls 里的序号（1 起）
+    if record:
+        # 转发记录：不再只看前 4 张——全部候选按顺序过一遍，GIF 表情跳过，
+        # 其余附上、附满 4 张停
+        for _pos, u in enumerate(image_urls or [], start=1):
+            if len(_parts) >= 4:
+                break
+            _du = _img_to_datauri(u, daemon)
+            if not _du:
+                # 取不到的非 GIF 图（url 空串也在这——没有 url 永远取不到，
+                # 按失败算比按「没图」算安全）
+                _miss += 1
+                continue
+            if _du.startswith("data:image/gif;"):
+                _gif += 1
+                continue
             _parts.append({"type": "image_url", "image_url": {"url": _du}})
-            _ok_last = _pos
+            _attached.append(_pos)
+    else:
+        for _pos, u in enumerate(image_urls[:4], start=1):
+            _du = _img_to_datauri(u, daemon)
+            if _du:
+                _parts.append({"type": "image_url", "image_url": {"url": _du}})
+                _ok_last = _pos
     if not _parts:
         # 一张图都没能本地化：QQ 图床原始链接模型服务端必拉不到，发了也是白烧
-        # 一次调用——直接判失败，由调用方走降级（如实说图没加载出来）
+        # 一次调用——直接判失败，由调用方走降级（如实说图没加载出来）。
+        # 例外：记录里的候选**全部**是 GIF 表情（有意跳过、零取图失败）→
+        # _VisionNothing，不算失败；混有取不到的图就照常算失败——
+        # 「有图没加载」必须如实说，不能当成「没图可带」悄悄按文字回
+        if record and _gif and not _miss:
+            raise _VisionNothing(
+                "转发记录里的图全是 GIF 表情（%d 张），按规则跳过" % _gif)
         raise RuntimeError("视觉调用：图片全部获取失败")
     _note = _ground
-    # 一次带不完的图如实告诉模型（被 4 张上限截掉的 + 前 4 张里本地化失败的），
-    # 免得模型对着「只带上一部分」的输入说"图没显示出来"（2026-11-27 实测：
-    # 记录 6 图只带 4 张，模型答"图这边没显示出来"）。全带上了就一字不加。
-    _short = _total - len(_parts)
-    if _short > 0:
-        _seq = ("（按顺序是第 1 到第 %d 张）" % len(_parts)
-                if _ok_last == len(_parts) else "")
-        _note += ("\n\n（系统注：这条消息共 %d 张图，你只能看到附带的 %d 张%s；"
-                  "没附带的图你看不到。对方没有明确在问的话，不要主动说图没显示，"
-                  "也不要追问发了什么。）" % (_total, len(_parts), _seq))
+    if record:
+        # 映射注取代通用截断注：附上的图对应记录文字里的 [图片n]；带不上的
+        # （取图失败或超出 4 张上限）如实告知。GIF 表情是有意跳过的，不算
+        # 「看不到」——12-01 话术裁决：对方没明确问就别主动说图没显示。
+        _names = "、".join("[图片%d]" % _p for _p in _attached)
+        _map = ("（系统注：下方附的 %d 张图按顺序是记录里的 %s；"
+                % (len(_parts), _names))
+        if _total - len(_attached) - _gif > 0:
+            _map += "记录里其余标 [图片n] 的地方原图你看不到。"
+        _map += ("对方没有明确在问的话，不要主动说图没显示，"
+                 "也不要追问发了什么。）")
+        _note += "\n\n" + _map
+    else:
+        # 一次带不完的图如实告诉模型（被 4 张上限截掉的 + 前 4 张里本地化失败的），
+        # 免得模型对着「只带上一部分」的输入说"图没显示出来"（2026-11-27 实测：
+        # 记录 6 图只带 4 张，模型答"图这边没显示出来"）。全带上了就一字不加。
+        _short = _total - len(_parts)
+        if _short > 0:
+            _seq = ("（按顺序是第 1 到第 %d 张）" % len(_parts)
+                    if _ok_last == len(_parts) else "")
+            _note += ("\n\n（系统注：这条消息共 %d 张图，你只能看到附带的 %d 张%s；"
+                      "没附带的图你看不到。对方没有明确在问的话，不要主动说图没显示，"
+                      "也不要追问发了什么。）" % (_total, len(_parts), _seq))
     content = [{"type": "text", "text": messages_text[1]["content"] + _note}] + _parts
     vmsgs = [{"role": "system", "content": messages_text[0]["content"]},
              {"role": "user", "content": content}]
@@ -8873,10 +8937,12 @@ def process(daemon, msg):
             out("AGENT_TASK_ACCEPT msg_id=%s chat=%s/%s" % (
                 msg["id"], msg["chat_type"], msg["chat_id"]))
             return
-    # 转发记录：daemon 展平的文字带专属前缀（_is_fwd_record_text）。记录内部的
-    # 图不是对方发给机器人看的图，之后所有识图分支对它按「无图」处理——
-    # 不等描述、不登记速写、不走同步识图（image_urls 字段本身保持原样）；
-    # 「该不该接话」两道判定也按纯文字看待（Z-8 裁决：与普通文字同一条路）
+    # 转发记录：daemon 展平的文字带专属前缀（_is_fwd_record_text）。要回复这
+    # 条记录时按「有选择地看」识图（call_vision record=True：内部图最多带 4 张、
+    # 跳过 GIF 表情，text 里的 [图片n] 与附图序号对应——2026-12-01 裁决，推翻
+    # 此前 d82ff81 的「记录按纯文字处理」）；但不等后台描述、不登记速写
+    # （image_urls 字段本身保持原样）；「该不该接话」两道判定仍按纯文字看待
+    # （Z-8 裁决：与普通文字同一条路，不因带图更容易被回）
     msg["_fwd_record"] = _is_fwd_record_text(msg.get("text"))
     # 旁观(chat_random)两段式判定（精简上下文开启时）：先轻量判定值不值得开口，
     # 通过才走全量提示词生成回复——回复质量不受影响；开关关闭则直接全量流程
@@ -8948,9 +9014,10 @@ def process(daemon, msg):
                 with _CAP["lock"]:
                     _CAP["stat"]["timeout"] += 1
     messages, active_persona = build_messages(daemon, msg, ctx_k=_ctx_k)
-    if msg.get("_fwd_record"):
-        # 转发记录的图不进视觉输入（见上），但记录文字里留着 [图片] 占位——
-        # 如实告诉模型这些图看不到，免得它对着占位追问或瞎猜图的内容
+    if msg.get("_fwd_record") and msg.get("image_urls"):
+        # 转发记录带图：记录文字里的 [图片n] 是记录里的第 n 张图——识图时带得
+        # 动的会附在下方（call_vision 的映射注指明对应关系），带不动的如实说
+        # 看不到，免得模型对着占位追问或瞎猜没附的图的内容。没有图的记录不加注
         try:
             _uc = messages[1].get("content")
             if isinstance(_uc, str):
@@ -8998,17 +9065,18 @@ def process(daemon, msg):
     _log_context_dump(msg, messages, active_p=active_persona)
     reply = None
     model = None
+    # 转发记录的图全是 GIF 表情（_VisionNothing）时置真：不算看图失败，
+    # 两个 FAIL_SKIP 都不拦，文本链照常
+    _vision_nothing = False
     # 本次回复真正走的那条候选（冷却键 kid:model，AGENT_DONE 日志附 key= 用）
     _reply_ck = None
-    # 视觉分支：开关开启 + 消息带图 + 已配视觉模型；失败降级文本链
-    # 看图模式 vision_mode：all=触发即看图（不掷点）；all_prob=掷中概率才
-    # 走到同步识图（骰子已在前面掷过）；ask=仅 @/回复机器人才识
-    # （@/回复机器人 → 任何档都直接识）
-    # （v2 后台识图已给出描述的，不再同步识图）
-    _vision_go = vision_enabled() and msg.get("image_urls") \
-        and not msg.get("_fwd_record") and not msg.get("_vcap") and (
-        _vmode in ("all", "all_prob")
-        or msg.get("trigger_reason") in ("at", "reply_to_bot"))
+    # 视觉分支：开关开启 + 消息带图就要先看图再回——与档位、触发原因、是不是
+    # 转发记录无关（2026-12-01 裁决：只要决定回复一条带图的消息就必须先看图，
+    # 不分识图档位；ask 档的关键词、闲聊抽样与 @ 一视同仁，转发记录按有选择
+    # 的看、私聊一律看图）。失败降级文本链；已有后台速写（_vcap）的用描述
+    # 不再同步识图。
+    _vision_go = bool(vision_enabled() and msg.get("image_urls")
+                      and not msg.get("_vcap"))
     # 裸@反应降级（2026-11-13 用户实测+设计哲学：纯@=戳一戳——没有实质
     # 内容可回应时不该走完整回复链，表情回应才是自然反应）：
     # - B 场景（下面立即处理）：裸@且前后都没有实质内容 → 表情回应；
@@ -9042,9 +9110,12 @@ def process(daemon, msg):
     # 17 条带图消息里 12 条走到这里，每条先识图、其中七成再被骰子丢掉）。后台速写
     # 稍后仍会补上，供以后的对话用。概率为 0 时连骰子都不用掷。
     # @/回复机器人、或话里明确在问这张图：对话正等着图的信息，不掷点，照常识图。
+    # 私聊一律看图不掷点；转发记录不掷骰（和普通文字一样过「该不该接话」判定）。
     # 闲聊带图的消息如果已经在等描述之前掷过并且掷中了（_vision_dice_passed），
     # 这里不再掷第二遍。
     if _vision_go and _vmode == "all_prob" and not _vision_dice_passed \
+            and msg.get("chat_type") != "private" \
+            and not msg.get("_fwd_record") \
             and msg.get("trigger_reason") not in ("at", "reply_to_bot") \
             and not _img_ref_check(msg):
         _p = vision_prob()
@@ -9062,8 +9133,19 @@ def process(daemon, msg):
                 % (msg["id"], msg["chat_type"], msg["chat_id"], _p * 100))
             return
     if _vision_go:
+        out("AGENT_VISION_GO msg_id=%s chat=%s/%s trigger=%s imgs=%d record=%d"
+            % (msg["id"], msg["chat_type"], msg["chat_id"],
+               msg.get("trigger_reason") or "-",
+               len(msg.get("image_urls") or []),
+               1 if msg.get("_fwd_record") else 0))
         try:
-            model, reply = call_vision(messages, msg["image_urls"], daemon=daemon)
+            model, reply = call_vision(messages, msg["image_urls"], daemon=daemon,
+                                       record=bool(msg.get("_fwd_record")))
+        except _VisionNothing:
+            # 转发记录里的图全是 GIF 表情、已按规则跳过：不算失败、不注入更正
+            # 注——后面的文本链照常生成（记录文字本身还在，模型按文字回复）
+            reply = None
+            _vision_nothing = True
         except Exception as e:
             out("AGENT_VISION_FALLBACK %r" % e)
             reply = None
@@ -9105,7 +9187,7 @@ def process(daemon, msg):
     # 一定看图——此时沉默等于答非所问。
     if _vision_go and _vmode == "all_prob" and \
             msg.get("trigger_reason") not in ("at", "reply_to_bot"):
-        if reply is None:
+        if reply is None and not _vision_nothing:
             daemon.ack([msg["id"]])
             RT.count_processed()
             out("AGENT_VISION_FAIL_SKIP msg_id=%s chat=%s/%s (all_prob 看图失败，不猜)"
@@ -9116,6 +9198,20 @@ def process(daemon, msg):
             out("AGENT_VISION_REF msg_id=%s chat=%s/%s (上下文提及图，跳过概率)"
                 % (msg["id"], msg["chat_type"], msg["chat_id"]))
         # 概率骰子已经在识图之前掷过了（见上），这里不再掷第二遍
+    # ask 档（2026-12-01 裁决：要回的时候先看图）：看图失败且这条不是点名来的
+    # （非 @/回复/关键词、非私聊）→ 沉默跳过，绝不走纯文本链瞎猜图的内容
+    # （与 all_prob 的 FAIL_SKIP 同一个道理）；@/回复/关键词/私聊仍落文本链，
+    # 带着上面的更正注如实说图没加载出来。_VisionNothing（记录全 GIF）不算
+    # 失败，不在此列——记录文字还在，文本链照常生成。
+    if _vision_go and _vmode == "ask" and reply is None \
+            and not _vision_nothing \
+            and msg.get("trigger_reason") not in ("at", "reply_to_bot", "keyword") \
+            and msg.get("chat_type") != "private":
+        daemon.ack([msg["id"]])
+        RT.count_processed()
+        out("AGENT_VISION_FAIL_SKIP msg_id=%s chat=%s/%s (ask 档看图失败，不猜)"
+            % (msg["id"], msg["chat_type"], msg["chat_id"]))
+        return
     _resume_ent = msg.pop("_tool_resume", None)
     if isinstance(_resume_ent, dict):
         if _resume_ent.get("kind") == "cmd":

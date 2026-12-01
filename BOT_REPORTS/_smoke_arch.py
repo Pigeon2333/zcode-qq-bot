@@ -454,7 +454,7 @@ with patched(A, log_usage=lambda *x, **k: None, _log_context_dump=lambda *x, **k
         dm.set_msg_reaction = lambda mid, emoji, on=False: (bool(emoji_ok), "")   # 真实客户端返回 (ok, detail)
         A.PLUGIN_HOST.daemon = dm
 
-        def _vision(ms, urls, daemon=None):
+        def _vision(ms, urls, daemon=None, record=False):
             vis.append(1)
             raise _Stop()
 

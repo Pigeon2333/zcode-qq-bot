@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
-"""冒烟：Z-8 合并转发记录里的图（2026-11-27）。
+"""冒烟：合并转发记录里的图（Z-8，2026-11-27；2026-12-01 按「有选择地看」
+裁决改写 A1 组——记录不再按纯文字零识图，而是要回复时带图识图、有选择地看）。
 
 覆盖：
-  A1 转发记录消息（6 图、文字含「这是什么」）被闲聊抽中：不进识图、不等后台
-     描述、不登记速写、视觉模型零调用；走纯文本回复；发给模型的提示带
-     「转发的聊天记录」系统注；_img_ref_check 对它判否（三处「提到图」判断
-     共用的入口）；image_urls 字段本身不被删改。
+  A1 转发记录消息（6 图、文字含「这是什么」）被闲聊抽中（all_prob、识图概率
+     0，记录不掷骰）：带图识图被调用（call_vision record=True）、不等后台
+     描述、不登记速写；回复来自识图（不走文本链）；发给模型的提示带
+     「转发的聊天记录」系统注（仅当有图）；_img_ref_check 对它判否（三处
+     「提到图」判断共用的入口，不让记录跳过骰子）；image_urls 字段本身不被删改。
   A2 普通带图消息文字含「这是什么」：仍判为提到图（骰子跳过、等后台描述）；
      对照组（不含指代词）照常掷骰（概率 0 → 未中跳过）。
   A3 普通消息 6 张图全部能本地化：视觉调用只带 4 张图片段，系统注写明
@@ -19,10 +21,10 @@
   B2 daemon 历史回捞：转发记录行（text 带前缀）的内部图不被回捞进后续
      「这图」类消息；对照组普通带图行照常回捞。
   B3 agent 侧不登记速写的两条路：观察队列轮询跳过转发记录条目（对照组普通
-     条目照常登记）；_IMG_REF_RE 正则本身一字未改。
+     条目照常登记）；_IMG_REF_RE 正则对「这是什么」仍命中。
   A7/A8（裁决 2）：「该不该接话」判定按纯文字看待——v2 判定与旧轻量判定
-     对转发记录不再因带图跳过（判「不接」→ 不回复、不调主模型）；对照组
-     普通带图消息（未等到描述）仍跳过 v2 判定（行为不变）。
+     对转发记录不再因带图跳过（判「不接」→ 不回复、不调主模型、也不识图）；
+     对照组普通带图消息（未等到描述）仍跳过 v2 判定（行为不变）。
   B4/B5（裁决 1）：引用转发记录——本地历史命中与 get_msg 兜底两条路径都
      不再把被引记录内部的图并进当前消息视觉输入；引用普通带图消息照旧并入。
 
@@ -139,7 +141,7 @@ def group_msg(text, mid, trig="chat_random", sender="777", msg_id=7001, **kw):
     return m
 
 
-# ---------------- A1：转发记录被闲聊抽中 → 按纯文字处理 ----------------
+# ---------------- A1：转发记录被闲聊抽中 → 要回复就带图识图（record=True） ----------------
 
 FWD_TEXT = ("[合并转发记录，30条]\n张三: 我其实还不知道这是什么类型的游戏 "
             "[图片]\n李四: 冲 [图片]\n王五: 好家伙 [图片]")
@@ -152,9 +154,10 @@ def run_process_case(msg, **extra):
     rec = {"vcalls": [], "caps": [], "cap_gets": [], "v2msgs": [],
            "bm_msgs": []}
 
-    def _cv(messages, image_urls, daemon=None):
-        rec["vcalls"].append(list(image_urls or []))
-        raise AssertionError("A1/A2 不应走到同步识图")
+    def _cv(messages, image_urls, daemon=None, record=False):
+        rec["vcalls"].append({"urls": list(image_urls or []), "record": record,
+                              "content": messages[1]["content"]})
+        return "vm", "识图回复"
 
     def _bm(daemon, m, ctx_k=32):
         msgs = [{"role": "system", "content": "SYS"},
@@ -207,21 +210,25 @@ rec1 = run_process_case(msg_fwd)
 chk("A1a 判成转发记录（_fwd_record 打标）", msg_fwd.get("_fwd_record") is True)
 chk("A1b image_urls 字段本身未被删改（仍是 6 个）",
     msg_fwd.get("image_urls") == IMG6)
-chk("A1c 视觉模型零调用", rec1["vcalls"] == [], rec1["vcalls"])
+chk("A1c 要回复就带图识图：call_vision 被调一次且 record=True",
+    len(rec1["vcalls"]) == 1 and rec1["vcalls"][0]["record"] is True
+    and rec1["vcalls"][0]["urls"] == IMG6, rec1["vcalls"])
 chk("A1d 不登记后台速写", rec1["caps"] == [], rec1["caps"])
 chk("A1e 不等后台描述（_caption_get 零调用、_vcap 未设）",
     rec1["cap_gets"] == [] and not msg_fwd.get("_vcap"))
-chk("A1f 走纯文本回复（_generate_reply_v2 生成、消息发出）",
-    len(rec1["v2msgs"]) == 1 and rec1["dm"].sent
-    and any("纯文本回复" in t for t in rec1["dm"].sent[-1]), rec1["dm"].sent)
-_note_ok = rec1["v2msgs"] and rec1["v2msgs"][0][1]["content"] == \
+chk("A1f 回复来自识图（不走文本链，消息发出）",
+    len(rec1["v2msgs"]) == 0 and rec1["dm"].sent
+    and any("识图回复" in t for t in rec1["dm"].sent[-1]), rec1["dm"].sent)
+_note_ok = rec1["vcalls"] and rec1["vcalls"][0]["content"] == \
     "BODY\n\n" + A._FWD_RECORD_NOTE
-chk("A1g 提示带「转发的聊天记录」系统注（原文钉住，正文保留）", _note_ok,
-    (rec1["v2msgs"][0][1]["content"][:120] if rec1["v2msgs"] else ""))
+chk("A1g 提示带「转发的聊天记录」系统注（新原文钉住，正文保留）", _note_ok,
+    (rec1["vcalls"][0]["content"][:120] if rec1["vcalls"] else ""))
 chk("A1h 「提到图」判断为假（三处共用的 _img_ref_check 入口）",
     A._img_ref_check(msg_fwd) is False)
-chk("A1i 无识图/速写相关日志",
-    not any("AGENT_VISION" in l or "AGENT_VCAP" in l for l in rec1["log"]),
+chk("A1i 日志有 AGENT_VISION_GO record=1，无 VCAP/FALLBACK 痕迹",
+    any("AGENT_VISION_GO" in l and "record=1" in l for l in rec1["log"])
+    and not any("AGENT_VCAP" in l or "AGENT_VISION_FALLBACK" in l
+                or "AGENT_VISION_FAIL_SKIP" in l for l in rec1["log"]),
     rec1["log"])
 chk("A1j 消息被正常 ack 收尾", msg_fwd["id"] in rec1["dm"].acked)
 
@@ -290,8 +297,8 @@ rec_gc = run_process_case(msg_img2, chat_anti_interrupt_enabled=lambda: True,
                           _reply_gate_v2=_gate_n,
                           vision_prob=lambda: 1.0,
                           _caption_get=lambda *a, **k: None,
-                          call_vision=lambda messages, image_urls, daemon=None:
-                          ("vm", "好图"))
+                          call_vision=lambda messages, image_urls, daemon=None,
+                          record=False: ("vm", "好图"))
 chk("A7d 普通带图消息（未等到描述）仍跳过 v2 判定",
     _gate_calls == [] and not msg_img2.get("_vcap")
     and any("AGENT_VCAP_MISS" in l for l in rec_gc["log"]), _gate_calls)
@@ -500,7 +507,8 @@ _mids_enq = [c[2] for c in cap_calls]
 chk("B3a 观察队列：转发记录条目不登记速写、普通条目照常",
     _mids_enq == ["ok2"], _mids_enq)
 
-chk("B3b _IMG_REF_RE 正则本身一字未改（对「这是什么」仍命中）",
+chk("B3b _IMG_REF_RE 原有备选项未动（对「这是什么」仍命中；2026-12-01 起"
+    "另补「看得懂/看得到」一族，见 _smoke_vision_look 18）",
     A._IMG_REF_RE.search("这是什么") is not None
     and A._IMG_REF_RE.search("这图") is not None)
 

@@ -2811,18 +2811,18 @@ function stBlack(c){return `
   <div style="margin-top:8px">${(c.user_blacklist||[]).length?((c.user_blacklist||[]).map((x,i)=>'<div class="row"><span class="no">'+(i+1)+'.</span><span class="mono" style="flex:1">'+esc(String(x))+'</span><button class="act ghost" style="margin:0" onclick="blDel('+i+')">移出</button></div>').join('')):'<div class="k">名单为空</div>'}</div></div>`}
 function stVision(rv){return `
  <div class="card"><label class="master"><input type="checkbox" ${rv.vision_enabled?'checked':''} onchange="saveVision(this.checked)">
-  <span><b>看图模式</b><div class="k" style="margin-top:3px">开启后，消息里的图片会交给视觉模型识别并回应（群聊与私聊均生效）；视觉模型在「模型管理」页配置，识别失败自动降级纯文本</div></span></label>
+  <span><b>看图模式</b><div class="k" style="margin-top:3px">开启后，消息里的图片会交给视觉模型识别并回应（群聊与私聊均生效）；视觉模型在「模型管理」页配置，识别失败时不会硬猜图的内容（如实说图没加载，或者不回）</div></span></label>
   <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line)">
    <div class="k" style="margin-bottom:6px"><b>看图范围</b>（三档随时可换，即时生效）</div>
    <label style="display:block;margin:6px 0"><input type="radio" name="vmode-vision" value="all" ${(rv.vision_mode||'all')==='all'?'checked':''} onchange="visionModePick('all')"> <b>所有图都识</b><span class="k">——识不识、回不回都跟着群消息的触发与插话概率走（最热情；无关图也可能硬回复）</span></label>
-   <label style="display:block;margin:6px 0"><input type="radio" name="vmode-vision" value="all_prob" ${(rv.vision_mode)==='all_prob'?'checked':''} onchange="visionModePick('all_prob')"> <b>按概率看图</b><span class="k">（推荐）——每条带图消息都会送到机器人面前，但先按下面的概率抽一次：抽中了才真的看图，看完再决定说不说；没抽中就不看、不回。@机器人或回复机器人带的图不抽、一定看；话里明确在问这张图（「这是什么」「什么梗」）也一定看</span></label>
-   <label style="display:block;margin:6px 0"><input type="radio" name="vmode-vision" value="ask" ${(rv.vision_mode)==='ask'?'checked':''} onchange="visionModePick('ask')"> <b>仅 @ 或回复时才看图</b><span class="k">——只有群里 @机器人 或回复机器人 时才看图；私聊里的图在这一档不看；其余的图只当文字消息处理（最克制，也最省资源；没看图时她只凭文字理解，图文不符的话题可能接不准）</span></label>
+   <label style="display:block;margin:6px 0"><input type="radio" name="vmode-vision" value="all_prob" ${(rv.vision_mode)==='all_prob'?'checked':''} onchange="visionModePick('all_prob')"> <b>按概率看图</b><span class="k">（推荐）——每条带图消息都会送到机器人面前，但先按下面的概率抽一次：抽中了才真的看图，看完再决定说不说；没抽中就不看、不回。@机器人或回复机器人带的图不抽、一定看；话里明确在问这张图（「这是什么」「什么梗」）也一定看；私聊里的图不抽、一定看；转发记录里的图不抽，回复时直接看</span></label>
+   <label style="display:block;margin:6px 0"><input type="radio" name="vmode-vision" value="ask" ${(rv.vision_mode)==='ask'?'checked':''} onchange="visionModePick('ask')"> <b>要回的时候才看图</b><span class="k">——她决定接一条带图消息时会先把图看了再开口（出文字、只挂表情都算）；不在后台预先识别所有图，最省资源。私聊一律看图，不受档位影响</span></label>
    <div id="vision-prob-row" class="${(rv.vision_mode)==='all_prob'?'':'dimmed'}" style="display:flex;gap:8px;align-items:center;margin:10px 0 0 26px">
     <span class="k" style="flex:none">看图概率</span>
     <input type="number" min="0" max="100" step="5" value="${Math.round(((rv.vision_prob===undefined||rv.vision_prob===null)?0.3:rv.vision_prob)*100)}" style="width:64px" onchange="saveKVLoad('/api/reply-config',{vision_prob:Math.max(0,Math.min(100,parseInt(this.value)||0))/100},'看图概率已保存')">
-    <span class="k">%（0%=不主动看图，只有 @她、回复她或话里明确在问这张图时才看；100%=每条带图消息都看，看完仍可能选择不说）</span>
+    <span class="k">%（0%=不主动看图，只有 @她、回复她或话里明确在问这张图时才看；私聊里的图不抽、一定看；100%=每条带图消息都看，看完仍可能选择不说）</span>
    </div>
-   <div class="k" style="margin-top:8px">「按概率看图」＝看图本身按概率抽：抽中的才会真的去看这张图（开着下面的「后台识图」时，每张图的简短描述照常生成），看完说不说另由她判断。她主动评论图片的多少基本由这个概率决定，想少回就调低。只有这一档会把每条带图消息都送到机器人面前；「所有图都识」要不要理这条消息跟普通消息一样按触发概率走；「仅 @ 或回复时才看图」最省资源</div>
+   <div class="k" style="margin-top:8px">「按概率看图」＝看图本身按概率抽：抽中的才会真的去看这张图（开着下面的「后台识图」时，每张图的简短描述照常生成），看完说不说另由她判断。她主动评论图片的多少基本由这个概率决定，想少回就调低。只有这一档会把每条带图消息都送到机器人面前；「所有图都识」要不要理这条消息跟普通消息一样按触发概率走；「要回的时候才看图」最省资源</div>
   </div>${stCaption(rv)}</div>`}
 function stLen(rv){return `
  <div class="card"><div class="k" style="margin-bottom:6px"><b>闲聊回复长度上限</b>（活人感复盘 P3——消除小作文感）</div>
@@ -3404,7 +3404,7 @@ async function saveIntv(){await saveKV('/api/reply-config',{chat_min_interval_se
 async function saveCk(key,on,name){await saveKV('/api/reply-config',{[key]:on},name+(on?'已开启':'已关闭')+'（已生效）')}
 async function saveVision(on){await saveKV('/api/reply-config',{vision_enabled:on},on?'看图模式已开启（已生效）':'看图模式已关闭（已生效）')}
 function visionModePick(v){
- const names={all:'所有图都识',all_prob:'按概率看图',ask:'仅 @ 或回复时才看图'};
+ const names={all:'所有图都识',all_prob:'按概率看图',ask:'要回的时候才看图'};
  saveKVLoad('/api/reply-config',{vision_mode:v},'看图范围：'+(names[v]||v)+'（即时生效）');
  const el=document.getElementById('vision-prob-row');
  if(el)el.classList.toggle('dimmed',v!=='all_prob');
