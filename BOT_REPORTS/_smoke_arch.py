@@ -217,6 +217,48 @@ with patched(A, log_usage=lambda *x, **k: None, _log_context_dump=lambda *x, **k
             m, r = A._generate_reply_v2(dm, group_msg("在吗", "m1", [], trig="at"), SU)
             chk("3g 直接对话已回应 → 不重试", len(calls) == 1 and A.parse_reply(r)[0] == ["在呢在呢"])
 
+        # Z-32：直接对话（被 @ / 被回复）时模型回了 [WAIT]（当成对方话没说完）——
+        # WAIT 分支只是沉默、不置等待态，等于这一条永久不回。要与沉默同等对待：
+        # 带提示重问一次；重问回正文就采纳，仍 WAIT 就照旧记失败、走原 WAIT 分支
+        _W = '```json\n{"say": [], "wait": true}\n```'
+        _SAY = '```json\n{"say": ["在呢，怎么啦"]}\n```'
+        calls.clear()
+        LOG.clear()
+        script = iter([_W, _SAY])
+
+        def _next_w(ms, t, budget_sec=200, **kwargs):
+            calls.append(copy.deepcopy(ms))
+            return "m", next(script)
+
+        with patched(A, call_glm_with_fallback=_next_w):
+            m, r = A._generate_reply_v2(dm, group_msg("在吗", "m1", [], trig="at"), SU)
+        chk("3l 直接对话回 WAIT → 带提示重问一次、采纳重问的正文（共两次调用）",
+            len(calls) == 2 and A.parse_reply(r)[0] == ["在呢，怎么啦"], (len(calls), r))
+        chk("3m 重问日志 why=wait、提示并进原 user 消息末尾",
+            any(x.startswith("AGENT_MUST_REPLY_RETRY") and "why=wait" in x for x in LOG)
+            and A._MUST_REPLY_NOTE in calls[1][1]["content"], LOG)
+        calls.clear()
+        LOG.clear()
+        with patched(A, call_glm_with_fallback=_always(_W)):
+            m, r = A._generate_reply_v2(dm, group_msg("在吗", "m1", [], trig="at"), SU)
+        chk("3n 重问仍回 WAIT → 记 MUST_REPLY_FAIL、结果仍是 [WAIT]（走原 WAIT 分支，不硬塞话）",
+            len(calls) == 2 and r == "[WAIT]"
+            and any(x.startswith("AGENT_MUST_REPLY_FAIL") for x in LOG), (len(calls), r, LOG))
+        calls.clear()
+        LOG.clear()
+        with patched(A, call_glm_with_fallback=_always(_W)):
+            m, r = A._generate_reply_v2(dm, group_msg("在吗", "m1", []), SU)
+        chk("3o 对照：随机闲聊回 WAIT → 不重问（只调一次、无 MUST_REPLY 日志）",
+            len(calls) == 1 and r == "[WAIT]"
+            and not any("MUST_REPLY" in x for x in LOG), (len(calls), r, LOG))
+        calls.clear()
+        LOG.clear()
+        with patched(A, call_glm_with_fallback=_always(_W), direct_must_reply=lambda: False):
+            m, r = A._generate_reply_v2(dm, group_msg("在吗", "m1", [], trig="at"), SU)
+        chk("3p 对照：「直接对话必须回应」关着 → 回 WAIT 不重问",
+            len(calls) == 1 and r == "[WAIT]"
+            and not any("MUST_REPLY" in x for x in LOG), (len(calls), r, LOG))
+
         # 插话判定结论带进主调用
         calls.clear()
         with patched(A, call_glm_with_fallback=_always('{"want": 1, "say": [], "emoji": 63}')):

@@ -8600,11 +8600,16 @@ def _generate_reply_v2(daemon, msg, messages, gate=""):
         t = str(msg.get("text") or "").strip()
         trivial = (not t) or t.startswith("[戳")
         texts, _st, _mo, _dr, _sg = parse_reply(reply)
-        silent = (texts is None) and not _st and not _REACT_MARK_RE.search(reply)
+        # Z-32：模型对被 @ / 被回复的完整问话也可能回 [WAIT]（当成「对方话没说完」）。
+        # WAIT 分支只是 ack 后沉默、不置等待态——对直接对话等于这一条永久不回。
+        # 把它算进「没回应」，与沉默、只挂表情一样带提示重问一次。
+        is_wait = (texts == "WAIT")
+        silent = ((texts is None) or is_wait) and not _st \
+            and not _REACT_MARK_RE.search(reply)
         only_react = (not texts) and (bool(_st) or bool(_REACT_MARK_RE.search(reply)))
         if silent or (only_react and not trivial):
             out("AGENT_MUST_REPLY_RETRY msg_id=%s why=%s"
-                % (msg["id"], "silent" if silent else "react-only"))
+                % (msg["id"], "wait" if is_wait else ("silent" if silent else "react-only")))
             _m2, raw3 = _call(_with_note(_MUST_REPLY_NOTE))
             reply3 = _understand(raw3)
             if reply3 is None:
