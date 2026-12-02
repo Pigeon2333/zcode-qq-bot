@@ -92,7 +92,10 @@ SAVE_KEYS = {
     "owner_name_value": 1, "napcat_ws_port": 1, "daemon_port": 1, "agent_admin_port": 1,
     "ui_port": 1, "timezone": 1, "logs_dir": 1, "logs_autoclean_enabled": 1, "logs_keep_days": 1,
     "api_proxy": 1, "dyn_ctx_enabled": 1, "hist_lines": 1,
-    "hist_budget_chars": 1, "econ_enabled": 1, "econ_manual": 2, "econ_start": 1, "econ_end": 1,
+    "hist_budget_chars": 1,
+    # 「同时处理」卡的保存入口 2026-12-01 起也钉进清单（Z-42：此前只有卡片数，没有保存入口断言）
+    "agent_workers": 1,
+    "econ_enabled": 1, "econ_manual": 2, "econ_start": 1, "econ_end": 1,
     "prompt_v2": 1, "reply_v2": 1, "reply_json": 1, "direct_must_reply": 1, "len_follow_group": 1,
     "react_only": 1, "proactive_mode": 1, "nudge_mode": 1, "chat_max_len": 1,
     "wait_gate_enabled": 1, "burst_merge_enabled": 1, "botloop_guard_enabled": 1,

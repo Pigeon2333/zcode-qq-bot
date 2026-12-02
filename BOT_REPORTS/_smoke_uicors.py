@@ -6,8 +6,8 @@
 127.0.0.1，绝不碰生产端口 39765）；令牌用 ui_token() 本地生成，不打印。
 跑完停服务、核对端口无人监听、删临时目录。
 
-覆盖（对应侧栏嵌入第二单·甲）：
-  1 开关关（默认）：OPTIONS /api/... 404 且无任何 Access-Control-* 头；
+覆盖（对应侧栏嵌入第二单·甲；2026-12-01 起开关默认开，关态用例先显式存 False）：
+  1 开关关（显式存 False）：OPTIONS /api/... 404 且无任何 Access-Control-* 头；
     普通请求（带合法沙箱 Origin）无跨域头。
   2 开关开：合法 Origin 的预检 204、四个头齐全、不带 Allow-Credentials；
     实际请求（带正确令牌）200 且带 ACAO=该 Origin 与 Vary: Origin；
@@ -17,9 +17,9 @@
     预检 404、实际请求零跨域头。
   4 开关开、请求不带 Origin（桌面应用窗口的直接访问）：响应与开关关时
     逐字节一致（仅归一化 Date 头）。
-  5 设置读存：键在 qq_common.DEFAULT_CONFIG 登记（默认 False）；手写进
-    app_config.json 管理台读得到；走管理台保存接口改它，落盘再回读一致；
-    「只认布尔 true」——手写 1 / "true" 不算开。
+  5 设置读存：键在 qq_common.DEFAULT_CONFIG 登记（默认 True：缺键读出开）；
+    显式存 False 读回关；手写进 app_config.json 管理台读得到；走管理台保存
+    接口改它，落盘再回读一致；「只认布尔 true」——手写 1 / "true" 不算开。
   6 来源判定细节：大写十六进制、空 plugin-、带路径/端口、无 Origin 头等。
 
 用法：PYTHONDONTWRITEBYTECODE=1 PYTHONIOENCODING=utf-8 python BOT_REPORTS/_smoke_uicors.py
@@ -116,6 +116,8 @@ def cors_keys(hdrs):
 
 def t_switch_off(tok):
     chk("1a 实例起在临时端口且不碰生产端口", 1024 <= PORT <= 65535 and PORT != PROD_PORT, PORT)
+    # 2026-12-01 起默认开：关态用例先显式存 False，其余检查不变
+    C.save_app_config({"ui_allow_sandbox_cors": False})
     st, h, _ = req("OPTIONS", "/api/daemon-status",
                    {"Origin": ORIGIN_OK,
                     "Access-Control-Request-Method": "GET",
@@ -231,13 +233,26 @@ def t_no_origin_byte_identical(tok):
 
 
 def t_settings_read_save(tok):
+    # 新默认（2026-12-01 起）：app_config.json 缺键 → 读出 True（默认开，
+    # 没显式配过这个键的安装升级后直接允许；跨域仍只放行沙箱来源）
+    cfg_path = pathlib.Path(_TMP) / "app_config.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg.pop("ui_allow_sandbox_cors", None)
+    cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    st, h, body = req("GET", "/api/app-config", {"X-UI-Token": tok})
+    chk("5a 缺键读出新默认 True（默认开）",
+        st == 200 and json.loads(body).get("ui_allow_sandbox_cors") is True,
+        json.loads(body).get("ui_allow_sandbox_cors"))
+    chk("5b 键在 qq_common.DEFAULT_CONFIG 里且默认 True",
+        "ui_allow_sandbox_cors" in C.DEFAULT_CONFIG
+        and C.DEFAULT_CONFIG.get("ui_allow_sandbox_cors") is True,
+        C.DEFAULT_CONFIG.get("ui_allow_sandbox_cors"))
+    # 显式关：存 False 读回 False（原 5a 的关态断言保留）
     C.save_app_config({"ui_allow_sandbox_cors": False})
     st, h, body = req("GET", "/api/app-config", {"X-UI-Token": tok})
-    chk("5a DEFAULT_CONFIG 登记：缺键读出 False（默认关）",
+    chk("5a-2 显式存 False 读回 False",
         st == 200 and json.loads(body).get("ui_allow_sandbox_cors") is False,
         json.loads(body).get("ui_allow_sandbox_cors"))
-    chk("5b 键在 qq_common.DEFAULT_CONFIG 里", "ui_allow_sandbox_cors" in C.DEFAULT_CONFIG,
-        C.DEFAULT_CONFIG.get("ui_allow_sandbox_cors"))
 
     # 手写进 app_config.json → 管理台读得到（读登记）
     cfg_path = pathlib.Path(_TMP) / "app_config.json"
@@ -317,7 +332,7 @@ def t_page_static():
     chk("7a 设置页有该开关复选框（标题+说明+saveKVLoad 通道）",
         "允许 ZCode 侧栏面板调用" in script
         and "ZCode 插件面板里的这份控制台可以调用管理台接口" in script
-        and "只在需要侧栏面板时打开" in script
+        and "默认开启；不需要侧栏面板时可以在这里关掉" in script
         and "{ui_allow_sandbox_cors:this.checked?1:0}" in script, "")
     chk("7b 服务端只在三个出口与 do_OPTIONS 加跨域头（无散落的 Access-Control 发送点）",
         src.count('send_header("Access-Control-Allow-Origin"') == 2

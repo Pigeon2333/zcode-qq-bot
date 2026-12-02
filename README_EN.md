@@ -37,7 +37,7 @@ Messaging runs through [NapCat](https://napcat.net) (a QQNT protocol implementat
 
 Multi-persona is the distinctive part: build several persona cards and switch instantly, or assign per contact — one persona for a friend's private chat, another for a specific group, everyone else on the default. Switching takes effect immediately, no restart.
 
-Her speaking style grows on its own. Periodically she distills "what's the vibe in this group lately" into one or two observations and writes them into the matching persona, so the longer she's around, the more she sounds like a regular rather than a factory default.
+Her speaking style grows on its own. Periodically she distills "what's the vibe in this group lately" into one or two observations and writes them into the matching persona, so the longer she's around, the more she sounds like a regular rather than a factory default. (By default every observation is injected as before; with the "filter observations by chat feedback" switch on in the console, new observations start as candidates, only those with enough positive feedback get injected, and repeatedly corrected ones are retired.)
 
 Memory splits into two kinds: facts about a specific person ("he mentioned an interview last week") and group events ("we agreed to play on Friday"). Both are captured automatically and editable in the console. By default a reply carries the most recent memories; turn on topic-based recall in the console and memories related to the current conversation come first, topped up with recent ones so the total stays the same. She doesn't rifle through old notes every message.
 
@@ -93,7 +93,7 @@ The bot runs fully without [ZCode](https://zcode.ai) (an AI coding assistant). I
 - **ZCode process monitor**: if the ZCode process exits, the bot pings you on QQ — long tasks shouldn't die silently
 - **Scheduled ZCode tasks** / **master context awareness** (privacy-sensitive, off by default) / **GUI handoff**: fine-grained GUI work (clicking buttons, filling forms) gets delegated to ZCode's computer-use capability
 
-Once the ZCode plugin is installed, a "QQ Bot" panel shows up in the ZCode sidebar — it is this very console, same processes and same data as the desktop app. Before first use, turn on "Allow ZCode sidebar panel" under Settings → Security & privacy in the desktop app. External links don't open inside the panel, and some file picking and copying may be restricted — do those in the desktop app.
+Once the ZCode plugin is installed, a "QQ Bot" panel shows up in the ZCode sidebar — it is this very console, same processes and same data as the desktop app. "Allow ZCode sidebar panel" is on by default (you can turn it off under Settings → Security & privacy; cross-origin access still only accepts the ZCode plugin-sandbox origin, and token auth stays unchanged) — if it was switched off, turn it back on there. External links don't open inside the panel, and some file picking and copying may be restricted — do those in the desktop app.
 
 This is the mirror image of the MCP tool bridge above: **the bridge lets the bot use services installed in ZCode; integration lets ZCode manage the bot** — enable both and they're wired both ways.
 
@@ -147,6 +147,7 @@ qq_app.py         desktop shell (pywebview window + tray + single-instance + sel
   ├─ qq_admin_ui.py    admin console :39765 (pages + all config APIs, loopback only, token auth)
   ├─ qq_daemon.py      pipeline :39763 (OneBot WS client, trigger gating, send queue, liveness)
   ├─ qq_bot_agent.py   brain :39764 (model chain, persona/memory/safety, device control, review; messages are handled one by one by default, adjustable to per-chat parallelism)
+  ├─ qq_evolved.py     self-evolving observation store (storage/feedback/settle, atomic writes under one lock)
   ├─ qq_tts.py         TTS engine (Edge/Zhipu/SiliconFlow/custom OpenAI-compatible)
   ├─ qq_chatimport.py  chat-log import engine (parsing/isolated store/digestion)
   ├─ qq_lark.py        Feishu bridge engine
@@ -203,7 +204,7 @@ Upgrades go through in-app update and never touch the data directory. Plugin upd
 
 ## Security & risks
 
-The console binds to 127.0.0.1 only; every API sits behind token auth. Settings → Security & privacy also has an off-by-default "Allow ZCode sidebar panel" switch — turn it on only when you need the ZCode sidebar panel; even then only ZCode plugin-sandbox origins are accepted and token auth stays unchanged. Device control has three layers: owner-only QQ, a rotating one-time code, and hard walls around critical processes and protected directories.
+The console binds to 127.0.0.1 only; every API sits behind token auth. Settings → Security & privacy also has the "Allow ZCode sidebar panel" switch, on by default (it only matters when the ZCode sidebar panel calls the console; turn it off there if you don't use the panel) — only ZCode plugin-sandbox origins are accepted and token auth stays unchanged. Device control has three layers: owner-only QQ, a rotating one-time code, and hard walls around critical processes and protected directories.
 
 A few things to keep in mind yourself:
 

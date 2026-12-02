@@ -2759,7 +2759,7 @@ function stWorkers(c){return `
    <span class="k" style="flex:none">同时处理的会话数</span>
    <input type="number" min="1" max="8" value="${c.agent_workers??1}" style="width:64px" onchange="saveKVLoad('/api/app-config',{agent_workers:Math.max(1,Math.min(8,parseInt(this.value)||1))},'并发会话数已更新')">
    <span class="k">（1–8）</span></div>
-  <div class="k" style="margin-top:6px">同时处理几个会话的消息。1 表示逐个处理；调大后不同群互不等待，同一个群内仍然按顺序。主人的私聊始终单独处理，不占这个名额。改动即时生效（并行名额的变化会等手头消息处理完再切换）；当前值和实时队列在状态页「处理队列」卡可见</div></div>`}
+  <div class="k" style="margin-top:6px">实验性功能，建议先保持 1。同时处理几个会话的消息：1 表示逐个处理；调大后不同群互不等待，同一个群内仍然按顺序。主人的私聊始终单独处理，不占这个名额。改动即时生效（并行名额的变化会等手头消息处理完再切换）；当前值和实时队列在状态页「处理队列」卡可见</div></div>`}
 function stEcon(rv){return `
  <div class="card"><div class="k" style="display:flex;gap:10px;align-items:center;margin-bottom:8px">高峰降耗
   ${rv.econ_active?'<span class="badge" style="background:var(--warn);color:#fff">降耗进行中</span>':'<span class="badge" style="background:var(--tint);color:var(--dim)">未生效</span>'}</div>
@@ -2936,7 +2936,7 @@ function stPrivacy(rv){return `
   <div class="k" style="margin-top:10px;padding-top:8px;border-top:1px dashed var(--line)">API Key 只存在本机数据目录，自动备份不含密钥。</div></div>`}
 function stUicors(c){return `
  <div class="card"><label class="master"><input type="checkbox" ${c.ui_allow_sandbox_cors?'checked':''} onchange="saveKVLoad('/api/app-config',{ui_allow_sandbox_cors:this.checked?1:0},'允许 ZCode 侧栏面板调用：已'+(this.checked?'开启':'关闭'))">
-  <span><b>允许 ZCode 侧栏面板调用</b><div class="k" style="margin-top:3px">开着时，ZCode 插件面板里的这份控制台可以调用管理台接口。只在需要侧栏面板时打开。</div></span></label></div>`}
+  <span><b>允许 ZCode 侧栏面板调用</b><div class="k" style="margin-top:3px">开着时，ZCode 插件面板里的这份控制台可以调用管理台接口。默认开启；不需要侧栏面板时可以在这里关掉。</div></span></label></div>`}
 // ---- 按用途选模型（model_routes.json）：回复/该不该接话/判定/记忆四类活
 // 各自可点名模型链里的一个条目，默认全部跟随主链；看图/识图不在这里——
 // 它就是上面的「识图模型」格。下拉选项只来自用户自己的模型链（不预置任何模型名）。
@@ -5739,7 +5739,7 @@ def proxy_post(host, port, path, body, token="", timeout=30):
         conn.close()
 
 
-# ---- ZCode 沙箱来源跨域（设置键 ui_allow_sandbox_cors，默认关）----
+# ---- ZCode 沙箱来源跨域（设置键 ui_allow_sandbox_cors，默认开；跨域仍只放行沙箱来源）----
 # 侧栏试验插件（qq-bot-sidebar-test）把管理台页面本身当插件页返回，页面脚本
 # 要从 ZCode 沙箱来源跨域调本机管理台接口。开关开着且请求带 Origin 时按
 # 「ZCode 插件沙箱来源」形态放行：scheme 恰为 zcode-sandbox、host 为
@@ -6624,10 +6624,11 @@ class UiHandler(BaseHTTPRequestHandler):
                                      "botloop_repeat_hits": data.get("botloop_repeat_hits", 3),
                                      "botloop_repeat_window_min": data.get("botloop_repeat_window_min", 30),
                                      "botloop_verdict_intent": data.get("botloop_verdict_intent", False),
-                                     # 统一工具循环（WP-07 A2a）：键先登记（默认关），
-                                     # 设置页控件下一批加
-                                     "tool_loop_enabled": data.get("tool_loop_enabled", False),
-                                     "tool_confirm_write": data.get("tool_confirm_write", False),
+                                     # 统一工具循环（WP-07 A2a）：读取容错，
+                                     # 不是布尔 true 的一律当关（手写 "1"/"true"
+                                     # 与机器人侧一致按关处理）
+                                     "tool_loop_enabled": data.get("tool_loop_enabled") is True,
+                                     "tool_confirm_write": data.get("tool_confirm_write") is True,
                                      # D 批两个工具开关（默认关）：读取容错，
                                      # 不是布尔 true 的一律当关
                                      "tool_web_fetch_enabled": data.get("tool_web_fetch_enabled") is True,

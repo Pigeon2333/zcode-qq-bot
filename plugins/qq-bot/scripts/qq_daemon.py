@@ -199,14 +199,43 @@ def load_group_whitelist_file():
     }, "ok", ""
 
 
+def _fs_now():
+    """file_sig 判「刚写完」窗口用的当前时间（秒）。
+    独立成函数只为测试可打桩（把「现在」拨到文件修改时刻附近造窗口内/外，
+    不依赖文件系统的时间戳分辨率）。"""
+    return time.time()
+
+
+_FILE_SIG_FRESH_SEC = 0.1   # 「刚写完不信签名」窗口宽度（约 100 毫秒）
+_FILE_SIG_LOCK = threading.Lock()
+_FILE_SIG_SEQ = {}          # 各路径在窗口内已发签名的递增序号
+
+
 def file_sig(path):
     """配置文件变更签名（mtime_ns + size；文件不存在返回 None）。
-    供各配置热加载做秒级失效：管理 UI 一保存，下一条消息即用新配置。"""
+    供各配置热加载做秒级失效：管理 UI 一保存，下一条消息即用新配置。
+
+    「刚写完不信签名」窗口：文件的修改时间在最近约 100 毫秒内时，返回的
+    签名追加一维每次调用递增的序号——同一文件、同样字节数、同一时间戳
+    刻度内连写两次，第二次写完调用方也能判「变了」并重读（Windows 时间
+    戳刻度粒度会吞掉同刻度内的连续写，2026-11-29 回归偶发红的根因）。
+    窗口之外返回值与旧实现完全一致（稳定的两元组）。代价：文件刚写完的
+    约 100 毫秒内调用方会多判一两次「变了」→ 多重读一次刚写的内容，无害。"""
     try:
         st = os.stat(path)
-        return (st.st_mtime_ns, st.st_size)
     except OSError:
         return None
+    k = str(path)
+    base = (st.st_mtime_ns, st.st_size)
+    age = _fs_now() - st.st_mtime
+    if not (0 <= age < _FILE_SIG_FRESH_SEC):
+        with _FILE_SIG_LOCK:
+            _FILE_SIG_SEQ.pop(k, None)   # 出窗即清，字典不随时间增长
+        return base
+    with _FILE_SIG_LOCK:
+        n = _FILE_SIG_SEQ.get(k, 0) + 1
+        _FILE_SIG_SEQ[k] = n
+    return base + (n,)
 
 
 def out(line):
@@ -834,6 +863,7 @@ class Daemon:
         #   {"times": [每轮上升沿的时间戳], "prev": 上次 hit 布尔}；仅内存态
         self._verdicts = {}     # AI 互聊判定落盘缓存：qq → {"kind", "ts"}（botloop_verdicts.json）
         self._verdicts_sig = -1         # 落盘文件签名（mtime+size）；-1=未读过（含「无文件」也要走一次）
+        self._verdicts_bad_sig = None   # 已记过 LOAD_EMPTY 的坏文件（按签名前两维算，每份只记一次）
         self._verdicts_refresh()        # 启动时读一次；之后每次评估前按签名热加载
         self._owner_sig = -1            # 主人 QQ（app_config.owner_qq）热加载签名；-1=未读过
         self._owner_qq_val = ""
@@ -1560,9 +1590,11 @@ class Daemon:
                 else:
                     entry = {"enabled": True, "allow_all": False, "groups": []}
                     state = "broken"
-                # 每个文件签名只报一次，不随每条消息刷屏
-                if sig != self._wl_bad_sig:
-                    self._wl_bad_sig = sig
+                # 每个文件签名只报一次，不随每条消息刷屏。file_sig 在「刚写完」
+                # 窗口内会带一维每次递增的序号（Z-35），同一份坏文件连着几次调用
+                # 签名都不同——去重按稳定的前两维（mtime_ns + size）算
+                if sig[:2] != self._wl_bad_sig:
+                    self._wl_bad_sig = sig[:2]
                     out("AGENT_LOG {\"msg\": \"WL_FILE_BAD\", \"detail\": %s}"
                         % json.dumps(err, ensure_ascii=False))
             else:
@@ -1751,7 +1783,10 @@ class Daemon:
         except (OSError, ValueError):
             data = None
         if not isinstance(data, dict):
-            if sig is not None:
+            # 只在文件（按稳定的前两维算）换了的时候记一行：file_sig 在「刚写完」
+            # 窗口内带递增序号（Z-35），同一份坏文件连着几次调用签名都不同
+            if sig is not None and sig[:2] != self._verdicts_bad_sig:
+                self._verdicts_bad_sig = sig[:2]
                 out("BOTLOOP_VERDICT_LOAD_EMPTY sig=%r（当空表）" % (sig,))
             data = {}
         table = {}

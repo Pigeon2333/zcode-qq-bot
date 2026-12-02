@@ -35,6 +35,23 @@ my_plugin/
 - `settings`：声明式设置项，自动出现在插件的设置页里，可省略
 - `cost_estimate`：**可选**，消耗预估声明（见下文「消耗预估」一节；不会增加消耗的插件完全不写）
 - `page`：进阶项，仅随宿主内置的插件可用（管理页渲染函数与数据端点都住在宿主 UI 里，第三方插件带不进来）。第三方插件用声明式 settings 就够
+- `ui.surfaces`：进阶项，把一块面板开进 ZCode 会话侧栏（见下文）
+
+**管理台开进 ZCode 侧栏（清单 `ui.surfaces` 字段）**：插件清单可声明 `ui.surfaces`，宿主会在 ZCode 会话侧栏里放一块该插件的面板——面板内容是插件自带 MCP 服务注册的 `ui://<插件>/<页>.html` 页面资源，与桌面应用同一套进程、同一份数据：
+
+```json
+"ui": {
+  "surfaces": [
+    {"id": "admin", "title": {"en": "QQ Bot", "zh-CN": "QQ 机器人"},
+     "server": "qq-bot", "resourceUri": "ui://qq-bot/panel.html",
+     "availability": "session"}
+  ]
+}
+```
+
+- `server` 指向插件自己声明的 MCP 服务，`resourceUri` 是该服务在 `resources/read` 里返回的页面资源；`availability: "session"` 表示随会话可用
+- 页面由宿主在隔离环境里渲染、握手完成后才显示；页面能调哪些接口仍由插件自己的开关与鉴权管（本插件的开关是设置页的「允许 ZCode 侧栏面板调用」，默认开，跨域只放行 ZCode 插件沙箱来源）
+- 参考实现：本仓库 `plugins/qq-bot/.zcode-plugin/plugin.json`（一块「QQ 机器人」面板，指向现有的 qq-bot MCP 服务）
 
 ### 消耗预估（可选，推荐给会注入上下文的插件）
 
