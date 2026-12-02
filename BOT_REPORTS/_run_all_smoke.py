@@ -10,17 +10,27 @@
 plugins_data/ 下的 *.json 做指纹比对，有变化就报出来并非零退出。
 
 退出码：0 全部通过且配置未变；1 有用例失败或脚本异常；2 配置文件被改动。
+
+跑完顺手清掉本轮新建的冒烟隔离目录（系统临时目录下 qqbot_*iso*；见 ISO_DIR_RE）。
 """
 import hashlib
 import os
 import pathlib
+import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 HERE = ROOT / "BOT_REPORTS"
 DATA = pathlib.Path.home() / ".zcode-qq-bot"
+# 冒烟脚本各自把 QQBOT_DATA_DIR 指到系统临时目录下 qqbot_*iso* 的一次性目录。测试
+# 收尾的 rmtree(ignore_errors=True) 在 Windows 上常因 agent 的 usage_log 句柄没关
+# 而静默失败（2026-12-02 盘点：积累了 627 个）。跑完后子进程都已退出、句柄已关，
+# 这时把本轮新建的残留清掉——只动本轮新建的，别的东西不碰。
+ISO_DIR_RE = re.compile(r"^qqbot_.*iso.*$", re.I)
 # 线上机器人自己会周期性写的状态文件。机器人在线时它们本来就会变，不算冒烟的副作用，
 # 这时跳过比对；机器人不在线时全部严格比对（任何变化都报）。
 LIVE_WRITTEN = {"proactive_state.json", "daily_word.json",
@@ -56,6 +66,28 @@ def sigs(strict):
     return out
 
 
+def iso_leftovers():
+    """系统临时目录下现存的冒烟隔离目录名（qqbot_*iso*）。读不了就当没有。"""
+    try:
+        tmp = pathlib.Path(tempfile.gettempdir())
+        return set(p.name for p in tmp.iterdir()
+                   if ISO_DIR_RE.match(p.name) and p.is_dir())
+    except OSError:
+        return set()
+
+
+def sweep_iso_leftovers(before):
+    """清掉本轮新建的隔离目录。返回 (本轮新建数, 删掉数)；清理本身出错不影响结果。"""
+    try:
+        new = iso_leftovers() - before
+        tmp = pathlib.Path(tempfile.gettempdir())
+        for name in new:
+            shutil.rmtree(tmp / name, ignore_errors=True)
+        return len(new), len(new) - len(iso_leftovers() & new)
+    except Exception:
+        return 0, 0
+
+
 def main():
     want = [a for a in sys.argv[1:] if not a.startswith("--")]
     scripts = sorted(p for p in HERE.glob("_smoke_*.py")
@@ -68,6 +100,7 @@ def main():
     print("线上 daemon %s：配置核对%s" % ("在线" if not strict else "不在线",
                                    "跳过机器人自己会写的 %d 个文件" % len(LIVE_WRITTEN) if not strict else "覆盖全部文件"))
     before = sigs(strict)
+    iso_before = iso_leftovers()
     bad, rows = 0, []
     t0 = time.time()
     for s in scripts:
@@ -92,6 +125,10 @@ def main():
         print("%s %-28s 退出=%s  通过=%d  失败=%d" % ("✓" if ok else "✗", name, code, n_pass, n_fail))
     print("合计：%d 个脚本，%d 项通过，%d 项失败，用时 %.0f 秒" % (
         len(rows), sum(r[2] for r in rows), sum(r[3] for r in rows), time.time() - t0))
+    _iso_new, _iso_gone = sweep_iso_leftovers(iso_before)
+    if _iso_new:
+        print("隔离残留目录：本轮新建 %d 个，已清 %d 个%s" % (
+            _iso_new, _iso_gone, "" if _iso_gone == _iso_new else "（其余被占用，下次再清）"))
 
     after = sigs(strict)
     changed = sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
