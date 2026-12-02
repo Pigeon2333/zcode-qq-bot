@@ -2741,7 +2741,7 @@ def _self_state_line(chat_type, chat_id):
             except Exception:
                 pass
     return ("\n\n## 你的当前状态（真实情况；被问作息/下班/休息/在不在/怎么不理人时"
-            "按人设口吻如实转述，不要说\"配置/设置/系统\"这类词）\n" + body)
+            "按人设口吻如实转述，不要说\"配置/设置/系统\"这类词）\n" + body + "\n")
 
 
 def _reply_cfg():
