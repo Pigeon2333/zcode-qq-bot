@@ -463,13 +463,19 @@ _JSON_CACHE = {"sig": {}, "val": {}}   # mtime+size 签名缓存（P2：主循�
                                        # 重读 4-5 个 JSON→磁盘 IO 热点；命中签名
                                        # 才真正读盘。daemon 侧 file_sig 同范式）
 _JSON_CACHE_LOCK = threading.Lock()
+# Z-35：文件刚被写完的一小段时间内不信签名缓存——同一文件、同样字节数、
+# 同一个时间戳刻度内连写两次，签名不变，纯签名判变化会让读进程拿旧值；
+# mtime 落在这窗口内时这一次直接读盘解析。窗口之外行为与从前完全一致。
+_JSON_FRESH_WINDOW = 0.1   # 秒（约 100 毫秒）
 
 
 def load_json_const(path, default):
-    """带 mtime+size 签名缓存的 JSON 读取：文件没变直接返回缓存值。
-    注意：写侧（write_const/直接 json.dump）后同进程读取会拿到旧缓存——
-    立即读回的场景（保存→回显）改用 load_json_const(path, default, force=True)
-    或直接读盘。"""
+    """带 mtime+size 签名缓存的 JSON 读取：文件没变直接返回缓存值；
+    文件修改时间在最近约 100 毫秒内（_JSON_FRESH_WINDOW）时不信缓存、
+    直接读盘（Z-35：同样字节数+同一时间戳刻度内连写两次，签名判不出变化）。
+    注意：窗口之外写侧（write_const/直接 json.dump）后同进程读取仍会拿到
+    旧缓存——立即读回的场景（保存→回显）改用 load_json_const(path, default,
+    force=True) 或直接读盘。"""
     force = False
     if isinstance(default, dict) and default.pop("__force__", False):
         force = True
@@ -482,7 +488,8 @@ def load_json_const(path, default):
             _JSON_CACHE["val"].pop(path, None)
         return default
     with _JSON_CACHE_LOCK:
-        if not force and _JSON_CACHE["sig"].get(path) == sig:
+        if not force and _JSON_CACHE["sig"].get(path) == sig \
+                and time.time() - st.st_mtime >= _JSON_FRESH_WINDOW:
             v = _JSON_CACHE["val"].get(path)
             return v if v is not None else default
     try:
@@ -1398,6 +1405,18 @@ def reaction_allowed():
     if not isinstance(ems, list) or not ems:
         ems = list(C.REACT_EMOJI_IDS)
     return bool(on), [str(e) for e in ems if str(e) in C.REACT_EMOJI_IDS]
+
+
+def _react_target_id(msg):
+    """表情回应挂哪条（Z-29）：触发消息是引用回复（has_reply 且 reply_id
+    非空）→ 挂被引用的那条（主人引用某条说「给这条点赞」就挂那条）；
+    否则挂触发消息本身。两处共用：[回应:id] 标记与工具循环的 react 工具
+    （经 register_builtin 的 react_target_fn 注入）。挂被引用那条失败不加
+    回退（照既有失败处理与日志）。"""
+    m = msg or {}
+    if m.get("has_reply") and m.get("reply_id"):
+        return str(m.get("reply_id"))
+    return str(m.get("message_id") or "")
 
 
 def vision_prob():
@@ -8636,6 +8655,38 @@ def _generate_reply_v2(daemon, msg, messages, gate=""):
 
 
 def process(daemon, msg):
+    """薄包装（Z-25）：带图消息收尾打一条 AGENT_IMG_END——「带图消息最终回没
+    回」一行就能算（outcome=text|reaction|wait|silent|error）。不带图零开销
+    直通；带图记起始时间，异常记 outcome=error 后原样重抛不吞。结果由
+    _process_impl 写在 msg["_img_out"]（没写=silent）、看没看图写 msg["_img_looked"]。"""
+    if not msg.get("image_urls"):
+        return _process_impl(daemon, msg)
+    _t0 = time.time()
+    try:
+        return _process_impl(daemon, msg)
+    except BaseException:
+        msg["_img_out"] = "error"   # Z-25：异常也记收尾行（outcome=error）
+        raise
+    finally:
+        _img_end(daemon, msg, _t0)
+
+
+def _img_end(daemon, msg, _t0):
+    try:
+        _outcome = str(msg.get("_img_out") or "silent")
+        out("AGENT_IMG_END msg_id=%s chat=%s/%s trigger=%s imgs=%d record=%d "
+            "looked=%d outcome=%s rt=%.2f"
+            % (msg["id"], msg["chat_type"], msg["chat_id"],
+               msg.get("trigger_reason") or "-",
+               len(msg.get("image_urls") or []),
+               1 if msg.get("_fwd_record") else 0,
+               1 if msg.get("_img_looked") else 0,
+               _outcome, time.time() - _t0))
+    except Exception as _ie:
+        out("AGENT_IMG_END_FAIL %r" % _ie)
+
+
+def _process_impl(daemon, msg):
     t0 = time.time()
     owner = is_owner(msg)
     if owner:
@@ -8843,7 +8894,8 @@ def process(daemon, msg):
             msg["trigger_reason"] = _base
             out("AGENT_BOTLOOP_PRECHECK_PASS msg_id=%s sender=%s base=%s"
                 % (msg["id"], _pre_sid, _base))
-            return process(daemon, msg)
+            # 再入走 _process_impl（Z-25）：同一条带图消息只打一遍 AGENT_IMG_END
+            return _process_impl(daemon, msg)
         # 悄悄降温（开关开）：预判像机器人后不发试探——让 daemon 静默一段时间
         # 并私聊主人一声；不构造 messages、不为试探调模型、不往群里发任何东西
         _q_on, _q_mins = _botloop_quiet_cfg()
@@ -9043,7 +9095,10 @@ def process(daemon, msg):
             return
         _gate_note = _g
     # 联网搜索（两步法）：启发式判定 → 智谱资源包优先，DDG 免费兜底 → 注入 system
-    if web_search_enabled() and needs_search(msg.get("text")):
+    # Z-28：工具循环开着且是主人时不先行——交给循环里的 web_search 工具按需调
+    # （旧的「回答时以此为准」注入会抢在循环前面）；其余情况照旧。
+    if web_search_enabled() and needs_search(msg.get("text")) \
+            and not (owner and _tool_loop_on()):
         sres, sbackend = search_web(msg.get("text"))
         if sres:
             messages[0]["content"] += (
@@ -9101,6 +9156,7 @@ def process(daemon, msg):
         if _on and _ems:
             import random as _r2
             daemon.set_msg_reaction(msg["message_id"], _r2.choice(_ems), True)
+            msg["_img_out"] = "reaction"   # Z-25：AGENT_IMG_END 的 outcome（口径一致）
             out("AGENT_BARE_AT_REACTION msg_id=%s chat=%s/%s (裸@无内容→表情回应)"
                 % (msg["id"], msg["chat_type"], msg["chat_id"]))
             return
@@ -9133,6 +9189,7 @@ def process(daemon, msg):
                 % (msg["id"], msg["chat_type"], msg["chat_id"], _p * 100))
             return
     if _vision_go:
+        msg["_img_looked"] = 1   # Z-25：AGENT_IMG_END 的 looked 字段
         out("AGENT_VISION_GO msg_id=%s chat=%s/%s trigger=%s imgs=%d record=%d"
             % (msg["id"], msg["chat_type"], msg["chat_id"],
                msg.get("trigger_reason") or "-",
@@ -9174,6 +9231,7 @@ def process(daemon, msg):
         if _on and _ems:
             import random as _r2
             daemon.set_msg_reaction(msg["message_id"], _r2.choice(_ems), True)
+            msg["_img_out"] = "reaction"   # Z-25：AGENT_IMG_END 的 outcome
             out("AGENT_BARE_AT_REACTION msg_id=%s chat=%s/%s (裸@图看不了→表情回应)"
                 % (msg["id"], msg["chat_type"], msg["chat_id"]))
             return
@@ -9395,7 +9453,8 @@ def process(daemon, msg):
         reply = _REACT_MARK_RE.sub("", reply)
         try:
             _rc_on, _rc_ems = reaction_allowed()
-            mid0 = str(msg.get("message_id") or "")
+            # Z-29：引用回复优先挂被引用的那条（_react_target_id 与 react 工具共用）
+            mid0 = _react_target_id(msg)
             # 戳一戳等通知事件的 message_id 是 poke_N 这类非数字标识，挂不了
             # 表情回应（此前 19 次全部 ValueError）——跳过表情，正文照发
             if _rc_on and _react_ids[0] in _rc_ems and mid0.isdigit():
@@ -9540,6 +9599,7 @@ def process(daemon, msg):
     if texts == "WAIT":
         daemon.ack([msg["id"]])
         RT.count_processed()
+        msg["_img_out"] = "wait"   # Z-25：AGENT_IMG_END 的 outcome
         out("AGENT_WAIT msg_id=%s chat=%s/%s (对方话没说完，先等)"
             % (msg["id"], msg["chat_type"], msg["chat_id"]))
         return
@@ -9610,6 +9670,7 @@ def process(daemon, msg):
     if reply_v2_on() and not texts and _react_ids and not stickers:
         daemon.ack([msg["id"]])
         RT.count_processed()
+        msg["_img_out"] = "reaction"   # Z-25：AGENT_IMG_END 的 outcome
         out("AGENT_DONE msg_id=%s chat=%s/%s from=%s rt=%.1fs model=%s key=%s reaction-only%s"
             % (msg["id"], msg["chat_type"], msg["chat_id"], msg["sender_id"],
                time.time() - t0, model, str(_reply_ck or "-").split(":")[0],
@@ -9710,10 +9771,16 @@ def process(daemon, msg):
             for _m in memo:  # 一条回复的多条记忆逐条入库（parse_reply 最多给 3 条）
                 _emit_memo(daemon, msg, _m)
     except Exception as e:
+        msg["_img_out"] = "error"   # Z-25：AGENT_IMG_END 的 outcome（发送段抛异常）
         RT.count_error()
         out("AGENT_ERROR msg_id=%s send_failed=%r" % (msg["id"], e))
     daemon.ack([msg["id"]])
     RT.count_processed()
+    # Z-25：走到发送收尾不等于回了——文字/语音/表情包任一真的发了才算 text；
+    # 什么都没发（下面 AGENT_DONE 的 no_reply）不赋值，收尾行记 silent；
+    # 发送段抛了异常（上面已记 error）不被覆盖
+    if sent_desc and msg.get("_img_out") != "error":
+        msg["_img_out"] = "text"
     out("AGENT_DONE msg_id=%s chat=%s/%s from=%s rt=%.1fs model=%s key=%s %s"
         % (msg["id"], msg["chat_type"], msg["chat_id"], msg["sender_id"],
            time.time() - t0, model, str(_reply_ck or "-").split(":")[0],
@@ -11577,7 +11644,8 @@ def main():
             group_files_fn=_group_files_tool,
             group_file_url_fn=_group_file_url_tool,
             group_files_enabled_fn=_group_files_tool_enabled,
-            tool_help_fn=_tool_help_tool)
+            tool_help_fn=_tool_help_tool,
+            react_target_fn=_react_target_id)
     except Exception as e:
         out("AGENT_TOOLS_REG_FAIL %r" % e)
     threading.Thread(target=_caption_loop, args=(daemon,), daemon=True).start()

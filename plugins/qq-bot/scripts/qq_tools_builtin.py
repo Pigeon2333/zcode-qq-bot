@@ -44,7 +44,8 @@ def register_builtin(search_web_fn, send_group_fn=None, draw_fn=None,
                      web_fetch_fn=None, web_fetch_enabled_fn=None,
                      chat_search_fn=None,
                      group_files_fn=None, group_file_url_fn=None,
-                     group_files_enabled_fn=None, tool_help_fn=None):
+                     group_files_enabled_fn=None, tool_help_fn=None,
+                     react_target_fn=None):
     """把内置工具登记进 qq_tools。幂等：已登记的名字原样跳过，不抛异常、
     也不覆盖已登记的同名工具。四个带对外副作用的工具（发到群/画图/定时）、
     八个设备工具（B2a 的 pc_*，两个 devctrl 函数都传了才登记）、MCP 通用
@@ -82,7 +83,7 @@ def register_builtin(search_web_fn, send_group_fn=None, draw_fn=None,
                         "desc": "QQ 系统表情编号（如 129=赞）"}],
             "risk": "write", "scope": "owner",
             "returns": "已给那条消息挂了表情",
-            "run": _react_run,
+            "run": _react_run(react_target_fn),
         })
     if send_group_fn is not None and qq_tools.get_tool("send_group") is None:
         qq_tools.register({
@@ -259,12 +260,21 @@ def _web_search_run(search_web_fn):
     return run
 
 
-def _react_run(daemon, msg, args):
-    ok, detail = daemon.set_msg_reaction((msg or {}).get("message_id"),
-                                         args["emoji_id"])
-    if ok:
-        return qq_tools.make_result(True, "已给那条消息挂了表情")
-    return qq_tools.make_result(False, "没做成：%s" % detail)
+def _react_run(react_target_fn):
+    """react 工具的执行函数（工厂闭包，目标选择函数由调用方注入——本模块
+    不 import qq_bot_agent，Z-29 的挂靠规则只实现一份在 agent 侧
+    _react_target_id：引用回复优先挂被引用的那条，否则挂触发消息）。
+    没注入时退回旧规则（一律挂触发消息）。挂靠失败照返回值如实回，不加回退。"""
+    def run(daemon, msg, args):
+        if react_target_fn is not None:
+            mid = react_target_fn(msg)
+        else:
+            mid = (msg or {}).get("message_id")
+        ok, detail = daemon.set_msg_reaction(mid, args["emoji_id"])
+        if ok:
+            return qq_tools.make_result(True, "已给那条消息挂了表情")
+        return qq_tools.make_result(False, "没做成：%s" % detail)
+    return run
 
 
 # ---- A2b：send_group / draw / cron_add / cron_list ----

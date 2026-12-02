@@ -507,7 +507,9 @@ _CALL_OWNER_ROUTES = {
     # _intent_botloop_verdict 的判定调用已并入 _intent_json（C4），不再自带
     "_persona_say": "reply",
     "devctrl_agent_loop": "reply", "evolve_tick": "memo", "_mcp_agent_loop": "reply",
-    "_reply_gate_v2": "gate", "_generate_reply_v2": "reply", "process": (
+    "_reply_gate_v2": "gate", "_generate_reply_v2": "reply",
+    # 2026-12-01 Z-25：原 process 拆成薄包装 + _process_impl，模型调用都在后者里
+    "_process_impl": (
         "reply", "reply", "reply", "reply", "reply", "reply", "memo"),
     # 0.5.24 A2a-2：工具循环里回喂之后的续写调用（reply）
     "_tool_loop_run": "reply",

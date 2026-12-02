@@ -407,6 +407,7 @@ def build_tool_stubs():
         "group_file_url_fn": _stub_group_file_url,
         "group_files_enabled_fn": A._group_files_tool_enabled,
         "tool_help_fn": A._tool_help_tool,           # 真实过滤 + 真实登记表（只读）
+        "react_target_fn": A._react_target_id,      # 真实的挂靠目标选择（纯函数，无副作用）
     }
     missing = [n for n in names if n not in stubs]
     if missing:

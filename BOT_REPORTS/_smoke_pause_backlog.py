@@ -34,6 +34,9 @@ import re
 import shutil
 import sys
 import tempfile
+import time as _time_mod
+
+_real_time = _time_mod.time   # 打桩前的真钟（_FakeSleepTime.time 用）
 
 sys.path.insert(0, os.path.join("plugins", "qq-bot", "scripts"))
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -115,10 +118,14 @@ class _StopLoop(BaseException):
 
 
 class _FakeSleepTime(object):
-    """time 桩：sleep 由 drive_loop 注入（计数+翻牌+收尾），不打真盹。"""
+    """time 桩：sleep 由 drive_loop 注入（计数+翻牌+收尾），不打真盹。
+    time() 走真钟（load_json_const 的「刚写完不信缓存」窗口要读当前时间，Z-35）。"""
 
     def sleep(self, sec):        # 实例属性会覆盖它
         raise AssertionError("sleep 未注入")
+
+    def time(self):
+        return _real_time()
 
     def strftime(self, fmt):
         return "2026-11-27 08:30"
