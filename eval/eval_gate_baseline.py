@@ -36,6 +36,8 @@ def main():
     ap.add_argument("--new-run", dest="new_run", default="")
     ap.add_argument("--model", default="glm-5.4")
     ap.add_argument("--workers", type=int, default=2)
+    ap.add_argument("--tools", choices=("off", "on"), default="on",
+                    help="是否按线上同参登记内置工具（默认 on，评测桩）")
     a = ap.parse_args()
 
     A, _D, _C = ER.load_agent(a.src)
@@ -50,6 +52,11 @@ def main():
         A.PLUGIN_HOST.load_all()
     except Exception as e:
         print("插件加载失败（判定只看对话，不受影响）：%r" % e)
+    if a.tools == "on":
+        n_tools = EC.register_eval_builtin_tools(A)
+        print("内置工具已登记 %d 个（评测桩）" % n_tools)
+    else:
+        print("内置工具未登记（旧口径）")
     if not (A.chat_anti_interrupt_enabled() and A.lean_ctx_on()):
         print("注意：按当前配置，线上并不会走旧闸门（防插嘴判定或精简上下文是关着的）")
 

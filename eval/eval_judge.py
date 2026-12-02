@@ -73,11 +73,18 @@ def main():
     ap.add_argument("--set", dest="set_name", default="set_short.jsonl")
     ap.add_argument("--model", default="glm-5.4")
     ap.add_argument("--workers", type=int, default=2)
+    ap.add_argument("--tools", choices=("off", "on"), default="on",
+                    help="是否按线上同参登记内置工具（默认 on，评测桩）")
     ap.add_argument("runs", nargs=2)
     a = ap.parse_args()
     A, _D, _C = ER.load_agent(a.src)
     A.log_usage = lambda *x, **k: None
     A.out = lambda line: None
+    if a.tools == "on":
+        n_tools = EC.register_eval_builtin_tools(A)
+        print("内置工具已登记 %d 个（评测桩）" % n_tools)
+    else:
+        print("内置工具未登记（旧口径）")
     scens = {s["id"]: s for s in EC.load_jsonl(EC.EVAL_DIR / a.set_name)}
     ra = {r["id"]: r for r in EC.load_jsonl(EC.RUNS_DIR / a.runs[0])}
     rb = {r["id"]: r for r in EC.load_jsonl(EC.RUNS_DIR / a.runs[1])}

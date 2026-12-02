@@ -121,6 +121,7 @@ def _model_call(A, model, kv, mo, messages, text_ctx):
 
 # eval_judge.py 沿用这个名字
 model_call = _model_call
+register_eval_builtin_tools = EC.register_eval_builtin_tools
 
 
 def main():
@@ -140,6 +141,9 @@ def main():
     ap.add_argument("--cfg", action="append", default=[],
                     help="临时覆盖回复配置里的一个键，可重复，如 --cfg len_follow_group=true；"
                          "只影响本次评测，不写配置文件")
+    ap.add_argument("--tools", choices=("off", "on"), default="on",
+                    help="是否按线上同参登记内置工具（默认 on，执行函数用安全闸桩；"
+                         "off 为旧口径不登记）")
     a = ap.parse_args()
     # 走被测代码的真实处理流程（--no-reply-v2 时只开 v2 提示词）
     pipe = a.mode in ("v2", "json") and not a.no_reply_v2
@@ -196,6 +200,13 @@ def main():
         A.PLUGIN_HOST.load_all()
     except Exception as e:
         print("插件加载失败（提示词里将缺少插件注入）：%r" % e)
+    # 与 qq_bot_agent.main() 保持一致，登记内置工具（执行类函数用评测安全闸桩；
+    # 目前评测真跑只走 _generate_reply_v2 不进 _process_impl，此闸防将来接错）
+    if a.tools == "on":
+        n_tools = EC.register_eval_builtin_tools(A)
+        print("内置工具已登记 %d 个（评测桩）" % n_tools)
+    else:
+        print("内置工具未登记（旧口径）")
     if hasattr(A, "PROMPT_V2_FORCE"):
         A.PROMPT_V2_FORCE = a.mode in ("v2", "json")
     if hasattr(A, "REPLY_V2_FORCE"):

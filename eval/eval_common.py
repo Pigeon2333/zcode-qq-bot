@@ -18,6 +18,7 @@
 （不在 eval/ 顶层留东西），只读复制比对需要的配置白名单（不含生产记忆与
 任何密钥文件）；eval_run 正常跑完删掉自建的隔离目录。
 """
+import inspect
 import json
 import os
 import pathlib
@@ -289,3 +290,83 @@ def make_fixed_chain(call_fn, model, kv, mo, pick_model=None):
     chain.get_counts = lambda: dict(counts)
     chain.reset_counts = counts.clear
     return chain
+
+
+# ---------------- 评测内置工具注册与安全闸（Z-36） ----------------
+# 目前评测真跑（eval_run）只走 _generate_reply_v2、不进 _process_impl，工具行
+# 不会被执行；把所有会真执行的函数全部换成「立刻抛 AssertionError」的桩，
+# 是防以后有人把评测接到 _process_impl 上产生真实副作用的安全闸。
+# 只读的开关/帮助/检索/目标选择类函数传 agent 侧真实函数：经核查只读配置、
+# 登记表或假 daemon，不连网、不写文件。
+
+EVAL_GUARD_TOOL_PARAMS = (
+    "search_web_fn",
+    "send_group_fn",
+    "draw_fn",
+    "cron_add_fn",
+    "cron_list_fn",
+    "devctrl_step_fn",
+    "mcp_call_fn",
+    "gadmin_exec_fn",
+    "web_fetch_fn",
+    "group_files_fn",
+    "group_file_url_fn",
+)
+
+EVAL_READONLY_TOOL_ATTRS = {
+    "devctrl_enabled_fn": "_device_ctrl_enabled",
+    "mcp_allowed_fn": "_mcp_tool_allowed",
+    "gadmin_enabled_fn": "_gadmin_tool_enabled",
+    "web_fetch_enabled_fn": "_web_fetch_tool_enabled",
+    "group_files_enabled_fn": "_group_files_tool_enabled",
+    "tool_help_fn": "_tool_help_tool",
+    "chat_search_fn": "_chat_search_tool",
+    "react_target_fn": "_react_target_id",
+}
+
+
+def _make_eval_tool_guard(param_name):
+    """生成评测安全闸桩：一旦被调用立刻抛 AssertionError('评测环境不执行工具')。"""
+    def _guard(*args, **kwargs):
+        raise AssertionError("评测环境不执行工具")
+    _guard.__name__ = "_eval_guard_" + str(param_name)
+    return _guard
+
+
+def build_eval_tool_kwargs(agent_mod, register_builtin_fn=None):
+    """对照 qq_tools_builtin.register_builtin 当前签名构造评测登记参数：
+    会真执行的参数绑拒绝桩，只读开关/辅助参数绑 agent 侧真实函数。
+    兼容旧提交（只传入签名里实际存在的参数，且 agent 缺失属性时跳过）。"""
+    if register_builtin_fn is None:
+        import qq_tools_builtin as TB
+        register_builtin_fn = TB.register_builtin
+    sig_names = [
+        p.name for p in inspect.signature(register_builtin_fn).parameters.values()
+        if p.name.endswith("_fn")
+    ]
+    kw = {}
+    for name in EVAL_GUARD_TOOL_PARAMS:
+        if name in sig_names:
+            kw[name] = _make_eval_tool_guard(name)
+    for name, attr in EVAL_READONLY_TOOL_ATTRS.items():
+        if name in sig_names:
+            fn = getattr(agent_mod, attr, None)
+            if fn is not None:
+                kw[name] = fn
+    return kw
+
+
+def register_eval_builtin_tools(agent_mod):
+    """按 qq_bot_agent.main() 同参把内置工具登记进 qq_tools（执行类用安全闸桩）。
+    目前评测真跑只走 _generate_reply_v2、不进 _process_impl，工具行不会被执行；
+    执行类全部换成立刻抛 AssertionError('评测环境不执行工具') 的桩，防止日后
+    评测接到 _process_impl 时触发真实副作用。返回登记表里的内置工具总数。"""
+    try:
+        import qq_tools as T
+        import qq_tools_builtin as TB
+    except ImportError:
+        return 0
+    kw = build_eval_tool_kwargs(agent_mod, TB.register_builtin)
+    TB.register_builtin(**kw)
+    return len(T.tools_for({"is_owner": True}))
+
