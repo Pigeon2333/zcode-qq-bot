@@ -5,10 +5,12 @@
                            <结果A.jsonl> <结果B.jsonl> [--workers 2]
 
 规则：
-  - 只评两边都发了回复的场景；
+  - 只评两边都发了回复的场景（kind="tool" 的 final 为空，自然不进来）；
   - 每对回复让裁判判两次（甲乙位置对调），两次都判同一方胜才算该方「稳胜」，
     否则记平——抵消裁判的位置偏好；
-  - 裁判看不到系统提示词、不知道版本名，只看聊天记录和两条回复。
+  - 裁判看不到系统提示词、不知道版本名，只看聊天记录和两条回复；
+  - 裁判输出的 JSON 解析失败时逐字段取（理由里常有没转义的英文双引号），
+    胜负字段完好就不算出错。
 裁判模型与凭据走被评测代码的 glm_chat（只读密钥文件，不打印）。
 """
 import argparse
@@ -16,6 +18,7 @@ import concurrent.futures
 import json
 import os
 import random
+import re
 import statistics
 import sys
 
@@ -67,6 +70,32 @@ def shown(r):
                     for i, p in enumerate(parts))
 
 
+def parse_judge(content):
+    """裁判输出 → {like_human, fits, reason}；一个字段都取不到时返回 None。
+    先按 JSON 解；裁判常在理由里写没转义的英文双引号（2026-12-02 四份结果里
+    4 处都是这样、胜负字段完好），JSON 解析失败时退回逐字段取：胜负取引号里的
+    第一个值，理由取到输出里的最后一个引号之前。"""
+    body = content[content.find("{"):content.rfind("}") + 1] if "{" in content else content
+    try:
+        obj = json.loads(body)
+        if isinstance(obj, dict):
+            return {"like_human": obj.get("like_human"), "fits": obj.get("fits"),
+                    "reason": str(obj.get("reason") or "")}
+    except ValueError:
+        pass
+
+    def _one(key):
+        m = re.search(r'"%s"\s*:\s*"([^"\n]*)"' % key, body)
+        return m.group(1).strip() if m else None
+
+    m = re.search(r'"reason"\s*:\s*"(.*)"', body, re.S)
+    like, fit = _one("like_human"), _one("fits")
+    reason = m.group(1) if m else ""
+    if like is None and fit is None and not reason:
+        return None
+    return {"like_human": like, "fits": fit, "reason": reason}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--src", required=True)
@@ -113,17 +142,17 @@ def main():
             return row
         content = str(((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
         row["latency"] = round(dt, 2)
-        try:
-            obj = json.loads(content[content.find("{"):content.rfind("}") + 1])
-            pick_name = obj.get("like_human")
-            row["winner"] = None if pick_name not in ("甲", "乙") else (
-                tag_a if ((pick_name == "甲") != swap) else tag_b)
-            fit = obj.get("fits")
-            row["fit"] = None if fit not in ("甲", "乙") else (
-                tag_a if ((fit == "甲") != swap) else tag_b)
-            row["reason"] = str(obj.get("reason") or "")[:160]
-        except ValueError:
+        obj = parse_judge(content)
+        if obj is None:
             row["error"] = "bad json: " + content[:80]
+            return row
+        pick_name = obj.get("like_human")
+        row["winner"] = None if pick_name not in ("甲", "乙") else (
+            tag_a if ((pick_name == "甲") != swap) else tag_b)
+        fit = obj.get("fits")
+        row["fit"] = None if fit not in ("甲", "乙") else (
+            tag_a if ((fit == "甲") != swap) else tag_b)
+        row["reason"] = str(obj.get("reason") or "")[:160]
         return row
 
     jobs = [(sid, swap) for sid in ids for swap in (False, True)]

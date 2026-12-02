@@ -18,6 +18,10 @@ v2 / json 直接调用被测代码里的 _reply_gate_v2 / _generate_reply_v2，
 模型调用替换成「固定单模型 + 记账」的实现，所以评测的就是将来上线的那条路径。
 不发送任何消息；结果写到 ~/.zcode-qq-bot/eval/runs/<tag>.jsonl。
 
+带 [TOOL] 行的回复记成 kind="tool"、不进 final（线上会先进工具循环执行、再答
+一轮；评测只解析不执行，工具名记在 tool_calls 里、工具行之前的那句记在
+say_before_tool 里）。所以评「工具循环开着」时，这类场景裁判比不到，要单独看。
+
 评测隔离（16.5，随 WP-11 修）：import 被测模块之前，若调用方没给
 QQBOT_DATA_DIR，自动指到 <系统临时目录>/qqbot_eval_iso_<时间戳>_<pid>/
 （不往 ~/.zcode-qq-bot/eval/ 顶层写任何新条目），并从生产数据目录只读复制
@@ -88,6 +92,51 @@ def build_msg(s):
         "has_reply": bool(m.get("has_reply")), "reply_to": None,
         "reply_text": m.get("reply_text") or "", "face_count": 0,
     }
+
+
+def sweep_tool_calls(A, reply):
+    """评测真跑不进 _process_impl 的工具循环衔接点。线上在那里先用
+    qq_tools.parse_calls 把行首带 [TOOL] 的行收走（开关开且是主人 → 执行，
+    否则 → 剥行）；评测只解析不执行。返回 (calls, rest, err)：calls 每项
+    {tool, error}（只记工具名与解析错误，不记参数值——参数里可能有聊天原文），
+    rest 是去掉工具行之后的文本，err 是 parse_calls 抛异常时的说明（截 80 字）、
+    正常为 None。"""
+    try:
+        calls, rest = A.qq_tools.parse_calls(reply)
+    except Exception as e:
+        return [], reply, repr(e)[:80]
+    return [{"tool": c.get("tool") or "", "error": c.get("error")} for c in calls], rest, None
+
+
+def classify_reply(A, reply):
+    """真跑拿到的模型回复 → 结果行里的分类字段（纯函数，不做 I/O）。
+    带 [TOOL] 行的回复记成 kind="tool"：线上会执行工具再答一轮，评测不执行，
+    工具行之前的那句话不是线上的最终回复，所以不进 final（裁判只比两边都有
+    final 的场景）；say_before_tool 只留作参考。没有工具行时与线上一致——
+    线上也是收走工具行之后剩下的文本才进 parse_reply。"""
+    calls, rest, err = sweep_tool_calls(A, reply)
+    if calls:
+        row = {"kind": "tool", "final": None, "react": False, "tool_calls": calls,
+               "say_before_tool": " ".join(str(rest or "").split())[:200]}
+        if err:
+            row["sweep_error"] = err
+        return row
+    import qq_daemon as D     # load_agent 之后 sys.modules 里就是被测的那份
+    react = bool(A._REACT_MARK_RE.search(reply))
+    texts, _st, _memo, _dr, _sg = A.parse_reply(reply)
+    row = {"react": react}
+    if texts == "WAIT":
+        row["kind"], row["final"] = "wait", None
+    elif texts is None:
+        row["kind"], row["final"] = "react" if react else "skip", None
+    else:
+        final = D.Daemon._strip_control_marks("\n".join(texts))
+        # 只挂表情回应（不发文字）是真实流程里的正常出口，不算「清洗后变空」
+        row["kind"] = ("reply" if final else
+                       "react" if react and not (texts and texts[0].strip()) else "stripped")
+        row["final"] = final
+        row["bubbles"] = len(texts)
+    return row
 
 
 def _model_call(A, model, kv, mo, messages, text_ctx):
@@ -309,20 +358,11 @@ def main():
                         return row
                 _m, reply = A._generate_reply_v2(fake, msg, [dict(x) for x in messages], gate=g)
                 row["legacy"] = reply
-                react = bool(A._REACT_MARK_RE.search(reply))
-                texts, _st, _memo, _dr, _sg = A.parse_reply(reply)
-                if texts == "WAIT":
-                    row["kind"], final = "wait", None
-                elif texts is None:
-                    row["kind"], final = ("react" if react else "skip"), None
-                else:
-                    final = D.Daemon._strip_control_marks("\n".join(texts))
-                    # 只挂表情回应（不发文字）是真实流程里的正常出口，不算「清洗后变空」
-                    row["kind"] = ("reply" if final else
-                                   "react" if react and not (texts and texts[0].strip())
-                                   else "stripped")
-                    row["bubbles"] = len(texts)
-                row["react"] = react
+                # 分类（wait / react / skip / reply / stripped / tool）抽成纯函数：
+                # 带 [TOOL] 行的回复线上会进工具循环执行再答一轮，评测只解析不
+                # 执行、记成 kind="tool"（Z-50）
+                row.update(classify_reply(A, reply))
+                final = row["final"]     # work() 末尾 row["final"] = locals().get("final") 用
                 row["status"] = 200
             else:
                 status, data, dt, usage = _model_call(A, model, kv, mo, messages, s["msg"]["text"])

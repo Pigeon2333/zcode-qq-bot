@@ -21,6 +21,9 @@
      - --cfg tool_loop_enabled=false 下 on/off 导出的 dump 归一化实时行后逐字节相同。
   5. 其它走 load_agent 的评测脚本（eval_judge.py / eval_gate_baseline.py）均接入
      register_eval_builtin_tools。
+  6. （E5 / E6）建题脚本的 v1/v2 日志解析与隐私粗筛；golden_compare 的实时行归一化。
+  7. Z-50：真跑里带 [TOOL] 行的回复记成 kind=tool、不进 final（sweep_tool_calls /
+     classify_reply）；裁判输出的 JSON 解析失败时逐字段取（parse_judge）。
 
 隔离：import 被测模块前把 QQBOT_DATA_DIR 指到一次性临时目录，零联网、不起服务、
 不触碰生产数据目录；跑完删全部临时目录。
@@ -443,6 +446,68 @@ def main():
     _w_e = u"被问作息时按人设自然说，不要编造具体时段## 当前天气（所在地实况，可自然引用，不必每次都提）\n- 局部多云 7°C，风 5km/h\n\n\n\n## 全局通用设定"
     chk("E6d 标题不在行首（粘在上一句后面）时同样归一化",
         GC.norm(_w_d) == GC.norm(_w_e), (GC.norm(_w_d)[-70:], GC.norm(_w_e)[-70:]))
+
+    # ---- 7. Z-50：评测真跑不进工具循环衔接点，带 [TOOL] 行的回复要单独归类；裁判输出容错 ----
+    # （2026-12-02 Z-36：6 条回复的 final 末尾留着「pc_list {}」半截被裁判判出戏；
+    #   原始回复是规范的 [TOOL] 行，线上会先进循环执行，评测里那句最终回复线上不存在）
+    import eval_judge as EJ
+
+    class _AStub(object):
+        qq_tools = T          # 真实的 qq_tools（parse_calls 是纯函数）
+
+    _c, _r, _e = ER.sweep_tool_calls(_AStub(), u"等我一下\n[TOOL] pc_list {}")
+    chk("E7a sweep_tool_calls：行首 [TOOL] 行被收走，只记工具名与解析错误、不记参数",
+        _c == [{"tool": "pc_list", "error": None}] and _r == u"等我一下" and _e is None, (_c, _r, _e))
+    _c, _r, _e = ER.sweep_tool_calls(_AStub(), u"没有工具行\n我说 [TOOL] 不是调用")
+    chk("E7b sweep_tool_calls：不带行首 [TOOL] 的回复原样返回、没有调用",
+        _c == [] and _r == u"没有工具行\n我说 [TOOL] 不是调用" and _e is None, (_c, _r, _e))
+    _c, _r, _e = ER.sweep_tool_calls(_AStub(), u"打开\n[TOOL] pc_open {不是json}")
+    chk("E7c sweep_tool_calls：参数不是合法 JSON 时仍算调用、error 非空（线上也是记下来不执行）",
+        len(_c) == 1 and _c[0]["tool"] == "pc_open" and bool(_c[0]["error"]) and _r == u"打开", (_c, _r))
+    _c, _r, _e = ER.sweep_tool_calls(object(), u"随便")
+    chk("E7d sweep_tool_calls：被测对象没有 qq_tools 时不抛、返回原文与错误说明",
+        _c == [] and _r == u"随便" and bool(_e), (_c, _r, _e))
+    _c, _r, _e = ER.sweep_tool_calls(_AStub(), u'[TOOL] chat_search {"query": "开会"}')
+    chk("E7e sweep_tool_calls：带参数的调用不把参数值带进结果",
+        _c == [{"tool": "chat_search", "error": None}] and u"开会" not in json.dumps(_c, ensure_ascii=False), _c)
+
+    _cr = ER.classify_reply(A, u"等我一下\n[TOOL] pc_list {}")
+    chk("E7f classify_reply：带 [TOOL] 行的回复记成 kind=tool、final=None、不带 bubbles",
+        _cr.get("kind") == "tool" and _cr.get("final") is None and _cr.get("react") is False
+        and _cr.get("tool_calls") == [{"tool": "pc_list", "error": None}]
+        and _cr.get("say_before_tool") == u"等我一下" and "bubbles" not in _cr, _cr)
+    # _generate_reply_v2 交给衔接点的 reply 永远是旧协议文本（结构化输出在它内部
+    # 经 _json_to_legacy 转过），所以 classify_reply 拿到的也是旧协议的写法
+    _cr = ER.classify_reply(A, u"今天晴[[SPLIT]]出门带伞")
+    chk("E7g classify_reply：不带 [TOOL] 的正常回复仍是 reply、文字清洗后保留、bubbles 是条数",
+        _cr.get("kind") == "reply" and _cr.get("final") == u"今天晴\n出门带伞"
+        and _cr.get("bubbles") == 2 and _cr.get("react") is False, _cr)
+    _cr = ER.classify_reply(A, u"[WAIT]")
+    chk("E7h classify_reply：[WAIT] 的回复仍是 wait、final=None",
+        _cr.get("kind") == "wait" and _cr.get("final") is None, _cr)
+    _cr = ER.classify_reply(A, u"等我一下\n[TOOL] chat_search {\"query\": \"开会\"}")
+    chk("E7h2 classify_reply：带参数的调用同样记成 tool、参数值不进结果行",
+        _cr.get("kind") == "tool" and _cr.get("final") is None
+        and _cr.get("tool_calls") == [{"tool": "chat_search", "error": None}]
+        and u"开会" not in json.dumps(_cr, ensure_ascii=False), _cr)
+
+    _j = EJ.parse_judge(u'{"like_human": "甲", "fits": "乙", "reason": "甲短一点"}')
+    chk("E7i parse_judge：规范 JSON 三个字段都取到",
+        _j == {"like_human": u"甲", "fits": u"乙", "reason": u"甲短一点"}, _j)
+    # 照 2026-12-02 裁判结果里的实例：理由里没转义的英文双引号让 json.loads 失败，胜负字段完好
+    _j = EJ.parse_judge(u'{"like_human": "乙", "fits": "乙", "reason": "甲顺着"行啊"直接接前面的话头，短句自然；乙反问啰嗦"}')
+    chk("E7j parse_judge：理由里有没转义的英文双引号时逐字段取回、胜负不丢",
+        bool(_j) and _j.get("like_human") == u"乙" and _j.get("fits") == u"乙"
+        and u'甲顺着"行啊"直接接前面的话头，短句自然；乙反问啰嗦' == _j.get("reason"), _j)
+    _j = EJ.parse_judge(u'```json\n{"like_human": "甲", "fits": "甲", "reason": "都行"}\n```')
+    chk("E7k parse_judge：外面包着代码块围栏也取得到",
+        bool(_j) and _j.get("like_human") == u"甲" and _j.get("reason") == u"都行", _j)
+    _j = EJ.parse_judge(u"两个都不像真人说的话。")
+    chk("E7l parse_judge：一个字段都没有时返回 None（调用方照旧记出错）", _j is None, _j)
+    _j = EJ.parse_judge(u'{"like_human": "乙"}')
+    chk("E7m parse_judge：只取得到胜负字段时返回字典（另两个为空）、不是 None",
+        isinstance(_j, dict) and _j.get("like_human") == u"乙"
+        and not _j.get("fits") and not _j.get("reason"), _j)
 
 
 if __name__ == "__main__":
