@@ -4,7 +4,7 @@
   <a href="README.md">简体中文</a> · <a href="README_EN.md">English</a>
 </p>
 
-A QQ group-chat AI bot that runs on your Windows PC. Zhipu GLM under the hood, shipped as a desktop app, also installable as a ZCode plugin.
+A QQ group-chat AI bot that runs on your Windows PC. A large model under the hood, shipped as a desktop app, also installable as a ZCode plugin.
 
 It differs from the usual "wrap an API and go" QQ bots in a few ways:
 
@@ -55,7 +55,7 @@ Web search: real-time questions (news, releases, prices) trigger it automaticall
 
 MCP tool bridge: the bot itself is an MCP client (managed on the "MCP Services" page). Enabled services inject their tool catalog into her context; in chat you just state the need and she picks tools, chains steps, and reports back in her usual voice — only the master's messages can trigger calls, and everything defaults to off. All three transports work (stdio / http / SSE, with aliases like streamable_http normalized). Zero setup for ZCode users: services installed in ZCode are reused directly (http via the same instance, stdio spawned locally; ZCode doesn't need to be running). Without ZCode, add services in a dialog — form fields for timeout/headers/env/protocol version, or paste JSON: a single server, ZCode format, or a whole Claude Desktop `mcpServers` block (multiple at once).
 
-Voice: she sends voice messages. Five voice sources — Edge-TTS is free with nine built-in Chinese voices; Zhipu GLM-TTS is paid but can clone a custom voice from three seconds of audio; GPT-SoVITS runs fully free on your own GPU with instant 3-second cloning and community fine-tuned model import (.ckpt+.pth, the highest fidelity, mutually exclusive with cloned voices); plus SiliconFlow and any OpenAI-compatible service. You set when she uses voice: trigger words, always, or keywords-mandatory-with-probability. If synthesis fails she falls back to text, so nothing gets lost.
+Voice: she sends voice messages. Five voice sources — Edge-TTS is free with nine built-in Chinese voices; a paid cloud TTS service can clone a custom voice from three seconds of audio; GPT-SoVITS runs fully free on your own GPU with instant 3-second cloning and community fine-tuned model import (.ckpt+.pth, the highest fidelity, mutually exclusive with cloned voices); plus SiliconFlow and any OpenAI-compatible service. You set when she uses voice: trigger words, always, or keywords-mandatory-with-probability. If synthesis fails she falls back to text, so nothing gets lost.
 
 Task sandbox: send "task: write a scraper for xxx" and it goes to an isolated subprocess with whitelisted commands and a time budget. Results come back automatically.
 
@@ -186,7 +186,7 @@ Windows 10/11 x64; QQNT installed; NapCat Shell (one-click install from the cons
 
 ## Daily use
 
-Send "帮助" in private chat for the full command list. The common ones: image gen by plain language; device control starts with intent then the code; scheduled tasks look like "定时 22:00 do the thing", with "定时列表" to list them and "删定时 编号" to delete one; tell her "安静" for quiet time; say "暂停" to stop all auto-replies — messages that piled up while paused are skipped by default after resuming (the "恢复后不回暂停期间的消息" toggle on the console Status page governs this); merged-forward chat logs plus "导入" feed her for learning.
+Send "帮助" in private chat for the full command list. The common ones: image gen by plain language; device control starts with intent then the code; scheduled tasks look like "定时 22:00 do the thing", with "定时列表" to list them and "删定时 编号" to delete one; tell her "安静" for quiet time; say "暂停" to stop all auto-replies — messages that piled up while paused are not replayed after resuming; merged-forward chat logs plus "导入" feed her for learning.
 
 Group members get: @-replies with persona flavor, showing her images, being remembered, (if you enabled it) proactive chatter, and plugin features like check-in and video shares. Ask her to do your homework and she'll refuse in persona — she's not a tool.
 
@@ -243,7 +243,7 @@ One convention: persona copy goes in persona cards, never the base prompt. That 
 
 从不咕咕的鸽纸 (Pigeon) · [Bilibili](https://space.bilibili.com/280664902) · [GitHub](https://github.com/Pigeon2333) · ed@sodayo.net
 
-Brain: [Zhipu GLM](https://open.bigmodel.cn). Protocol: [NapCat](https://napcat.net). Ecosystem: [ZCode](https://zcode.ai). Thanks to the friends in the test groups who chatted with her and made her better.
+Brain: a large-model service. Protocol: [NapCat](https://napcat.net). Ecosystem: [ZCode](https://zcode.ai). Thanks to the friends in the test groups who chatted with her and made her better.
 
 ## License
 

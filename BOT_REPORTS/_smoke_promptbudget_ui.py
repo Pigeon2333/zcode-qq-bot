@@ -1,17 +1,20 @@
 # -*- coding: utf-8 -*-
-"""提示词预算（实验）设置卡冒烟（离线：不起进程、不连端口、不写用户数据目录）。
+"""提示词预算设置卡·收敛终态冒烟（离线：不起进程、不连端口、不写用户数据目录）。
 
-覆盖（对应 2026-11-25 施工单 P3）：
-  1 /api/reply-config 四个新键：缺键读出三个 False 和 6；POST 保存后 GET 读回
-    一致（布尔三个；整数夹 1-14，非整数按 6）；落盘同样；和 text_img_merge_enabled
-    同一次保存互不覆盖；既有键（burst_merge_enabled）读写不受影响。
-  2 页面：设置页「模型与消耗」分页「动态上下文预算」卡里的「提示词预算（实验）」
-    分区——四个控件都在、默认状态正确（三个不勾、数字框 6 且不可编辑）、勾上后
-    数字框可编辑、说明文字齐全、onchange 保存入口各一次、div 闭合平衡。
+0.5.25 设置收敛：「提示词预算（实验）」卡片从界面整体撤掉（三个开关＋「带几条
+历史」输入＋说明行全删），GET 默认值表与 POST 白名单里四个键一并去掉（带旧键的
+POST 不落盘、不报错）。原来看「开着时界面怎样」的用例（默认态/全开态/整数夹取/
+与 text_img 同存互不覆盖/页面控件断言）随卡片撤除于 2026-12-02 删除，本文件改为
+钉收敛后的终态：
+  1 GET：缺键时四个键不再出现在返回里（接口不再回显）；缺键时不动磁盘。
+  2 POST：带旧键（含坏值）→ 不落盘、不报错；既有键（burst/text_img）读写不受影响。
+  3 页面（node 沙箱）：stDyn 渲染不再出现卡片任何文字；「动态上下文预算」开关
+    原样还在、div 闭合平衡；Python 源码里四个键名零残留。
 
 隔离方式：import 被测模块前把 QQBOT_DATA_DIR 指到 tempfile.mkdtemp()（照
-_smoke_uifix2 的做法）；服务端处理器用 UiHandler.__new__ 直接调；页面脚本在
-node 里跑（照 _smoke_settings_tabs 的做法）。跑完删临时目录。
+_smoke_uifix2 的做法）；服务端处理器用 UiHandler.__new__ 直接调（GET/POST 断言
+都走真函数，不只查源码字符串）；页面脚本在 node 里跑（照 _smoke_settings_tabs
+的做法）。跑完删临时目录。
 
 用法：python BOT_REPORTS/_smoke_promptbudget_ui.py
 """
@@ -73,8 +76,8 @@ def ui_call(method, path, bodyq=None):
     return replies
 
 
-BOOL_KEYS = ("prompt_hard_rules_compact", "prompt_dedupe_legacy_tags", "gate_v2_lean_history")
-INT_KEY = "gate_v2_hist_lines"
+OLD_KEYS = ("prompt_hard_rules_compact", "prompt_dedupe_legacy_tags",
+            "gate_v2_lean_history", "gate_v2_hist_lines")
 RC = pathlib.Path(_TMP) / "reply_config.json"
 
 
@@ -88,81 +91,59 @@ def post_cfg(body):
         return ui_call("do_POST", "/api/reply-config", body)
 
 
-# ----------------------------------------------------------- 1 接口：缺键默认值
-def t_defaults():
+def disk_cfg():
+    return json.loads(RC.read_text(encoding="utf-8")) if RC.is_file() else {}
+
+
+# ----------------------------------------------------------- 1 GET：键不再回显
+def t_get_missing():
     RC.unlink(missing_ok=True)
+    code = ui_call("do_GET", "/api/reply-config")[0][0]
     g = get_cfg()
-    chk("1a 缺键：GET 返回三个 False",
-        all(g.get(k) is False for k in BOOL_KEYS),
-        {k: g.get(k) for k in BOOL_KEYS})
-    chk("1a' 缺键：GET 返回 6", g.get(INT_KEY) == 6, g.get(INT_KEY))
-    chk("1a'' 缺键时不动磁盘（没有凭空写出配置文件）", not RC.exists(), str(RC))
+    chk("1a GET 本身照常 200（接口活着）", code == 200, code)
+    chk("1b 缺键：四个旧键都不在 GET 返回里",
+        all(k not in g for k in OLD_KEYS), {k: g.get(k, "<缺>") for k in OLD_KEYS})
+    chk("1c 缺键时不动磁盘（没有凭空写出配置文件）", not RC.exists(), str(RC))
 
 
-# ----------------------------------------------------------- 2 接口：布尔保存读回
-def t_bools():
+# ----------------------------------------------------------- 2 POST：旧键不落盘不报错
+def t_post_legacy():
     RC.unlink(missing_ok=True)
-    body = {"prompt_hard_rules_compact": True, "prompt_dedupe_legacy_tags": False,
-            "gate_v2_lean_history": True}
+    body = {"prompt_hard_rules_compact": True, "prompt_dedupe_legacy_tags": True,
+            "gate_v2_lean_history": True, "gate_v2_hist_lines": 9}
     r = post_cfg(body)
-    g = get_cfg()
-    disk = json.loads(RC.read_text(encoding="utf-8")) if RC.is_file() else {}
-    chk("2a POST 三个布尔 → 200 ok",
+    chk("2a 带全部旧键的 POST → 200 ok（不报错）",
         bool(r) and r[0][0] == 200 and r[0][1].get("ok") is True, r[:1])
-    chk("2b GET 读回与保存一致",
-        all(g.get(k) is body[k] for k in BOOL_KEYS), {k: g.get(k) for k in BOOL_KEYS})
-    chk("2c 磁盘同样", all(disk.get(k) is body[k] for k in BOOL_KEYS), disk)
-    # 反向再存一遍：全关
-    post_cfg({k: False for k in BOOL_KEYS})
-    g = get_cfg()
-    chk("2d 全关再存后 GET 读回三个 False",
-        all(g.get(k) is False for k in BOOL_KEYS), {k: g.get(k) for k in BOOL_KEYS})
+    chk("2b GET 读回没有这些键", all(k not in get_cfg() for k in OLD_KEYS),
+        {k: get_cfg().get(k, "<缺>") for k in OLD_KEYS})
+    chk("2c 磁盘同样没有这些键（不落盘）",
+        all(k not in disk_cfg() for k in OLD_KEYS), disk_cfg())
+
+    # 坏值同样安静：不落盘、不报错
+    RC.unlink(missing_ok=True)
+    r2 = post_cfg({"gate_v2_hist_lines": "abc", "prompt_hard_rules_compact": "yes"})
+    chk("2d 旧键坏值（字符串）POST → 200 ok（不报错）",
+        bool(r2) and r2[0][0] == 200 and r2[0][1].get("ok") is True, r2[:1])
+    chk("2e 坏值也不落盘", not RC.exists() or all(
+        k not in disk_cfg() for k in OLD_KEYS), disk_cfg())
 
 
-# ----------------------------------------------------------- 3 接口：整数夹取
-def t_int_clamp():
-    cases = [(0, 1), (99, 14), ("abc", 6), (8, 8), (1, 1), (14, 14)]
-    for sent, want in cases:
-        RC.unlink(missing_ok=True)
-        r = post_cfg({INT_KEY: sent})
-        g = get_cfg()
-        ok = bool(r) and r[0][0] == 200 and g.get(INT_KEY) == want
-        chk("3 %s 存进去读出 %s" % (json.dumps(sent), want), ok,
-            (r[:1], g.get(INT_KEY)))
-
-
-# ----------------------------------------------------------- 4 接口：与 text_img 同存互不覆盖
+# ----------------------------------------------------------- 3 既有键不受影响
 def t_coexist():
     RC.unlink(missing_ok=True)
-    r = post_cfg({"prompt_hard_rules_compact": True, "prompt_dedupe_legacy_tags": True,
-                  "gate_v2_lean_history": True, INT_KEY: 7,
-                  "text_img_merge_enabled": False})
+    r = post_cfg({"burst_merge_enabled": False, "text_img_merge_enabled": False})
     g = get_cfg()
-    chk("4a 同一次保存：四个新键与 text_img 各存各的",
-        bool(r) and r[0][0] == 200 and g.get("text_img_merge_enabled") is False
-        and g.get("prompt_hard_rules_compact") is True
-        and g.get("prompt_dedupe_legacy_tags") is True
-        and g.get("gate_v2_lean_history") is True and g.get(INT_KEY) == 7, g)
-    post_cfg({"text_img_merge_enabled": True})
+    chk("3a 既有键照常保存：burst/text_img 落盘并读回",
+        bool(r) and r[0][0] == 200 and g.get("burst_merge_enabled") is False
+        and g.get("text_img_merge_enabled") is False, g)
+    r = post_cfg({"burst_merge_enabled": True})
     g = get_cfg()
-    chk("4b 只动 text_img 后：新键一个不丢",
-        g.get("text_img_merge_enabled") is True
-        and g.get("prompt_hard_rules_compact") is True
-        and g.get("prompt_dedupe_legacy_tags") is True
-        and g.get("gate_v2_lean_history") is True and g.get(INT_KEY) == 7, g)
-    post_cfg({INT_KEY: 3, "burst_merge_enabled": False})
-    g = get_cfg()
-    chk("4c 只动条数与既有键后：布尔与 text_img 不丢",
-        g.get(INT_KEY) == 3 and g.get("burst_merge_enabled") is False
-        and g.get("prompt_hard_rules_compact") is True
-        and g.get("text_img_merge_enabled") is True, g)
-    post_cfg({"burst_merge_enabled": True})
-    g = get_cfg()
-    chk("4d 既有键（burst_merge_enabled）关了再开，读写如常、新键不受影响",
-        g.get("burst_merge_enabled") is True and g.get(INT_KEY) == 3, g)
+    chk("3b 再开 burst：读写如常、text_img 不丢",
+        g.get("burst_merge_enabled") is True and g.get("text_img_merge_enabled") is False, g)
+    chk("3c 全程旧键一个都没被顺带写进去", all(k not in disk_cfg() for k in OLD_KEYS), disk_cfg())
 
 
-# ----------------------------------------------------------- 5 页面（node 沙箱）
+# ----------------------------------------------------------- 4 页面 + 源码零残留
 def page_script():
     return re.search(r"<script>(.*?)</script>", SRC.read_text(encoding="utf-8"), re.S).group(1)
 
@@ -178,30 +159,13 @@ def grab_block(script, start_pat, end_pat):
 HARNESS = r"""
 const input = JSON.parse(require('fs').readFileSync(process.argv[2], 'utf8'));
 const mod = new Function('rv', input.code + '\nreturn stDyn(rv);');
-const out = {};
-out.off = mod({});                                   // 缺键：全关
-out.on = mod({prompt_hard_rules_compact: true, prompt_dedupe_legacy_tags: true,
-  gate_v2_lean_history: true, gate_v2_hist_lines: 9}); // 全开
-out.mixed = mod({gate_v2_lean_history: true});       // 只开「只带几条历史」
-process.stdout.write(JSON.stringify(out));
+process.stdout.write(JSON.stringify({out: mod({})}));
 """
-
-
-def checkbox_tag(html, key):
-    """取某个保存键对应的复选框开标签（含 checked 与否）。"""
-    m = re.search(r'<input type="checkbox"( checked)?\s*onchange="saveKVLoad\('
-                  r"'/api/reply-config',\{" + re.escape(key) + r":", html)
-    return m
-
-
-def number_tag(html):
-    m = re.search(r'<input type="number"[^>]*max="14"[^>]*>', html)
-    return m.group(0) if m else ""
 
 
 def t_page(work):
     if not shutil.which("node"):
-        chk("5 页面渲染（需要 node）", False, "找不到 node")
+        chk("4 页面渲染（需要 node）", False, "找不到 node")
         return
     code = grab_block(page_script(), r"^function stDyn\(rv\)\{", r"^function stArchV2\(rv\)\{")
     jf = work / "promptbudget_harness.js"
@@ -211,68 +175,36 @@ def t_page(work):
     r = subprocess.run(["node", str(jf), str(inp)], capture_output=True, text=True,
                        encoding="utf-8", timeout=120)
     if r.returncode != 0:
-        chk("5 页面能在 node 里跑起来", False, (r.stderr or "")[:400])
+        chk("4 页面能在 node 里跑起来", False, (r.stderr or "")[:400])
         return
     try:
-        out = json.loads(r.stdout)
+        out = json.loads(r.stdout).get("out") or ""
     except ValueError:
-        chk("5 页面能在 node 里跑起来", False, (r.stdout or "")[:400])
+        chk("4 页面能在 node 里跑起来", False, (r.stdout or "")[:400])
         return
-    chk("5 页面能在 node 里跑起来", True)
-    off, on, mixed = out.get("off") or "", out.get("on") or "", out.get("mixed") or ""
+    chk("4 页面能在 node 里跑起来", True)
+    html = out
 
-    # 5a 缺省：三个复选都不勾、数字框 6 且不可编辑
-    nochecked = all(checkbox_tag(off, k) is not None and not checkbox_tag(off, k).group(1)
-                    for k in BOOL_KEYS)
-    chk("5a 缺省：三个复选都不勾", nochecked,
-        {k: (checkbox_tag(off, k) or [None]) and (checkbox_tag(off, k).group(1) or "") for k in BOOL_KEYS})
-    num_off = number_tag(off)
-    chk("5a' 缺省：数字框值 6、带 disabled（复选没勾时不可编辑）",
-        'value="6"' in num_off and "disabled" in num_off, num_off)
-    chk("5a'' 缺省：数字框所在行带置灰样式", 'class=""' not in off and 'dimmed' in off, "")
+    # 4a 卡片的一切文字都不再出现
+    gone = ["提示词预算（实验）", "精简硬性规则",
+            "不再重复教旧标记的写法", "判断该不该回时只带最近几条历史",
+            "带几条历史", "这些是实验性开关，关着时和以前完全一样。"]
+    left = [t for t in gone if t in html]
+    chk("4a 收敛后卡片文字全部消失（%d 段）" % len(gone), not left, left)
 
-    # 5b 全开：三个都勾、数字框可编辑且值来自配置
-    allchecked = all(checkbox_tag(on, k) is not None and checkbox_tag(on, k).group(1) == " checked"
-                     for k in BOOL_KEYS)
-    chk("5b 全开：三个复选都勾", allchecked,
-        {k: (checkbox_tag(on, k).group(1) if checkbox_tag(on, k) else "无标签") for k in BOOL_KEYS})
-    num_on = number_tag(on)
-    chk("5b' 全开：数字框无 disabled、值 9", "disabled" not in num_on and 'value="9"' in num_on, num_on)
+    # 4b 原有「动态上下文预算」开关原样还在、保存入口唯一
+    chk("4b 「动态上下文预算」开关还在且保存入口不变（恰好一次）",
+        "动态上下文预算" in html
+        and html.count("dyn_ctx_enabled:this.checked?1:0") == 1, "")
 
-    # 5c 只开「只带几条历史」：数字框可编辑、值回默认 6；另两个不勾
-    num_mixed = number_tag(mixed)
-    chk("5c 只开第三个：数字框可编辑且缺键时值 6",
-        "disabled" not in num_mixed and 'value="6"' in num_mixed, num_mixed)
-    others_off = all(checkbox_tag(mixed, k) is not None and not checkbox_tag(mixed, k).group(1)
-                     for k in BOOL_KEYS[:2])
-    chk("5c' 只开第三个：前两个复选不勾", others_off, "")
+    # 4c div 闭合平衡
+    bal = len(re.findall(r"<div\b", html)) - len(re.findall(r"</div>", html))
+    chk("4c 卡片 div 闭合平衡", bal == 0, bal)
 
-    # 5d 说明文字齐全（静态文案，任何状态都在）
-    texts = ["提示词预算（实验）",
-             "精简硬性规则", "用压缩版替换每条消息都带的那段固定规则，每条约省 900 token。可能影响说话方式。",
-             "不再重复教旧标记的写法",
-             "新版对话的输出格式已经写明了记忆、等待、安静这些字段，不再重复教旧标记怎么写。每条约省 300–400 token。",
-             "判断该不该回时只带最近几条历史", "那次小调用不再带完整对话历史。用的是便宜模型。",
-             "带几条历史", "条（1–14，默认 6）",
-             "这些是实验性开关，关着时和以前完全一样。"]
-    miss = [t for t in texts if t not in off]
-    chk("5d 说明文字齐全（%d 段）" % len(texts), not miss, miss)
-
-    # 5e 保存入口：四个键在 onchange 里各恰好一次、都走 /api/reply-config
-    attrs = re.findall(r'\sonchange="([^"]*)"', off)
-    counts = {}
-    for k in BOOL_KEYS + (INT_KEY,):
-        counts[k] = sum(('{' + k + ':') in a for a in attrs)
-    chk("5e 四个键的保存入口各一次", all(v == 1 for v in counts.values()), counts)
-    chk("5e' 保存入口都走 /api/reply-config 且 POST 通道",
-        all(("saveKVLoad('/api/reply-config'," in a)
-            for a in attrs if any(("{" + k + ":") in a for k in BOOL_KEYS + (INT_KEY,))), "")
-
-    # 5f div 闭合平衡 + 原有「动态上下文预算」控件原样还在
-    bal = len(re.findall(r"<div\b", off)) - len(re.findall(r"</div>", off))
-    chk("5f 分区 div 闭合平衡", bal == 0, bal)
-    chk("5f' 原有「动态上下文预算」开关还在且保存入口不变",
-        "动态上下文预算" in off and "dyn_ctx_enabled:this.checked?1:0" in off, "")
+    # 4d Python 源码里四个键名零残留（接口与页面都不该再有）
+    src = SRC.read_text(encoding="utf-8")
+    left_keys = [k for k in OLD_KEYS if k in src]
+    chk("4d 源码里四个旧键名零残留", not left_keys, left_keys)
 
 
 def main():
@@ -281,9 +213,8 @@ def main():
         chk("0 隔离生效：数据目录在临时目录",
             str(pathlib.Path(U.DATA_DIR).resolve()).startswith(str(pathlib.Path(_TMP).resolve())),
             U.DATA_DIR)
-        t_defaults()
-        t_bools()
-        t_int_clamp()
+        t_get_missing()
+        t_post_legacy()
         t_coexist()
         t_page(work)
     finally:

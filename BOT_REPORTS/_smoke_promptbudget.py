@@ -3,7 +3,9 @@
 
 覆盖：
 - prompt_dedupe_legacy_tags / prompt_hard_rules_compact / gate_v2_lean_history
-  + gate_v2_hist_lines：默认值、cfg 覆盖、取值夹取、生效范围（json 路径限定）；
+  （2026-12-02 起三开关固定关、配置写 true 也 False——1a/1c 钉住）+ 分支材质
+  靠直接 patch *_on 为 True 保持被测（残枝留到下一版删）+ gate_v2_hist_lines：
+  取值夹取、生效范围（json 路径限定）；
 - 四种硬性规则变体（完整/去重 × 压缩/去重压缩）的长度与约束对应；
 - 全关时提示词与去重开关解耦（json 路径与非 json 路径逐字一致）；
 - 判定调用瘦身：user 块只带最近 N 条历史＋说明＋【现在】，截断说明在判定
@@ -104,10 +106,19 @@ def group_msg(text, trig="chat_random", sender_id="10001", sender_name="小张",
 def build(msg, history=None, cfg=None, json_mode=True):
     """按给定 cfg 构建 v2 提示词；返回 (messages, active_persona)。
     注意：build_messages 会把 _gate_lean_user 挂到传进去的 msg 字典上（生产里
-    判定调用要用同一个字典），所以这里不传副本——调用方拿同一个对象才能读到。"""
+    判定调用要用同一个字典），所以这里不传副本——调用方拿同一个对象才能读到。
+    三个开关 2026-12-02 起固定关（旧键不再读）：cfg 里写了 True 的，这里直接
+    patch 对应 *_on 函数为 True（残枝留到下一版删，期间分支保持被测）。"""
     kw = {"PROMPT_V2_FORCE": True, "load_json_const": _cfg_ljc(cfg or {})}
     if json_mode:
         kw.update(REPLY_V2_FORCE=True, REPLY_JSON_FORCE=True)
+    if cfg:
+        if cfg.get("prompt_dedupe_legacy_tags"):
+            kw["prompt_dedupe_legacy_tags_on"] = lambda: True
+        if cfg.get("prompt_hard_rules_compact"):
+            kw["prompt_hard_rules_compact_on"] = lambda: True
+        if cfg.get("gate_v2_lean_history"):
+            kw["gate_v2_lean_history_on"] = lambda: True
     with patched(A, **kw):
         A._TOPIC_LAST.clear()
         return A.build_messages(NullDaemon(history=hist() if history is None else history),
@@ -121,7 +132,7 @@ def hr_segment(system):
     return system[i:j]
 
 
-# ================= 1. 三个开关的读取：默认关、cfg 覆盖、夹取 =================
+# ================= 1. 三个开关的读取：2026-12-02 起固定关（配置写 true 也 False） =================
 with patched(A, load_json_const=_cfg_ljc({})):
     chk("1a 默认全关", A.prompt_dedupe_legacy_tags_on() is False
         and A.prompt_hard_rules_compact_on() is False
@@ -130,9 +141,11 @@ with patched(A, load_json_const=_cfg_ljc({})):
 with patched(A, load_json_const=_cfg_ljc({
         "prompt_dedupe_legacy_tags": True, "prompt_hard_rules_compact": True,
         "gate_v2_lean_history": True, "gate_v2_hist_lines": 10})):
-    chk("1c cfg 打开生效", A.prompt_dedupe_legacy_tags_on() is True
-        and A.prompt_hard_rules_compact_on() is True
-        and A.gate_v2_lean_history_on() is True and A.gate_v2_hist_lines() == 10)
+    chk("1c 配置里写 true 也返回 False（2026-12-02 起固定关，旧键不再读）",
+        A.prompt_dedupe_legacy_tags_on() is False
+        and A.prompt_hard_rules_compact_on() is False
+        and A.gate_v2_lean_history_on() is False
+        and A.gate_v2_hist_lines() == 10)
 for raw, want, tag in ((0, 1, "0→夹到1"), (99, 14, "99→夹到14"), (-3, 1, "负数→1"),
                        ("abc", 6, "非数字→默认6"), (7, 7, "7→7")):
     with patched(A, load_json_const=_cfg_ljc({"gate_v2_hist_lines": raw})):
@@ -277,9 +290,11 @@ chk("6a 瘦身关：判定用完整 user 块、提示词无截断说明",
     seen["usr"] == msgs[1]["content"] and "只截取了最近" not in seen["sys"]
     and "【当前场景：群聊" in seen["usr"])
 base_sys, base_usr = msgs[0]["content"], msgs[1]["content"]
-# 开：只带最近 N 条历史＋说明＋【现在】
+# 开：只带最近 N 条历史＋说明＋【现在】（开关函数已固定关，这里 patch 为 True
+# 保持瘦身材质被测——残枝留到下一版删）
 with patched(A, PROMPT_V2_FORCE=True,
              load_json_const=_cfg_ljc({"gate_v2_lean_history": True, "gate_v2_hist_lines": 6}),
+             gate_v2_lean_history_on=lambda: True,
              call_glm_with_fallback=fake):
     msgs2, _p = A.build_messages(NullDaemon(history=hist()), quote_msg, ctx_k=32)
     A._reply_gate_v2(NullDaemon(history=hist()), quote_msg, msgs2, persona)
@@ -299,6 +314,7 @@ chk("6d 瘦身开：说话人QQ对照、历史说明、引用关系、【现在�
 # 裸判定消息（无引用）也构建成功
 with patched(A, PROMPT_V2_FORCE=True,
              load_json_const=_cfg_ljc({"gate_v2_lean_history": True}),
+             gate_v2_lean_history_on=lambda: True,
              call_glm_with_fallback=fake):
     plain_msg = group_msg("哈哈哈笑死")
     msgs3, _p = A.build_messages(NullDaemon(history=hist()), plain_msg, ctx_k=32)
@@ -310,6 +326,7 @@ for n in (1, 14):
     with patched(A, PROMPT_V2_FORCE=True,
                  load_json_const=_cfg_ljc({"gate_v2_lean_history": True,
                                            "gate_v2_hist_lines": n}),
+                 gate_v2_lean_history_on=lambda: True,
                  call_glm_with_fallback=fake):
         m = group_msg("在吗")
         ms, _p = A.build_messages(NullDaemon(history=hist()), m, ctx_k=32)

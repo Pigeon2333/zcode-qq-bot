@@ -15,14 +15,15 @@
   5 /admin/status 真起临时端口：health 字段在、不含任何密钥；不带令牌 401。
   6 看门狗：health.ok=false 且满 180 秒 → 私聊主人一次；同一次故障（按
     first_fail_ts）不重复；恢复后清除并补一声「已恢复」；全程零次
-    _wd_recover、组件 strikes 不被模型健康步触碰；model_fail_alert 关着
-    不通知；看门狗总开关关着整步不跑。
+    _wd_recover、组件 strikes 不被模型健康步触碰；model_fail_alert 已收敛成
+    固定行为（配置里写 false 也照常告警）；看门狗总开关关着整步不跑。
   7 current_entry：同名模型两条，只有实际用到的那条标「当前」；current_model
     仍可读；老数据（无 current_entry）退回按名字判（页面表达式原样求值）。
   8 首页红卡：health.ok=false 渲染出告警（node 沙箱真跑 vStatus）；ok=true
     或无 health 字段时不渲染、与基准版（BASE，若在）逐字节一致。
-  9 model_fail_alert 设置登记：DEFAULT_CONFIG 默认开；存/读走真函数；
-    设置页复选框与保存白名单都在。
+  9 model_fail_alert 收敛终态（0.5.25 固定开）：DEFAULT_CONFIG 不再登记；
+    UI 保存白名单不再收（POST 带该键 200、不落盘、不报错）；残留旧键的配置
+    照常加载；设置页为固定说明（无控件）；告警照常（6h 钉）。
 
 隔离：import 被测模块前把 QQBOT_DATA_DIR 指到一次性临时目录；glm_chat / DNS
 解析 / proxy_get / 通知与恢复函数全部打桩，零联网；绝不向真实 QQ 发消息；
@@ -31,6 +32,7 @@
 """
 import contextlib
 import http.client
+import io
 import json
 import os
 import re
@@ -87,6 +89,20 @@ def write_json(path, obj, t=None):
         json.dump(obj, f, ensure_ascii=False)
     if t is not None:  # load_json_const 按 mtime+size 缓存，显式拨时间保证失效
         os.utime(path, (t, t))
+
+
+def ui_call(method, path, bodyq=None):
+    """进程内直调 UiHandler（照 _smoke_pause_backlog 的写法），不起服务。"""
+    h = U.UiHandler.__new__(U.UiHandler)
+    h.path = path
+    raw = json.dumps(bodyq).encode("utf-8") if bodyq is not None else b""
+    h.headers = {"Content-Length": str(len(raw))}
+    h.rfile = io.BytesIO(raw)
+    replies = []
+    h._reply = lambda code, obj: replies.append((code, obj))
+    h._authed = lambda u, q: True
+    getattr(h, method)()
+    return replies
 
 
 # 假 Key（只在内存/临时目录，不打印值本身）
@@ -570,22 +586,20 @@ def t_watchdog():
         chk("6g 恢复后的新故障再报一次（auth 文案）",
             len(notes) == 3 and "调不到模型" in notes[2] and "密钥" in notes[2],
             notes)
-        # model_fail_alert 关：不通知（也不清记忆、不报恢复）
+        # model_fail_alert 已收敛为固定行为：配置里写 false 也照常告警
         cfg["model_fail_alert"] = False
         n_before = len(notes)
         bad_health(time.time() - 300)
         U._wd_check_once()
-        holder["health"] = {"ok": True, "fail_streak": 0}
-        U._wd_check_once()
-        chk("6h model_fail_alert 关：全程静默",
-            len(notes) == n_before, (n_before, notes))
+        chk("6h 配置里写 false 也照常告警（收敛后固定开）",
+            len(notes) == n_before + 1 and "调不到模型" in notes[-1], (n_before, notes))
         cfg["model_fail_alert"] = True
         # 看门狗总开关关：整步不跑
         cfg["watchdog_enabled"] = False
         bad_health(time.time() - 300)
         r = U._wd_check_once()
         chk("6i 看门狗总开关关：返回 disabled、不私聊",
-            r == (True, "disabled") and len(notes) == n_before, (r, notes))
+            r == (True, "disabled") and len(notes) == n_before + 1, (r, notes))
         cfg["watchdog_enabled"] = True
         U._wd_check_once.__wrapped__ if False else None
         chk("6j 全程零次 _wd_recover（只告警不重启）", len(recovers) == 0, recovers)
@@ -789,22 +803,30 @@ def t_homepage():
         chk("8h 与基准版逐字节一致（基准不在，跳过）", True, BASE_SCRIPTS)
 
 
-# ------------------------------------------------------ 9 设置键登记
+# ------------------------------------------------------ 9 设置键收敛终态
 def t_setting_key():
-    chk("9a DEFAULT_CONFIG 登记 model_fail_alert 且默认开",
-        C.DEFAULT_CONFIG.get("model_fail_alert") is True,
-        C.DEFAULT_CONFIG.get("model_fail_alert"))
-    C.save_app_config({"model_fail_alert": False})
-    off = C.load_app_config().get("model_fail_alert")
-    C.save_app_config({"model_fail_alert": True})
-    on = C.load_app_config().get("model_fail_alert")
-    chk("9b 存/读走真实 load/save（关→False、开→True）",
-        off is False and on is True, (off, on))
-    src = open(os.path.join(SCRIPTS, "qq_admin_ui.py"), encoding="utf-8").read()
-    chk("9c 保存白名单含 model_fail_alert", '"model_fail_alert"' in src, None)
-    chk("9d 设置页看门狗卡有「调不到模型时告警」复选框与说明",
-        "调不到模型时告警" in U.PAGE
-        and "不会自动重启任何东西" in U.PAGE, None)
+    # 0.5.25 收敛：model_fail_alert 固定开——不再登记、白名单不再收、残留旧键不报错
+    chk("9a DEFAULT_CONFIG 不再登记 model_fail_alert",
+        "model_fail_alert" not in C.DEFAULT_CONFIG,
+        C.DEFAULT_CONFIG.get("model_fail_alert", "<无>"))
+    r = ui_call("do_POST", "/api/app-config", {"model_fail_alert": False})
+    d = C.load_app_config()
+    chk("9b UI 保存白名单不再收：POST 带该键 → 200 ok、不落盘、不报错",
+        bool(r) and r[0][0] == 200 and r[0][1].get("ok") is True
+        and "model_fail_alert" not in d,
+        (r[:1], d.get("model_fail_alert", "<无>")))
+    # 残留旧键：旧版本写下的 app_config.json 带 model_fail_alert 也照常加载
+    stale = os.path.join(C.DATA_DIR, "app_config.json")
+    with open(stale, "w", encoding="utf-8") as f:
+        json.dump({"model_fail_alert": False, "watchdog_enabled": True}, f)
+    d2 = C.load_app_config()
+    chk("9c 残留旧键不报错：配置照常加载、其余键不受影响、该键不再回传",
+        isinstance(d2, dict) and d2.get("watchdog_enabled") is True
+        and "model_fail_alert" not in d2, d2.get("model_fail_alert", "<无>"))
+    chk("9d 设置页看门狗卡改为固定说明（始终开启，无控件、无保存入口）",
+        "调不到模型时告警" in U.PAGE and "（始终开启）" in U.PAGE
+        and "不会自动重启任何东西" in U.PAGE
+        and "model_fail_alert" not in U.PAGE, None)
 
 
 def main():

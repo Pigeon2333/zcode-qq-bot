@@ -6,7 +6,8 @@ R2 开关开：三次上升沿（中间有 False）后第三次触发——进 q
    (True,"botloop_quiet")、info 带 src=repeat、日志 botloop_repeat 带
    rounds/window_min、列表清零、quiet 期间静默。
 R3 连续为 True 只计一轮。R4 判定文件里是 human 的账号不计数不触发。
-R5 三次上升沿在 0/10/45 分钟（窗口 30）：45 分钟那次不触发（前两轮已出窗）。
+R5 三次上升沿在 0/10/45 分钟（窗口 2026-12-02 起固定 30，配置写别的值也被
+   忽略）：45 分钟那次不触发（前两轮已出窗）。
 R6 开关开时 cleared 不配合升级改为 quiet + (True,"botloop_quiet")、src=uncooperative。
 R7 收件箱集成：闸门触发后 item 带 trigger_reason=botloop_quiet 与
    botloop_quiet_src=repeat、无 base_trigger。
@@ -207,8 +208,10 @@ _NP = dict(PROMPT_V2_FORCE=True, REPLY_V2_FORCE=False,
            owner_command=lambda m, d: (False, ""))
 
 
-def rc_on(hits=3, win=30, qmin=9):
-    """开关开的闸门配置桩（guard 打开＋悄悄降温＋撞线参数）。"""
+def rc_on(hits=5, win=90, qmin=9):
+    """开关开的闸门配置桩（guard 打开＋悄悄降温＋撞线参数）。
+    hits/win 故意写 5/90（2026-12-02 起撞线轮数/时间窗固定 3/30，配置里的
+    值一律忽略——所有用例据此钉「写了别的值也被忽略」）。"""
     return {"reply_mode": "keyword", "keywords": ["你是AI"],
             "text_img_merge_enabled": False, "burst_merge_enabled": False,
             "botloop_guard_enabled": True, "botloop_quiet_mode": True,
@@ -267,7 +270,7 @@ chk("R1f 开关关：全程 rounds 表保持为空", d1._botloop_rounds == {},
 # ================= R2 开关开：三次上升沿第三次触发 =================
 
 d2 = fresh()
-d2._reply_config = lambda: rc_on(hits=3, win=30, qmin=9)
+d2._reply_config = lambda: rc_on(hits=5, win=90, qmin=9)
 _info2 = {}
 push_hits(d2, "555001", "777")
 chk("R2a 第 1 次上升沿：进 probe（不触发）", d2._botloop_gate(
@@ -296,7 +299,7 @@ chk("R2e 触发后该发送者的轮次列表清零",
     d2._botloop_rounds[BK]["times"] == [], d2._botloop_rounds[BK])
 chk("R2f info 带 src=repeat（收件箱项据此记 source）",
     _info2.get("botloop_quiet_src") == "repeat", _info2)
-chk("R2g 日志 botloop_repeat 带 rounds=3 window_min=30",
+chk("R2g 日志 botloop_repeat 带 rounds=3 window_min=30（定值，配置 5/90 被忽略）",
     any('"msg": "botloop_repeat"' in l and '"rounds": 3' in l
         and '"window_min": 30' in l for l in dlog_of("botloop_repeat")),
     dlog_of("botloop_repeat"))
@@ -338,25 +341,29 @@ chk("R4b human 判定：反复命中也不触发、无 repeat 日志",
     and dlog_of("botloop_repeat") == [], dlog_of("botloop_repeat"))
 rm_verdicts()
 
-# ===== R5 上升沿在 0/10/45 分钟（窗口 30）：45 分钟那次不触发 =====
+# ===== R5 上升沿在 0/10/45 分钟（窗口固定 30，配置写 90 也被忽略）：
+#        45 分钟那次不触发 =====
 
 d5 = fresh()
-d5._reply_config = lambda: rc_on(hits=3, win=30)
+d5._reply_config = lambda: rc_on(hits=5, win=90)
 d5._botloop_rounds[BK] = {"times": [time.time() - 45 * 60,
                                     time.time() - 35 * 60],
                           "prev": False}
 push_hits(d5, "555001", "777")
 DLOG.clear()
-chk("R5 出窗后只剩 1 轮：45 分钟那次不触发（重新进 probe）",
+chk("R5 出窗后只剩 1 轮：45 分钟那次不触发（重新进 probe；配置 win=90 被忽略）",
     d5._botloop_gate("group", "555001", "777", "x") == (True, "botloop_probe")
     and len(d5._botloop_rounds[BK]["times"]) == 1
     and dlog_of("botloop_repeat") == [],
     (d5._botloop_rounds[BK], dlog_of("botloop_repeat")))
+chk("R5b 定值直读：hits_v()==3、window_v()==30（配置写 5/90 被忽略）",
+    d5._botloop_repeat_hits_v() == 3 and d5._botloop_repeat_window_v() == 30,
+    (d5._botloop_repeat_hits_v(), d5._botloop_repeat_window_v()))
 
 # ===== R6 开关开：cleared 不配合升级改走 quiet =====
 
 d6 = fresh()
-d6._reply_config = lambda: rc_on(hits=3, win=30, qmin=6)
+d6._reply_config = lambda: rc_on(hits=5, win=90, qmin=6)
 push_hits(d6, "555001", "777")
 d6._botloop_gate("group", "555001", "777", "x")            # probe
 d6.botloop_report("group", "555001", "777", False, 60, precheck=True)
@@ -385,7 +392,8 @@ chk("R6d 该路径无 uncooperative/repeat 日志（来源靠 item 标记）",
 
 d7 = fresh()
 d7._reply_config = lambda: rc_on()
-d7._botloop_rounds[BK] = {"times": [time.time() - 60, time.time() - 50],
+d7._botloop_rounds[BK] = {"times": [time.time() - 25 * 60,
+                                    time.time() - 20 * 60],
                           "prev": False}
 push_hits(d7, "555001", "777", ts=NOW() - 60)
 d7._ingest_message({}, "group", "555001", "冒烟群", "777", "小张", _info(True))

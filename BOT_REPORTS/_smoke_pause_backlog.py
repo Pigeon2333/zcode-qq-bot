@@ -3,17 +3,17 @@
 ——清理由收件循环自己在「暂停 → 恢复」的那一刻做（第二轮发回定死的改法：
 不放管理接口线程，避免与收件循环抢跑/被在途误判跳过）（对应验收 P1–P9）。
 
-  P1  开关开（默认）：积压 25 条（超一批 20）→ 走收件循环：先跑一轮「暂停
-      中」，再把配置翻成已恢复跑下一轮——清理发生在 inbox_triggered 拉取
-      之前（记录调用顺序）、两批全部确认（水位=25）、派发桩收到的全是空
-      列表、process 桩 0 次、日志 SKIP n=25、之后拉取为空。
-  P2  开关关：不确认（水位不动），恢复后积压照常进派发（旧行为）。
+  P1  固定开（2026-12-02 用户定，任意配置都 True）：积压 25 条（超一批 20）→
+      走收件循环：先跑一轮「暂停中」，再把配置翻成已恢复跑下一轮——清理发生
+      在 inbox_triggered 拉取之前（记录调用顺序）、两批全部确认（水位=25）、
+      派发桩收到的全是空列表、process 桩 0 次、日志 SKIP n=25、之后拉取为空。
+  P2  配置写 False 也照清（定值：读取处直接 return True，旧键不再读）。
   P3  并行模式下 _INFLIGHT 非空（及 _DISPATCH_BUSY>0 的防御分支）→ 不清理、
       有 KEEP 日志。
   P4  拉收件箱抛异常 → 不外抛、循环继续跑、日志 AGENT_PAUSE_BACKLOG_ERR。
-  P5  键登记：GET 默认 True；POST 存 False 并回读、落盘；读取函数对缺键 /
-      True / False / 脏值（"yes"、1、null）的取值符合规定。
-  P6  状态页有「恢复后不回暂停期间的消息」复选框、默认勾选、保存入口唯一。
+  P5  键已撤的终态：GET 不再返回该键、POST 带该键不落盘；读取函数对缺键 /
+      True / False / 脏值（"yes"、1、null）一律 True（定值）。
+  P6  状态页不再有「恢复后不回暂停期间的消息」复选框。
   P7  源码级：_pause_backlog_skip( 的调用点只在 _inbox_loop 里、位于
       inbox_triggered() 之前；/admin/pause 分支里没有这个调用；
       _PAUSED_SEEN 存在且只在暂停分支置位。
@@ -249,16 +249,18 @@ chk("P1d 日志 AGENT_PAUSE_BACKLOG_SKIP n=25",
 chk("P1e 恢复由配置文件驱动（收件循环自己发现），状态已为恢复",
     A.RT.snapshot()["paused"] is False, A.RT.snapshot()["paused"])
 
-# ============ P2 开关关：不确认，恢复后积压照常进派发（旧行为） ============
+# ============ P2 固定开：配置写 False 也照清（任意配置都 True） ============
 
 RC_OFF = write_rc("rc_off.json", {"pause_skip_backlog": False})
 write_chain(True)
 dmp2 = InboxDaemon(25)
 order2, disp2, pulls2, proc2 = drive_loop(dmp2, rc_path=RC_OFF,
                                           flip_pause_to=False, max_sleeps=4)
-chk("P2 开关关：清理不确认（ack 水位不动）、恢复后积压 20 条照常进派发",
-    dmp2.acked == [] and disp2 and disp2[0] == list(range(1, 21))
-    and len(disp2[0]) == 20, (dmp2.acked, disp2 and disp2[0]))
+chk("P2 固定开（读取处直接 return True）：配置写 False 也照清（水位 20→25）",
+    order2 and order2[0] == "skip" and dmp2.acked == [20, 25]
+    and dmp2.pending == [] and disp2 and all(d == [] for d in disp2)
+    and any("AGENT_PAUSE_BACKLOG_SKIP n=25" in l for l in ALOG),
+    (order2, dmp2.acked))
 
 # ============ P3 并行在途：不清理、KEEP 日志 ============
 
@@ -313,19 +315,19 @@ chk("P9 一直在处理（没经历过暂停）：不触发清理，积压照常
     and disp9 and disp9[0] == [1, 2],
     (order9, dmp9.acked, disp9))
 
-# ============ P5 键登记与读取函数 ============
+# ============ P5 键已撤的终态（界面侧等界面单；读取函数是后端定值） ============
 
 rp5 = ui_call("do_GET", "/api/reply-config")
-chk("P5a GET 默认值里 pause_skip_backlog=True（无配置文件时）",
-    rp5 and rp5[0][0] == 200 and rp5[0][1].get("pause_skip_backlog") is True,
+chk("P5a GET 不再返回 pause_skip_backlog（键已撤，界面单已落地）",
+    rp5 and rp5[0][0] == 200 and "pause_skip_backlog" not in rp5[0][1],
     rp5 and rp5[0][1].get("pause_skip_backlog"))
 rp5b = ui_call("do_POST", "/api/reply-config", {"pause_skip_backlog": False})
 rp5c = ui_call("do_GET", "/api/reply-config")
 on_disk5 = json.loads(RC_PATH.read_text(encoding="utf-8"))
-chk("P5b POST 能存成 False：回读 False、落盘 False",
+chk("P5b POST 带 pause_skip_backlog：不落盘、GET 不回读（界面单已落地）",
     rp5b and rp5b[0][1].get("ok") is True
-    and rp5c[0][1].get("pause_skip_backlog") is False
-    and on_disk5.get("pause_skip_backlog") is False, (rp5c[0][1], on_disk5))
+    and "pause_skip_backlog" not in rp5c[0][1]
+    and "pause_skip_backlog" not in on_disk5, (rp5c[0][1], on_disk5))
 
 f_missing = write_rc("rc_missing.json", {"tool_loop_enabled": True})
 f_true = write_rc("rc_true.json", {"pause_skip_backlog": True})
@@ -337,22 +339,16 @@ vals = []
 for p in (f_missing, f_true, f_false, f_str, f_int, f_null):
     with patched(A, REPLY_CONFIG_PATH=p):
         vals.append(A._pause_skip_backlog_on())
-chk("P5c 读取函数：缺键/True/False/脏值(str,1)/null → T/T/F/T/T/T",
-    vals == [True, True, False, True, True, True], vals)
+chk("P5c 读取函数定值开：缺键/True/False/脏值(str,1)/null → 全 True（旧键不再读）",
+    vals == [True] * 6, vals)
 
-# ============ P6 界面复选框 ============
+# ============ P6 界面复选框（收敛终态：控件不存在）【等界面单】 ============
 
 SRC_UI = pathlib.Path("plugins", "qq-bot", "scripts",
                       "qq_admin_ui.py").read_text(encoding="utf-8")
-chk("P6a 状态页有「恢复后不回暂停期间的消息」复选框，挂在暂停按钮旁",
-    "恢复后不回暂停期间的消息" in SRC_UI
-    and 'saveKVLoad(\'/api/reply-config\',{pause_skip_backlog:this.checked?1:0' in SRC_UI,
-    "")
-chk("P6b 默认勾选（缺键/非 false 都按勾选渲染），保存入口唯一",
-    SRC_UI.count("rv.pause_skip_backlog!==false?'checked':''") == 1
-    and SRC_UI.count("{pause_skip_backlog:this.checked?1:0") == 1, "")
-chk("P6c 状态页数据源带上了 reply-config（rv）",
-    "api('/api/reply-config').catch(()=>({}))" in SRC_UI, "")
+chk("P6a 状态页不再有「恢复后不回暂停期间的消息」复选框与保存入口（界面单已落地）",
+    "恢复后不回暂停期间的消息" not in SRC_UI
+    and "pause_skip_backlog" not in SRC_UI, "")
 
 # ============ P7 源码级：调用点只在收件循环里、先清后拉 ============
 

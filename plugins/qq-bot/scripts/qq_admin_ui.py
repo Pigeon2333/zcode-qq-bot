@@ -336,9 +336,7 @@ def _wd_model_health(cfg):
     按 first_fail_ts 记忆只报一次，ok 恢复后清除，报过警的再补一声「已恢复」。
     只告警：不进 _wd_recover、不动 strikes——调不到模型是网络或密钥的问题，
     重启机器人没用，重启 NapCat 还可能再触发风控。
-    model_fail_alert 关着、或 agent 不可达（状态未知）时本轮不判定。"""
-    if cfg.get("model_fail_alert") is False:
-        return
+    agent 不可达（状态未知）时本轮不判定。"""
     r = proxy_get("127.0.0.1", _agent_port(), "/admin/status",
                   read_const(TOKEN_PATH), timeout=4)
     if not r.get("ok"):
@@ -1034,8 +1032,7 @@ async function vStatus(){
   <div><span class="k">暂停</span> ${a.paused?'是':'否'}</div>
  </div>
  <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center"><button class="act ghost" onclick="togglePause()">${a.paused?'恢复回复':'暂停回复'}</button>
- <button class="act ghost" onclick="load()">刷新</button>
- <label style="display:inline-flex;align-items:center;gap:6px"><input type="checkbox" ${rv.pause_skip_backlog!==false?'checked':''} onchange="saveKVLoad('/api/reply-config',{pause_skip_backlog:this.checked?1:0},'「恢复后不回暂停期间的消息」已'+(this.checked?'开启':'关闭'))"> <b>恢复后不回暂停期间的消息</b></label></div>
+ <button class="act ghost" onclick="load()">刷新</button></div>
  <div class="k" style="margin-top:8px">手动暂停 = 立即停止一切回复与主动行为，零 token 消耗（不是安静模式那种只停主动插话、@仍回——是彻底停止；恢复后不补发暂停期间的消息）</div>
  <div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--line)">
   <label style="display:inline-flex;align-items:center;gap:6px"><input type="checkbox" ${c.sched_pause_enabled?'checked':''} onchange="toggleSchedPause(this.checked)"> <b>定时暂停</b></label>
@@ -2637,20 +2634,7 @@ function stLean(rv){return `
 function stDyn(rv){return `
  <div class="card"><label class="master"><input type="checkbox" ${rv.dyn_ctx_enabled!==false?'checked':''} onchange="saveKVLoad('/api/reply-config',{dyn_ctx_enabled:this.checked?1:0},'动态上下文预算已'+(this.checked?'开启':'关闭'))">
    <span><b>动态上下文预算（推荐开启）</b><div class="k" style="margin-top:3px">注入量感知的双向自适应，两层：<b>升档</b>（精简上下文开启时）——本条回复的注入量大（热点速览/风格参考/成员画像等大块头）自动升到最高档（历史 10→14 条），多带历史帮模型消化大话题；<b>降档守卫</b>（任何档位都生效，含精简关闭的最高档）——固定开销逼近模型窗口时反向减历史（砍到 5 条+记忆 2 条），宁可少带历史也绝不截断注入与对话。普通聊天维持原档不动。<b>关闭本开关</b>＝完全按上面的档位固定注入，不做任何自动调整。运行日志可搜 CTX_ADAPT 看每次决策</div></span></label>
-  <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line)">
-   <div class="k" style="font-weight:600">提示词预算（实验）</div>
-   <label class="master" style="margin-top:8px"><input type="checkbox" ${rv.prompt_hard_rules_compact?'checked':''} onchange="saveKVLoad('/api/reply-config',{prompt_hard_rules_compact:this.checked?1:0},'精简硬性规则已'+(this.checked?'开启':'关闭'))">
-    <span><b>精简硬性规则</b><div class="k" style="margin-top:3px">用压缩版替换每条消息都带的那段固定规则，每条约省 900 token。可能影响说话方式。</div></span></label>
-   <label class="master" style="margin-top:10px"><input type="checkbox" ${rv.prompt_dedupe_legacy_tags?'checked':''} onchange="saveKVLoad('/api/reply-config',{prompt_dedupe_legacy_tags:this.checked?1:0},'旧标记教学已'+(this.checked?'开启':'关闭'))">
-    <span><b>不再重复教旧标记的写法</b><div class="k" style="margin-top:3px">新版对话的输出格式已经写明了记忆、等待、安静这些字段，不再重复教旧标记怎么写。每条约省 300–400 token。</div></span></label>
-   <label class="master" style="margin-top:10px"><input type="checkbox" ${rv.gate_v2_lean_history?'checked':''} onchange="saveKVLoad('/api/reply-config',{gate_v2_lean_history:this.checked?1:0},'判断该不该回时只带最近几条历史已'+(this.checked?'开启':'关闭'))">
-    <span><b>判断该不该回时只带最近几条历史</b><div class="k" style="margin-top:3px">那次小调用不再带完整对话历史。用的是便宜模型。</div></span></label>
-   <div class="${rv.gate_v2_lean_history?'':'dimmed'}" style="margin-top:6px;display:flex;gap:8px;align-items:center">
-    <span class="k" style="flex:none">带几条历史</span>
-    <input type="number" min="1" max="14" value="${rv.gate_v2_hist_lines||6}" style="width:76px" ${rv.gate_v2_lean_history?'':'disabled'} onchange="saveKVLoad('/api/reply-config',{gate_v2_hist_lines:Math.max(1,Math.min(14,parseInt(this.value)||6))},'带几条历史已保存')">
-    <span class="k">条（1–14，默认 6）</span></div>
-   <div class="k" style="margin-top:8px">这些是实验性开关，关着时和以前完全一样。</div>
-  </div></div>`}
+ </div>`}
 function stVisionModel(rv){return `
  <div class="card"><div class="k" style="margin-bottom:6px"><b>识图模型</b>（后台识图与看图用的模型）</div>
   <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
@@ -2792,11 +2776,7 @@ function stTiming(rv){return `
    <div style="margin-top:6px;display:flex;gap:8px;align-items:center"><span class="k" style="flex:none">不接话</span>
     <input type="number" min="1" max="120" value="${rv.botloop_quiet_minutes||15}" style="width:76px" onchange="saveKVLoad('/api/reply-config',{botloop_quiet_minutes:Math.max(1,Math.min(120,parseInt(this.value)||15))},'不接话时长已更新')">
     <span class="k">分钟（1–120）</span></div>
-   <div style="margin-top:6px;display:flex;gap:8px;align-items:center"><span class="k" style="flex:none">反复撞线</span>
-    <input type="number" min="2" max="10" value="${rv.botloop_repeat_hits||3}" style="width:64px" onchange="saveKVLoad('/api/reply-config',{botloop_repeat_hits:Math.max(2,Math.min(10,parseInt(this.value)||3))},'撞线轮数已更新')">
-    <span class="k">轮 /</span>
-    <input type="number" min="5" max="120" value="${rv.botloop_repeat_window_min||30}" style="width:64px" onchange="saveKVLoad('/api/reply-config',{botloop_repeat_window_min:Math.max(5,Math.min(120,parseInt(this.value)||30))},'撞线时间窗已更新')">
-    <span class="k">分钟内 → 直接降温并通知</span></div>
+   <div style="margin-top:6px"><span class="k">反复撞线 3 轮 / 30 分钟内 → 直接降温并通知</span></div>
    <div style="margin-top:6px"><label class="master"><input type="checkbox" ${rv.botloop_verdict_intent?'checked':''} onchange="saveKVLoad('/api/reply-config',{botloop_verdict_intent:this.checked?1:0},'日常说话改判已'+(this.checked?'开启':'关闭'))">
     <span><b>改判可以用日常说话</b><div class="k" style="margin-top:3px">除了「真人 名字」「机器人 名字」，也可以直接说「对XXX是机器人」「不对，XXX是真人，你搞错了」这类话</div></span></label></div></div></div>`}
 function stAbuse(rv){return `
@@ -2814,7 +2794,7 @@ function stVision(rv){return `
   <span><b>看图模式</b><div class="k" style="margin-top:3px">开启后，消息里的图片会交给视觉模型识别并回应（群聊与私聊均生效）；视觉模型在「模型管理」页配置，识别失败时不会硬猜图的内容（如实说图没加载，或者不回）</div></span></label>
   <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line)">
    <div class="k" style="margin-bottom:6px"><b>看图范围</b>（三档随时可换，即时生效）</div>
-   <label style="display:block;margin:6px 0"><input type="radio" name="vmode-vision" value="all" ${(rv.vision_mode||'all')==='all'?'checked':''} onchange="visionModePick('all')"> <b>所有图都识</b><span class="k">——识不识、回不回都跟着群消息的触发与插话概率走（最热情；无关图也可能硬回复）</span></label>
+   <label style="display:block;margin:6px 0"><input type="radio" name="vmode-vision" value="all" ${(rv.vision_mode||'all')==='all'?'checked':''} onchange="visionModePick('all')"> <b>跟普通消息一样</b><span class="k">——带图消息按普通消息的触发概率决定理不理；要回就先看图再开口</span></label>
    <label style="display:block;margin:6px 0"><input type="radio" name="vmode-vision" value="all_prob" ${(rv.vision_mode)==='all_prob'?'checked':''} onchange="visionModePick('all_prob')"> <b>按概率看图</b><span class="k">（推荐）——每条带图消息都会送到机器人面前，但先按下面的概率抽一次：抽中了才真的看图，看完再决定说不说；没抽中就不看、不回。@机器人或回复机器人带的图不抽、一定看；话里明确在问这张图（「这是什么」「什么梗」）也一定看；私聊里的图不抽、一定看；转发记录里的图不抽，回复时直接看</span></label>
    <label style="display:block;margin:6px 0"><input type="radio" name="vmode-vision" value="ask" ${(rv.vision_mode)==='ask'?'checked':''} onchange="visionModePick('ask')"> <b>要回的时候才看图</b><span class="k">——她决定接一条带图消息时会先把图看了再开口（出文字、只挂表情都算）；不在后台预先识别所有图，最省资源。私聊一律看图，不受档位影响</span></label>
    <div id="vision-prob-row" class="${(rv.vision_mode)==='all_prob'?'':'dimmed'}" style="display:flex;gap:8px;align-items:center;margin:10px 0 0 26px">
@@ -2822,7 +2802,7 @@ function stVision(rv){return `
     <input type="number" min="0" max="100" step="5" value="${Math.round(((rv.vision_prob===undefined||rv.vision_prob===null)?0.3:rv.vision_prob)*100)}" style="width:64px" onchange="saveKVLoad('/api/reply-config',{vision_prob:Math.max(0,Math.min(100,parseInt(this.value)||0))/100},'看图概率已保存')">
     <span class="k">%（0%=不主动看图，只有 @她、回复她或话里明确在问这张图时才看；私聊里的图不抽、一定看；100%=每条带图消息都看，看完仍可能选择不说）</span>
    </div>
-   <div class="k" style="margin-top:8px">「按概率看图」＝看图本身按概率抽：抽中的才会真的去看这张图（开着下面的「后台识图」时，每张图的简短描述照常生成），看完说不说另由她判断。她主动评论图片的多少基本由这个概率决定，想少回就调低。只有这一档会把每条带图消息都送到机器人面前；「所有图都识」要不要理这条消息跟普通消息一样按触发概率走；「要回的时候才看图」最省资源</div>
+   <div class="k" style="margin-top:8px">「按概率看图」＝看图本身按概率抽：抽中的才会真的去看这张图（开着下面的「后台识图」时，每张图的简短描述照常生成），看完说不说另由她判断。她主动评论图片的多少基本由这个概率决定，想少回就调低。只有这一档会把每条带图消息都送到机器人面前；「跟普通消息一样」不额外照顾带图消息，理不理只看触发概率；「要回的时候才看图」最省资源</div>
   </div>${stCaption(rv)}</div>`}
 function stLen(rv){return `
  <div class="card"><div class="k" style="margin-bottom:6px"><b>闲聊回复长度上限</b>（活人感复盘 P3——消除小作文感）</div>
@@ -2879,8 +2859,7 @@ function stWatchdog(c){return `
  <div class="card"><div class="k" style="margin-bottom:8px">NapCat 活性看门狗<span class="badge" style="background:var(--tint);color:var(--dim)">防消息推送静默失联</span></div>
   <label class="master"><input type="checkbox" ${c.watchdog_enabled!==false?'checked':''} onchange="saveKVLoad('/api/app-config',{watchdog_enabled:this.checked?1:0},'看门狗已'+(this.checked?'开启':'关闭'))">
    <span><b>启用看门狗</b><div class="k" style="margin-top:3px">定期探测 NapCat 消息通道是否真的活着（TCP 连着但对端不响应/不推事件的「半死」状态，控制台显示在线但机器人实际收不到消息）；探测到失联会在「状态」页告警并私聊通知主人</div></span></label>
-  <label class="master" style="margin-top:10px"><input type="checkbox" ${c.model_fail_alert!==false?'checked':''} onchange="saveKVLoad('/api/app-config',{model_fail_alert:this.checked?1:0},'「调不到模型时告警」已'+(this.checked?'开启':'关闭'))">
-   <span><b>调不到模型时告警</b><div class="k" style="margin-top:3px">模型服务连续调用失败时，首页显示告警，并在持续 3 分钟后私聊主人一次。只提醒，不会自动重启任何东西。</div></span></label>
+  <div class="k" style="margin-top:10px"><b>调不到模型时告警</b>（始终开启）<div class="k" style="margin-top:3px">模型服务连续调用失败时，首页显示告警，并在持续 3 分钟后私聊主人一次。只提醒，不会自动重启任何东西。</div></div>
   <div class="k" style="margin-top:10px">探测到失联后：</div>
   <label style="display:block;margin:4px 0"><input type="radio" name="wdmode" value="auto" ${(c.watchdog_mode||'auto')==='auto'?'checked':''} onchange="saveKVLoad('/api/app-config',{watchdog_mode:'auto'},'看门狗模式：自动恢复')"> 自动恢复<span class="k">：先由 daemon 自动重连；重连无效则自动重启 NapCat 与组件（需要重新登录时会打开扫码页）</span></label>
   <label style="display:block;margin:4px 0"><input type="radio" name="wdmode" value="alert" ${c.watchdog_mode==='alert'?'checked':''} onchange="saveKVLoad('/api/app-config',{watchdog_mode:'alert'},'看门狗模式：仅告警')"> 仅告警<span class="k">：只通知，不做任何重启，等主人到控制台手动处理</span></label>
@@ -2889,7 +2868,15 @@ function stWatchdog(c){return `
 function stRisk(rv){return `
  <div class="card"><div class="k" style="margin-bottom:10px">降低机器人账号的"非人工行为"特征，减少触发风控（条款8.2.5=第三方软件获取数据/非人工操作）的概率。所有开关都<strong>可随时开/关并即时生效</strong>——关闭即完全回退原始行为，已有设置不丢失。</div>
   <label class="master" style="margin-bottom:10px"><input type="checkbox" ${rv.risk_limit_image_fetch!==false?'checked':''} onchange="saveKVLoad('/api/reply-config',{risk_limit_image_fetch:this.checked},'图片获取限频已'+(this.checked?'开启':'关闭'))">
-   <span><b>图片获取限频</b><div class="k" style="margin-top:3px">机器人下载 QQ 图片（看图用）每分钟最多 10 次、每日最多 150 次——批量拉取图片是条款825「第三方获取数据」最典型的特征。超限时段机器人会"暂时看不到图"（诚实回复看不到），恢复后自动继续。</div></span></label>
+   <span><b>图片获取限频</b>
+    <div class="${rv.risk_limit_image_fetch!==false?'':'dimmed'}" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px">
+     <span class="k" style="flex:none">每分钟最多</span>
+     <input type="number" min="0" max="1000" value="${(rv.risk_limit_image_fetch_per_min===undefined||rv.risk_limit_image_fetch_per_min===null)?10:rv.risk_limit_image_fetch_per_min}" style="width:76px" onchange="saveKVLoad('/api/reply-config',{risk_limit_image_fetch_per_min:Math.max(0,Math.min(1000,parseInt(this.value)||0))},'每分钟取图上限已更新')">
+     <span class="k">次、每日最多</span>
+     <input type="number" min="0" max="100000" value="${(rv.risk_limit_image_fetch_per_day===undefined||rv.risk_limit_image_fetch_per_day===null)?150:rv.risk_limit_image_fetch_per_day}" style="width:76px" onchange="saveKVLoad('/api/reply-config',{risk_limit_image_fetch_per_day:Math.max(0,Math.min(100000,parseInt(this.value)||0))},'每日取图上限已更新')">
+     <span class="k">次（填 0 = 该项不限）</span>
+    </div>
+    <div class="k" style="margin-top:3px">机器人下载 QQ 图片（看图用）按上面两个上限限频——批量拉取图片是条款825「第三方获取数据」最典型的特征。超限时段机器人会"暂时看不到图"（诚实回复看不到），恢复后自动继续。</div></span></label>
   <label class="master" style="margin-bottom:10px"><input type="checkbox" ${rv.risk_proactive_downscale?'checked':''} onchange="saveKVLoad('/api/reply-config',{risk_proactive_downscale:this.checked},'主动消息降频已'+(this.checked?'开启':'关闭'))">
    <span><b>主动消息降频 + 夜间静默</b><div class="k" style="margin-top:3px">开启后：凌晨 0-8 点主动消息全静默；其他时段主动消息概率×0.5、最小间隔×2。「群消息」「私聊消息」页的主动消息设置保留不丢，关闭本开关即完全回退原始频率。</div></span></label>
   <label class="master"><input type="checkbox" ${rv.risk_human_pace!==false?'checked':''} onchange="saveKVLoad('/api/reply-config',{risk_human_pace:this.checked},'发送节奏拟人化已'+(this.checked?'开启':'关闭'))">
@@ -3404,7 +3391,7 @@ async function saveIntv(){await saveKV('/api/reply-config',{chat_min_interval_se
 async function saveCk(key,on,name){await saveKV('/api/reply-config',{[key]:on},name+(on?'已开启':'已关闭')+'（已生效）')}
 async function saveVision(on){await saveKV('/api/reply-config',{vision_enabled:on},on?'看图模式已开启（已生效）':'看图模式已关闭（已生效）')}
 function visionModePick(v){
- const names={all:'所有图都识',all_prob:'按概率看图',ask:'要回的时候才看图'};
+ const names={all:'跟普通消息一样',all_prob:'按概率看图',ask:'要回的时候才看图'};
  saveKVLoad('/api/reply-config',{vision_mode:v},'看图范围：'+(names[v]||v)+'（即时生效）');
  const el=document.getElementById('vision-prob-row');
  if(el)el.classList.toggle('dimmed',v!=='all_prob');
@@ -3625,11 +3612,10 @@ function plCatBar(cats,cur,fn){
 }
 async function vPlugins(){
  if(_plTab==='market'){await vMarket();return}
- const [r,mk,cfg]=await Promise.all([
+ const [r,mk]=await Promise.all([
   pwApi('/api/plugins',{plugins:[]}),
-  pwApi('/api/plugins/market',{ok:false}),
-  pwApi('/api/app-config',{})]);
- const sbOn=!(cfg&&cfg.plugin_page_sandbox===false);
+  pwApi('/api/plugins/market',{ok:false})]);
+ const sbOn=true;
  const all=r.plugins||[];
  const mkt={};((mk&&mk.plugins)||[]).forEach(p=>{mkt[p.name]=p});
  window._mktMap=mkt;
@@ -3667,7 +3653,7 @@ async function vPlugins(){
  +'<div class="k" style="margin-top:4px">已装过该插件的会在升级时自动停用（配置共用，「语音消息」页里所有设置原样生效），可在下方直接卸载残留文件。</div></div>')+
  '<div style="display:flex;gap:8px;margin-bottom:14px"><button class="act" style="margin:0" onclick="plTab(\'mine\')">我的插件</button><button class="act ghost" style="margin:0" onclick="plTab(\'market\')">🌐 插件市场</button><span style="flex:1"></span><button class="act ghost" style="margin:0" onclick="plInstall()">从 zip 安装…</button></div>'+
  '<div id="plnote" class="k" style="display:none;margin:-6px 0 12px;color:#b25e09"></div>'+
- '<div class="card" style="margin-bottom:12px"><label class="master"><input type="checkbox" '+(sbOn?'checked':'')+' onchange="plSandboxSet(this.checked)"><span><b>插件页面在隔离环境里运行</b><div class="k" style="margin-top:2px">插件的页面脚本拿不到管理台的令牌和其它全局变量。关掉后回到旧的运行方式，只用于排查某个插件页面不兼容</div></span></label></div>'+
+ '<div class="card" style="margin-bottom:12px"><div class="k"><b>插件页面在隔离环境里运行</b><div class="k" style="margin-top:2px">插件的页面脚本拿不到管理台的令牌和其它全局变量</div></div></div>'+
  (cats.length>1?plCatBar(cats,_plCat,'plCatSel'):'')+
  (totalPct>0?'<div class="card" style="margin-bottom:12px"><div class="k" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b>消耗总览</b>'+plCostBadge(totalPct)+'<span class="k">按启用插件各自声明的估算口径汇总；点开插件卡片可看单项明细与口径说明</span></div></div>':'')+
  (shown.length?'<div style="margin-top:4px">'+rows+'</div>':'<div class="card">该分类暂无插件</div>');
@@ -3839,8 +3825,7 @@ function _sbFail(ent,detail){
  try{clErr('plugin_page_sandbox',String(detail||''))}catch(e){}
 }
 async function _sbEnabled(){
- const c=await api('/api/app-config').catch(()=>({}));
- return !(c&&c.plugin_page_sandbox===false);
+ return true;
 }
 function _sbRender(p,pjText,data){
  const name=p.name,ch=_sbChNew();
@@ -3889,10 +3874,6 @@ function plSettingsHtml(p){
   return '<div class="card" style="margin-top:10px"><div class="k">'+esc(s.label||s.key)+'</div><input value="'+esc(String(v??''))+'" style="width:100%;margin-top:6px" onchange="plSet(\''+esc(p.name)+'\',\''+esc(s.key)+'\',this.value)"></div>';
  }).join('');
  return '<div class="card" style="margin-top:12px"><div class="k" style="display:flex;gap:8px;align-items:center"><div class="k" style="font-weight:600">插件设置</div><span class="badge" style="background:var(--tint);color:var(--dim)">✓ 修改后自动保存，即时生效</span></div></div>'+rowsS;
-}
-async function plSandboxSet(on){
- const r=await saveKV('/api/app-config',{plugin_page_sandbox:on?1:0},on?'插件页面隔离已开启':'插件页面隔离已关闭');
- if(r.ok!==false)load();
 }
 // 桥接脚本（进 srcdoc；__CH__/__NAME__/__FN__ 由 _sbSrcdoc 替换）：
 // 提供与宿主同名的 api/esc/toast/dlgConfirm/plPage/head 包装；
@@ -6517,6 +6498,15 @@ class UiHandler(BaseHTTPRequestHandler):
                 _vp = min(1.0, max(0.0, float(data.get("vision_prob", 0.3))))
             except (TypeError, ValueError):
                 _vp = 0.3
+            # 取图限频上限（用户可设）：缺键/坏值 → 默认（0 = 该项不限）
+            try:
+                _rif_m = max(0, min(1000, int(data.get("risk_limit_image_fetch_per_min", 10))))
+            except (TypeError, ValueError):
+                _rif_m = 10
+            try:
+                _rif_d = max(0, min(100000, int(data.get("risk_limit_image_fetch_per_day", 150))))
+            except (TypeError, ValueError):
+                _rif_d = 150
             return self._reply(200, {"ok": True,
                                      "reply_mode": data.get("reply_mode", "standard"),
                                      "keywords": data.get("keywords", []),
@@ -6528,6 +6518,8 @@ class UiHandler(BaseHTTPRequestHandler):
                                      "vision_prob": _vp,
                                      "chat_max_len": data.get("chat_max_len", 80),
                                      "risk_limit_image_fetch": data.get("risk_limit_image_fetch", True),
+                                     "risk_limit_image_fetch_per_min": _rif_m,
+                                     "risk_limit_image_fetch_per_day": _rif_d,
                                      "risk_proactive_downscale": data.get("risk_proactive_downscale", False),
                                      "risk_human_pace": data.get("risk_human_pace", True),
                                      "chat_anti_interrupt": data.get("chat_anti_interrupt", True),
@@ -6612,17 +6604,10 @@ class UiHandler(BaseHTTPRequestHandler):
                                      "wait_gate_enabled": data.get("wait_gate_enabled", True),
                                      "burst_merge_enabled": data.get("burst_merge_enabled", True),
                                      "text_img_merge_enabled": data.get("text_img_merge_enabled", True),
-                                     # 提示词预算（实验）：三项缺键按关（＝从前的做法）
-                                     "prompt_hard_rules_compact": data.get("prompt_hard_rules_compact", False),
-                                     "prompt_dedupe_legacy_tags": data.get("prompt_dedupe_legacy_tags", False),
-                                     "gate_v2_lean_history": data.get("gate_v2_lean_history", False),
-                                     "gate_v2_hist_lines": data.get("gate_v2_hist_lines", 6),
                                      "botloop_guard_enabled": data.get("botloop_guard_enabled", True),
                                      "botloop_cooldown_min": data.get("botloop_cooldown_min", 60),
                                      "botloop_quiet_mode": data.get("botloop_quiet_mode", False),
                                      "botloop_quiet_minutes": data.get("botloop_quiet_minutes", 15),
-                                     "botloop_repeat_hits": data.get("botloop_repeat_hits", 3),
-                                     "botloop_repeat_window_min": data.get("botloop_repeat_window_min", 30),
                                      "botloop_verdict_intent": data.get("botloop_verdict_intent", False),
                                      # 统一工具循环（WP-07 A2a）：读取容错，
                                      # 不是布尔 true 的一律当关（手写 "1"/"true"
@@ -6639,8 +6624,6 @@ class UiHandler(BaseHTTPRequestHandler):
                                      "tool_doc_lazy": data.get("tool_doc_lazy") is True,
                                      # 主人自然语言指令（C2b）：读取容错，不是布尔 true 的一律当关
                                      "owner_intent_enabled": data.get("owner_intent_enabled") is True,
-                                     # 恢复后不回暂停期间的消息（2026-11-27 用户定：默认开）
-                                     "pause_skip_backlog": data.get("pause_skip_backlog", True),
                                      "proactive_private_silent_start": data.get("proactive_private_silent_start", "22:00"),
                                      "proactive_private_silent_end": data.get("proactive_private_silent_end", "08:00"),
                                      "token_limit_enabled": data.get("token_limit_enabled", False),
@@ -7733,6 +7716,19 @@ class UiHandler(BaseHTTPRequestHandler):
                     pass
             if "risk_limit_image_fetch" in body:
                 data["risk_limit_image_fetch"] = bool(body["risk_limit_image_fetch"])
+            # 取图限频上限：int() 后钳到范围，坏值 → 默认（0 = 该项不限）
+            if "risk_limit_image_fetch_per_min" in body:
+                try:
+                    data["risk_limit_image_fetch_per_min"] = max(0, min(
+                        1000, int(body["risk_limit_image_fetch_per_min"])))
+                except (TypeError, ValueError):
+                    data["risk_limit_image_fetch_per_min"] = 10
+            if "risk_limit_image_fetch_per_day" in body:
+                try:
+                    data["risk_limit_image_fetch_per_day"] = max(0, min(
+                        100000, int(body["risk_limit_image_fetch_per_day"])))
+                except (TypeError, ValueError):
+                    data["risk_limit_image_fetch_per_day"] = 150
             if "risk_proactive_downscale" in body:
                 data["risk_proactive_downscale"] = bool(body["risk_proactive_downscale"])
             if "risk_human_pace" in body:
@@ -7828,18 +7824,6 @@ class UiHandler(BaseHTTPRequestHandler):
                 data["burst_merge_enabled"] = bool(body["burst_merge_enabled"])
             if "text_img_merge_enabled" in body:
                 data["text_img_merge_enabled"] = bool(body["text_img_merge_enabled"])
-            # 提示词预算（实验）：三个布尔；条数夹到 1-14，非整数按 6
-            if "prompt_hard_rules_compact" in body:
-                data["prompt_hard_rules_compact"] = bool(body["prompt_hard_rules_compact"])
-            if "prompt_dedupe_legacy_tags" in body:
-                data["prompt_dedupe_legacy_tags"] = bool(body["prompt_dedupe_legacy_tags"])
-            if "gate_v2_lean_history" in body:
-                data["gate_v2_lean_history"] = bool(body["gate_v2_lean_history"])
-            if "gate_v2_hist_lines" in body:
-                try:
-                    data["gate_v2_hist_lines"] = max(1, min(14, int(body["gate_v2_hist_lines"])))
-                except (TypeError, ValueError):
-                    data["gate_v2_hist_lines"] = 6
             if "botloop_guard_enabled" in body:
                 data["botloop_guard_enabled"] = bool(body["botloop_guard_enabled"])
             if "botloop_cooldown_min" in body:
@@ -7854,16 +7838,6 @@ class UiHandler(BaseHTTPRequestHandler):
                     data["botloop_quiet_minutes"] = max(1, min(120, int(body["botloop_quiet_minutes"])))
                 except (TypeError, ValueError):
                     data["botloop_quiet_minutes"] = 15
-            if "botloop_repeat_hits" in body:
-                try:
-                    data["botloop_repeat_hits"] = max(2, min(10, int(body["botloop_repeat_hits"])))
-                except (TypeError, ValueError):
-                    data["botloop_repeat_hits"] = 3
-            if "botloop_repeat_window_min" in body:
-                try:
-                    data["botloop_repeat_window_min"] = max(5, min(120, int(body["botloop_repeat_window_min"])))
-                except (TypeError, ValueError):
-                    data["botloop_repeat_window_min"] = 30
             if "botloop_verdict_intent" in body:
                 data["botloop_verdict_intent"] = bool(body["botloop_verdict_intent"])
             # 统一工具循环（WP-07 A2a）：逐键白名单登记（默认关；界面控件下一批加）
@@ -7884,9 +7858,6 @@ class UiHandler(BaseHTTPRequestHandler):
             # 主人自然语言指令（C2b）：白名单登记，保存布尔值
             if "owner_intent_enabled" in body:
                 data["owner_intent_enabled"] = bool(body["owner_intent_enabled"])
-            # 恢复后不回暂停期间的消息（2026-11-27 用户定：默认开）
-            if "pause_skip_backlog" in body:
-                data["pause_skip_backlog"] = bool(body["pause_skip_backlog"])
             if "proactive_private_enabled" in body:
                 data["proactive_private_enabled"] = bool(body["proactive_private_enabled"])
             for _nk in ("nudge_delay_min_sec", "nudge_delay_max_sec"):
@@ -8157,15 +8128,13 @@ class UiHandler(BaseHTTPRequestHandler):
                     v = str(cfg_in[k]).strip()
                     cleaned[k] = v if len(v) == 5 and v[2] == ":" and v[:2].isdigit() and v[3:].isdigit() else ""
             for k in ("backup_enabled", "sched_pause_enabled", "watchdog_enabled",
-                      "model_fail_alert",
                       "qq_version_lock", "qq_status_auto", "zcode_bridge_enabled",
                       "zcode_handoff_enabled", "zcode_return_enabled",
                       "zcode_notify_enabled", "zcode_reports_enabled",
                       "zcode_sticker_enabled", "zcode_watch_enabled",
                       "zcode_cron_enabled", "zcode_context_enabled",
                       "ui_allow_sandbox_cors",
-                      "device_ctrl_actions", "device_ctrl_open_allow_exe",
-                      "plugin_page_sandbox"):
+                      "device_ctrl_actions", "device_ctrl_open_allow_exe"):
                 if k in cfg_in:
                     cleaned[k] = bool(cfg_in[k])
             if "backup_dir" in cfg_in:

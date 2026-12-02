@@ -59,7 +59,9 @@ RV_FIX = {
     "vision_mode": "all_prob", "vision_prob": 0.3, "chat_max_len": 80, "web_search_enabled": True,
     "task_bridge_enabled": True, "remote_control_enabled": True, "draw_enabled": True,
     "daily_review_enabled": True, "lean_ctx_enabled": True, "dyn_ctx_enabled": True,
-    "risk_limit_image_fetch": True, "risk_proactive_downscale": False, "risk_human_pace": True,
+    "risk_limit_image_fetch": True, "risk_limit_image_fetch_per_min": 1,
+    "risk_limit_image_fetch_per_day": 150,
+    "risk_proactive_downscale": False, "risk_human_pace": True,
     "context_log_enabled": True, "member_profiles_enabled": False, "env_pulse_enabled": False,
 }
 C_FIX = {
@@ -105,6 +107,7 @@ SAVE_KEYS = {
     "owner_intent_enabled": 1,
     "vision_caption": 1, "vision_caption_model": 1,
     "vision_caption_daily_cap": 1, "vision_prob": 1, "risk_limit_image_fetch": 1,
+    "risk_limit_image_fetch_per_min": 1, "risk_limit_image_fetch_per_day": 1,
     "risk_proactive_downscale": 1, "risk_human_pace": 1, "task_bridge_enabled": 1,
     "remote_control_enabled": 1, "draw_enabled": 1, "daily_review_enabled": 1, "review_time": 1,
     "backup_enabled": 1, "backup_time": 1, "backup_keep_days": 1, "backup_keep_copies": 1,

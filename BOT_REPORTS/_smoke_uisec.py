@@ -12,6 +12,12 @@
     _authed 恒时比较。
   4 插件：停用插件 page.js 前后端都不出、启用不变；两个安装入口先弹 danger
     确认框（更新多一句「这是更新」）；安装 warning 经 toast + plnote 显示。
+    0.5.25 设置收敛：plugin_page_sandbox 固定开（界面开关与 app-config 键撤掉、
+    _sbEnabled 恒真）——原先靠「把沙箱开关置 false 走旧注入路径」的用例（4e 靠
+    body.appendChild 数脚本、桩 /api/app-config 返回 plugin_page_sandbox:false）
+    改为钉沙箱路径（iframe 挂进 #plpage、不再向宿主全局注入）并直接调 _sbEnabled()；
+    旧注入路径没有独立函数可直调（内联在 plPage 里，残枝留到下一版删），对应旧用例
+    于 2026-12-02 删除并在本说明登记。
   5 出站请求钉住地址：连的是校验时的 IP；重定向逐跳重新校验/钉住；
     解析到非公网拒绝；https 的 server_hostname 与 Host 头都用原域名。
   6 设备操控新开关 device_ctrl_open_allow_exe：缺键读出 False、保存后 True。
@@ -451,8 +457,6 @@ def t_page_js(work):
     fix_js = """
 globalThis.__FIXFN = function(p, opts){
   if (p.indexOf('/api/plugins/pagejs') === 0) return {ok: true, js: "function x(){return '<i>y</i>'}"};
-  // 沙箱开关固定关：4d/4e 钉的是旧注入路径（沙箱路径由 _smoke_pluginsandbox.py 钉）
-  if (p === '/api/app-config') return {plugin_page_sandbox: false};
   if (p === '/api/plugins') {
     function plug(name, enabled){ return {name: name, title: name, version: '1.0',
       enabled: enabled, page: {js: name + 'Page'}, page_js: true,
@@ -466,10 +470,14 @@ globalThis.__FIXFN = function(p, opts){
     HARNESS = r"""
 const input = JSON.parse(require('fs').readFileSync(process.argv[2], 'utf8'));
 const els = {};
-const calls = {api: [], apiFull: [], runTask: [], dlg: [], scripts: [], toasts: []};
+const calls = {api: [], apiFull: [], runTask: [], dlg: [], scripts: [], toasts: [], iframes: []};
 let confirmAnswer = true;
 const view = {html: '', set innerHTML(v){this.html = String(v);}, get innerHTML(){return this.html;}};
-function mkEl(id){ return {id: id, value: '', checked: false, textContent: '', style: {}}; }
+function mkEl(id){ return {id: id, value: '', checked: false, textContent: '', style: {},
+  children: [],
+  appendChild: function(c){ this.children.push(c);
+    if (c && c.tag === 'iframe') calls.iframes.push(c); },
+  insertAdjacentHTML: function(pos, html){ this.innerHTML = String(this.innerHTML || '') + html; } }; }
 ['plnote', 'plpage'].forEach(id => els[id] = mkEl(id));
 // 为 voiceCollect 提供最小元素集
 const ce = function(id, props){ els[id] = Object.assign(mkEl(id), props); };
@@ -500,27 +508,37 @@ const sandbox = {
     querySelector: function(sel){ if (String(sel).indexOf('vmode') >= 0) return {value: 'keyword'};
       return null; },
     querySelectorAll: function(){ return []; },
-    createElement: function(tag){ return {tag: tag, textContent: ''}; },
+    createElement: function(tag){ const el = {tag: tag, textContent: '', attrs: {}, style: {},
+      setAttribute: function(k, v){ this.attrs[k] = v; }};
+      return el; },
     body: {appendChild: function(o){ calls.scripts.push(String(o.textContent || '')); }},
   },
 };
 const names = Object.keys(sandbox);
 const mod = new Function(...names, input.helpers + '\n' + input.code +
-  '\nreturn {plPage: plPage, mktInstall: mktInstall, plInstall: plInstall, voiceCollect: voiceCollect, voiceKeyClear: voiceKeyClear};')(
+  '\nreturn {plPage: plPage, mktInstall: mktInstall, plInstall: plInstall, voiceCollect: voiceCollect, voiceKeyClear: voiceKeyClear, sbEnabled: _sbEnabled};')(
   ...Object.values(sandbox));
 const out = {};
 (async () => {
   out.collect = mod.voiceCollect();
   // 停用插件：不请求 pagejs、不注入脚本、顶部有停用说明
-  view.html = ''; els.plpage.innerHTML = ''; calls.api.length = 0; calls.scripts.length = 0;
+  view.html = ''; els.plpage.innerHTML = ''; els.plpage.children.length = 0;
+  calls.api.length = 0; calls.scripts.length = 0; calls.iframes.length = 0;
   await mod.plPage('uisec_off');
   out.off = {apiCalls: calls.api.slice(), scripts: calls.scripts.length,
+    iframes: calls.iframes.length,
     html: view.html, page: els.plpage.innerHTML};
-  // 启用插件：请求 pagejs、注入脚本、无停用说明
-  view.html = ''; els.plpage.innerHTML = ''; calls.api.length = 0; calls.scripts.length = 0;
+  // 启用插件：请求 pagejs、走沙箱路径（iframe 挂进 #plpage）、无停用说明
+  view.html = ''; els.plpage.innerHTML = ''; els.plpage.children.length = 0;
+  calls.api.length = 0; calls.scripts.length = 0; calls.iframes.length = 0;
   await mod.plPage('uisec_on');
   out.on = {apiCalls: calls.api.slice(), scripts: calls.scripts.length,
+    iframes: calls.iframes.length,
+    sandboxAttr: (calls.iframes[0] && calls.iframes[0].attrs) ? calls.iframes[0].attrs.sandbox : null,
     html: view.html, page: els.plpage.innerHTML};
+  // _sbEnabled 收敛后恒真：直接调，且不应再发任何请求
+  calls.api.length = 0;
+  out.sb = {value: await mod.sbEnabled(), apiCalls: calls.api.slice()};
   // mktInstall：确认框拦截
   confirmAnswer = false; calls.dlg.length = 0; calls.runTask.length = 0;
   await mod.mktInstall('uisec_off', false);
@@ -596,9 +614,21 @@ const out = {};
     chk("4d' 停用插件：声明式设置区块照常渲染（设置卡 + plSet 保存通道还在）",
         "插件设置" in (off.get("page") or "") and 'onchange="plSet' in (off.get("page") or ""),
         (off.get("page") or "")[:160])
-    chk("4e 启用插件：请求 pagejs 且注入脚本、无停用说明",
-        on.get("scripts") == 1 and any("/api/plugins/pagejs" in x for x in (on.get("apiCalls") or []))
-        and "插件已停用" not in (on.get("html") or ""), on.get("apiCalls"))
+    chk("4d'' 停用插件：不渲染沙箱 iframe（列表页沙箱卡只是说明文字）",
+        (off.get("iframes") or 0) == 0, off.get("iframes"))
+    chk("4e 启用插件：请求 pagejs、沙箱 iframe 挂进 #plpage（sandbox=allow-scripts）、无停用说明",
+        any("/api/plugins/pagejs" in x for x in (on.get("apiCalls") or []))
+        and (on.get("iframes") or 0) == 1
+        and on.get("sandboxAttr") == "allow-scripts"
+        and "插件已停用" not in (on.get("html") or ""), (on.get("apiCalls"), on.get("sandboxAttr")))
+    chk("4e' 沙箱固定开后不再向宿主全局注入脚本（body.appendChild 0 次）",
+        on.get("scripts") == 0, on.get("scripts"))
+    chk("4e'' 声明式设置区块照常渲染在沙箱外（设置卡 + plSet 保存通道还在）",
+        "插件设置" in (on.get("page") or "") and 'onchange="plSet' in (on.get("page") or ""),
+        (on.get("page") or "")[:160])
+    sb = out.get("sb") or {}
+    chk("4s _sbEnabled() 直接调恒 true、不再发任何请求",
+        sb.get("value") is True and not sb.get("apiCalls"), sb)
 
     mno = out.get("mktNo") or {}
     mup = out.get("mktUpd") or {}

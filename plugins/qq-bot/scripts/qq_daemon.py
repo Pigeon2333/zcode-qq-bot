@@ -112,11 +112,10 @@ DEFAULT_REPLY_CONFIG = {
     "chat_probability": 0.15,        # chat 模式：每条群消息的回复概率 0~1
     "chat_interesting": True,        # chat 模式：agent 按人设做感兴趣判定
     "chat_min_interval_sec": 45,     # chat 模式：两次主动搭话最小间隔
-    # 悄悄降温与反复撞线（WP-02）：闸门要读的四个键（缺文件/坏值都落默认）
+    # 悄悄降温（WP-02）：闸门要读的两个键（缺文件/坏值都落默认；
+    # 反复撞线轮数/时间窗 2026-12-02 起固定为 3/30，不再读配置）
     "botloop_quiet_mode": False,     # 悄悄降温开关（默认关＝从前行为）
     "botloop_quiet_minutes": 15,     # 降温时长（钳 1–120）
-    "botloop_repeat_hits": 3,        # 反复撞线轮数上限（钳 2–10）
-    "botloop_repeat_window_min": 30, # 撞线时间窗（分钟，钳 5–120）
 }
 
 
@@ -151,28 +150,43 @@ def load_reply_config_file():
     # vision_enabled/vision_mode 必须透传：_decide_trigger 的纯图绕过
     # （all_prob 档）读这里——漏透传则绕过条件恒 False，纯图消息永远
     # 只能靠闲聊掷点进 agent（2026-11-11 实测：纯图 reason="" 直接落空）
-    # risk_limit_image_fetch / risk_human_pace 同理：管理台把这两个风控开关写进
-    # reply_config.json，daemon 此前读的是启动参数 cfg（只有三个键）→ 开关永远
-    # 是默认值，用户在设置页关掉限频从不生效
+    # risk_limit_image_fetch（及 per_min / per_day 上限）/ risk_human_pace 同理：
+    # 管理台把风控设置写进 reply_config.json，_reply_config() 走本函数白名单
+    # 透传，漏透传则用户改设置永不生效
     for k in ("econ_enabled", "econ_manual", "econ_start", "econ_end",
               "econ_days", "econ_workdays_only", "econ_mode_override",
               "wait_gate_enabled", "burst_merge_enabled", "botloop_guard_enabled",
               "botloop_quiet_mode",
               "vision_enabled", "vision_mode",
-              "risk_limit_image_fetch", "risk_human_pace"):
+              "risk_limit_image_fetch",
+              "risk_limit_image_fetch_per_min",
+              "risk_limit_image_fetch_per_day",
+              "risk_human_pace"):
         if k in data:
             cfg[k] = data[k]
-    # 悄悄降温与反复撞线（WP-02）：daemon 闸门要读的四个键，坏值按默认
-    for _bk, _lo, _hi in (("botloop_quiet_minutes", 1, 120),
-                          ("botloop_repeat_hits", 2, 10),
-                          ("botloop_repeat_window_min", 5, 120)):
-        _dv = {"botloop_quiet_minutes": 15, "botloop_repeat_hits": 3,
-               "botloop_repeat_window_min": 30}[_bk]
+    # 悄悄降温时长（WP-02）：daemon 闸门要读的键，坏值按默认
+    # （反复撞线轮数/时间窗 2026-12-02 起固定为 3/30，不再读配置）
+    for _bk, _lo, _hi in (("botloop_quiet_minutes", 1, 120),):
+        _dv = {"botloop_quiet_minutes": 15}[_bk]
         try:
             cfg[_bk] = max(_lo, min(_hi, int(data.get(_bk, _dv))))
         except (TypeError, ValueError):
             cfg[_bk] = _dv
     return cfg
+
+
+def _img_fetch_limit(cfg, key, default, hi):
+    """读取取图限频上限（0–hi 整数；0 = 该项不限；缺键/坏值/负数落默认；超上限按上限）。"""
+    raw = cfg.get(key)
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        v = int(raw)
+    except (TypeError, ValueError):
+        return default
+    if v < 0:
+        return default
+    return min(v, hi)
 
 
 def load_group_whitelist_file():
@@ -1925,7 +1939,7 @@ class Daemon:
         # 走原路径）。hit_now 在此算一次，函数末尾直接复用（同一批历史，结果
         # 一致）；「一轮撞线」＝hit 从 False 变 True 的上升沿，连续为 True 只算
         # 一轮；每个发送者只留时间窗内的轮次
-        _quiet_on = bool(self._reply_config().get("botloop_quiet_mode", False))
+        _quiet_on = self._reply_config().get("botloop_quiet_mode", False) is True
         hit_now = False
         if _quiet_on:
             hit_now = self._botloop_hit(chat_type, chat_id, sender_id, sender_name)
@@ -2119,20 +2133,12 @@ class Daemon:
             return 15
 
     def _botloop_repeat_hits_v(self):
-        """反复撞线轮数上限，钳 2–10，默认 3（WP-02）。"""
-        try:
-            return max(2, min(10, int(self._reply_config().get(
-                "botloop_repeat_hits", 3))))
-        except (TypeError, ValueError):
-            return 3
+        """反复撞线轮数上限，2026-12-02 起固定为 3（用户定）；旧键不再读。"""
+        return 3
 
     def _botloop_repeat_window_v(self):
-        """反复撞线时间窗（分钟），钳 5–120，默认 30（WP-02）。"""
-        try:
-            return max(5, min(120, int(self._reply_config().get(
-                "botloop_repeat_window_min", 30))))
-        except (TypeError, ValueError):
-            return 30
+        """反复撞线时间窗（分钟），2026-12-02 起固定为 30（用户定）；旧键不再读。"""
+        return 30
 
     def _mark_peer_talk(self, chat_type, chat_id):
         """记录「群友正在互相对话」：该会话 90 秒内的裸消息不做闲聊插话。
@@ -2371,8 +2377,9 @@ class Daemon:
         复制进 DATA_DIR/cache/images/（=缓存管理「消息图片暂存」分类，
         UI 可清）并做 200MB 环形上限。
         风控优化（条款825=第三方获取数据，download_file 是典型特征）：
-        限频开关开时每分钟最多 10 次、每日最多 150 次，超限返回跳过标记
-        （调用方视觉降级为纯文本，不硬拉）。
+        限频开关开时默认每分钟最多 10 次、每日最多 150 次（可通过 reply_config
+        的 risk_limit_image_fetch_per_min / risk_limit_image_fetch_per_day 调整，
+        0 = 该项不限），超限返回跳过标记（调用方视觉降级为纯文本，不硬拉）。
         **缓存优先**（2026-11-17 实测"一张图都看不到"：all_prob 全量识图
         模式下日限 60 上午就耗尽；同一 URL 命中缓存直接返回——不计数、
         不发 download_file，引用/回捞/裸@合并的重复图零成本）。"""
@@ -2391,10 +2398,14 @@ class Daemon:
                     return {"ok": True, "path": _hit}
         except OSError:
             pass
-        # 限频开关来自 reply_config.json（管理台风控分区），热加载；缓存命中
-        # 不走这里，零计数零下载
+        # 限频开关与上限来自 reply_config.json（管理台风控分区），热加载；
+        # 缓存命中不走这里，零计数零下载
         cfg = self._reply_config()
         if cfg.get("risk_limit_image_fetch", True):
+            lim_min = _img_fetch_limit(
+                cfg, "risk_limit_image_fetch_per_min", 10, 1000)
+            lim_day = _img_fetch_limit(
+                cfg, "risk_limit_image_fetch_per_day", 150, 100000)
             now = time.time()
             with self.lock:
                 win = self._img_fetch_window.setdefault("m", [])
@@ -2402,10 +2413,12 @@ class Daemon:
                 day_key = time.strftime("%Y%m%d")
                 if self._img_fetch_day.get("d") != day_key:
                     self._img_fetch_day = {"d": day_key, "n": 0}
-                if len(win) >= 10:
-                    return {"ok": False, "error": "图片获取限频（每分钟 10 次上限）"}
-                if self._img_fetch_day["n"] >= 150:
-                    return {"ok": False, "error": "图片获取限频（今日 150 次上限）"}
+                if lim_min > 0 and len(win) >= lim_min:
+                    return {"ok": False,
+                            "error": "图片获取限频（每分钟 %d 次上限）" % lim_min}
+                if lim_day > 0 and self._img_fetch_day["n"] >= lim_day:
+                    return {"ok": False,
+                            "error": "图片获取限频（今日 %d 次上限）" % lim_day}
                 win.append(now)
                 self._img_fetch_day["n"] += 1
         try:

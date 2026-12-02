@@ -5548,7 +5548,7 @@ _NEG_VERDICT_RE = re.compile(r"不对|你搞错了")
 def _botloop_quiet_cfg():
     """读 reply_config 里的悄悄降温开关与分钟数（钳 1–120，缺/坏值按 15）。"""
     cfg = load_json_const(REPLY_CONFIG_PATH, {})
-    on = bool(cfg.get("botloop_quiet_mode", False))
+    on = cfg.get("botloop_quiet_mode", False) is True
     try:
         mins = int(cfg.get("botloop_quiet_minutes", 15))
     except (TypeError, ValueError):
@@ -5650,8 +5650,8 @@ def _botloop_quiet_candidates():
 def _botloop_verdict_intent_on():
     """自然语言改判开关（reply_config.botloop_verdict_intent，默认关＝
     只认「真人/机器人 名字」的精确写法）。"""
-    return bool(load_json_const(REPLY_CONFIG_PATH, {}).get(
-        "botloop_verdict_intent", False))
+    return load_json_const(REPLY_CONFIG_PATH, {}).get(
+        "botloop_verdict_intent", False) is True
 
 
 def _intent_botloop_verdict(text, cands):
@@ -7867,28 +7867,22 @@ def reply_json_on():
 
 
 # ---------------------------------------------------------------------------
-# 提示词预算三开关（默认全关；关时提示词与从前逐字一致）。和其它回复设置一样
-# 读 reply_config.json（_cfg_flag）；键在管理台的登记归设置页那一单。
+# 2026-12-02 起固定关（用户定）：控件已撤、旧键不再读；下面的分支留到下一版删
 # ---------------------------------------------------------------------------
 
 def prompt_dedupe_legacy_tags_on():
-    """旧标记格式教学去重：结构化输出路径（v2+结构化）上，硬性规则里与
-    「本次输出格式」JSON 说明重复的旧标记格式教学不再注入——行为规则保留，
-    只教格式的句子不再出现或改成一句话指明对应 JSON 字段。旧标记的解析
-    完全不动：模型万一还输出旧标记，照样能解析。默认关。"""
-    return _cfg_flag("prompt_dedupe_legacy_tags", False, None)
+    """旧标记格式教学去重：2026-12-02 起固定关（用户定）；旧键不再读。"""
+    return False
 
 
 def prompt_hard_rules_compact_on():
-    """硬性规则整段用压缩版替换（原段每一条约束在压缩版里都有对应，
-    语气强度与禁止性表述不变）。默认关。"""
-    return _cfg_flag("prompt_hard_rules_compact", False, None)
+    """硬性规则整段用压缩版替换：2026-12-02 起固定关（用户定）；旧键不再读。"""
+    return False
 
 
 def gate_v2_lean_history_on():
-    """「要不要接」判定调用瘦身：user 块只带最近 N 条历史＋历史说明＋【现在】，
-    场景卡与更早的历史不再带上；主调用不变。默认关。"""
-    return _cfg_flag("gate_v2_lean_history", False, None)
+    """「要不要接」判定调用瘦身：2026-12-02 起固定关（用户定）；旧键不再读。"""
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -8691,6 +8685,25 @@ def _img_end(daemon, msg, _t0):
         out("AGENT_IMG_END_FAIL %r" % _ie)
 
 
+# 识图失败降级文本链前的更正注（主路径与互聊试探共用，见 _vision_fail_note；
+# 常量单列是为了测试可逐字节钉住）
+_VISION_FAIL_NOTE_TAIL = (
+    "\n\n（系统注·重要更正：上文提到的图片其实没有传到你这边"
+    "——图片加载失败了，你确实看不到任何图。不要假装看过图、"
+    "不要描述或猜测图的内容；如实告诉对方图片没加载出来，"
+    "请 TA 重新发一次。）")
+
+
+def _vision_fail_note(messages):
+    """降级纯文本链前纠正「图已附/图就在下方」类提示（主路径与互聊试探共用）。"""
+    try:
+        _uc = messages[1].get("content")
+        if isinstance(_uc, str):
+            messages[1]["content"] = _uc + _VISION_FAIL_NOTE_TAIL
+    except Exception:
+        pass
+
+
 def _process_impl(daemon, msg):
     t0 = time.time()
     owner = is_owner(msg)
@@ -8923,11 +8936,33 @@ def _process_impl(daemon, msg):
                    msg.get("sender_id"), _q_mins, _q_notice))
             return
         messages, active_p = build_messages(daemon, msg, ctx_k=32)
-        try:
-            reply = str(call_glm_with_fallback(
-                messages, "", route="reply")[1] or "").strip()
-        except Exception:
-            reply = ""    # 生成失败＝没发出试探，下面走 NOSND
+        reply = ""
+        if vision_enabled() and msg.get("image_urls") and not msg.get("_vcap"):
+            if "_fwd_record" not in msg:
+                msg["_fwd_record"] = _is_fwd_record_text(msg.get("text"))
+            msg["_img_looked"] = 1
+            out("AGENT_VISION_GO msg_id=%s chat=%s/%s trigger=%s imgs=%d record=%d"
+                % (msg["id"], msg["chat_type"], msg["chat_id"],
+                   msg.get("trigger_reason") or "-",
+                   len(msg.get("image_urls") or []),
+                   1 if msg.get("_fwd_record") else 0))
+            try:
+                _vmodel, _vreply = call_vision(
+                    messages, msg["image_urls"], daemon=daemon,
+                    record=bool(msg.get("_fwd_record")))
+                reply = str(_vreply or "").strip()
+            except _VisionNothing:
+                reply = ""
+            except Exception as e:
+                out("AGENT_VISION_FALLBACK %r" % e)
+                _vision_fail_note(messages)
+                reply = ""
+        if not reply:
+            try:
+                reply = str(call_glm_with_fallback(
+                    messages, "", route="reply")[1] or "").strip()
+            except Exception:
+                reply = ""    # 生成失败＝没发出试探，下面走 NOSND
         _probe_text = ""
         if reply and "[SKIP]" not in reply.upper():
             # 和普通回复一样过 parse_reply：剥掉记忆/表情等控制标记再发送
@@ -9216,16 +9251,7 @@ def _process_impl(daemon, msg):
             # 下方——于是老实回答"没看到图/图挂了"，用户看着明晃晃的图觉得
             # 机器人瞎（2026-11-17 用户实测截图："继续""重试"连发被回没图）。
             # 改为如实告知图传输失败 + 引导重发，观感从"装瞎"变"网络问题"。
-            try:
-                _uc = messages[1].get("content")
-                if isinstance(_uc, str):
-                    messages[1]["content"] = _uc + (
-                        "\n\n（系统注·重要更正：上文提到的图片其实没有传到你这边"
-                        "——图片加载失败了，你确实看不到任何图。不要假装看过图、"
-                        "不要描述或猜测图的内容；如实告诉对方图片没加载出来，"
-                        "请 TA 重新发一次。）")
-            except Exception:
-                pass
+            _vision_fail_note(messages)
     # A：裸@带图且图看不了 → 表情回应（戳一戳式）。此前落文本链，模型
     # 对着「已并进本条（见下方图片）」的提示说"图我这边没显示出来"——
     # 图挂了就别硬回，表情回应最像真人（用户实测连着两次都这么说）。
@@ -10051,28 +10077,21 @@ class AdminServer(ThreadingHTTPServer):
 
 
 def _pause_skip_backlog_on():
-    """pause_skip_backlog（reply_config，管理台维护）：恢复后不回暂停期间的
-    消息。用户定：默认开——缺键、null、其它类型一律 True，只有布尔 False
-    才算关（读不到配置文件也按默认开）。"""
-    v = _reply_cfg().get("pause_skip_backlog")
-    if isinstance(v, bool):
-        return v
+    """2026-12-02 起固定开（用户定）；旧键不再读。"""
     return True
 
 
 def _pause_backlog_skip(daemon):
-    """清掉暂停期间已触发的消息（pause_skip_backlog，2026-11-27 用户定，
-    默认开）。由收件循环在「暂停 → 恢复」的那一刻调用（_PAUSED_SEEN 翻正
-    之后、拉取之前，收件循环自己的线程里）；不要从管理接口线程调用——
-    「是否暂停」的真正来源是配置文件，收件循环自己就会发现恢复，两边会
-    抢跑，且主人用聊天指令恢复时该指令正在处理中（_DISPATCH_BUSY>0），
-    清理会每次被当成「有在途」跳过。
-    开关关着 → 什么都不做；并行模式下还有暂停前的在途任务（_INFLIGHT
-    非空）→ 不清理，只记一行日志说明跳过（_DISPATCH_BUSY 的判断保留作
-    防御，在本调用位置恒为 0）；否则循环拉收件箱、按本批最大编号 ack
-    （水位语义，不超过它的全部弹出），最后打 AGENT_PAUSE_BACKLOG_SKIP
-    n=<条数>。任何一步出错只记 AGENT_PAUSE_BACKLOG_ERR、不外抛——收件
-    循环必须照常跑下去。
+    """清掉暂停期间已触发的消息（2026-12-02 起固定开，用户定）。由收件循环
+    在「暂停 → 恢复」的那一刻调用（_PAUSED_SEEN 翻正之后、拉取之前，收件循环
+    自己的线程里）；不要从管理接口线程调用——「是否暂停」的真正来源是配置
+    文件，收件循环自己就会发现恢复，两边会抢跑，且主人用聊天指令恢复时该指令
+    正在处理中（_DISPATCH_BUSY>0），清理会每次被当成「有在途」跳过。
+    并行模式下还有暂停前的在途任务（_INFLIGHT 非空）→ 不清理，只记一行日志
+    说明跳过（_DISPATCH_BUSY 的判断保留作防御，在本调用位置恒为 0）；否则
+    循环拉收件箱、按本批最大编号 ack（水位语义，不超过它的全部弹出），最后打
+    AGENT_PAUSE_BACKLOG_SKIP n=<条数>。任何一步出错只记
+    AGENT_PAUSE_BACKLOG_ERR、不外抛——收件循环必须照常跑下去。
     （本函数与 _pause_skip_backlog_on 放在 AdminHandler 类之后：静态调用点
     归类按「类前最后一个顶层 def」归属类体内的调用，别把这两个挪到类
     前面去。）"""
@@ -11494,7 +11513,7 @@ def _inbox_loop(daemon, idle_sleep):
     """收件线程（驻主线程）：reload → 暂停判定 → [恢复那一刻清积压] →
     拉收件箱 → 派发。暂停/定时暂停时不拉不堆（内存里不积消息），30 秒查
     一次；每轮 idle_sleep。
-    「恢复后不回暂停期间的消息」（pause_skip_backlog，默认开）由本循环自己
+    「恢复后不回暂停期间的消息」（2026-12-02 起固定开，用户定）由本循环自己
     在暂停 → 恢复的那一刻做（_PAUSED_SEEN 置位过、本轮已不暂停 → 先清后拉）：
     不能放管理接口线程——「是否暂停」的真正来源是配置文件，界面写完文件后
     收件循环可能先发现恢复并开始处理积压，两边抢跑；主人用聊天指令「恢复」
