@@ -10,6 +10,10 @@
   5 源文件缺失 → missing 计数、其余照常；
   6 目标池原有条目与文件一个不少（合并不删不覆盖）；
   7 界面：页面源码里有「同步当前表情库到」下拉与按钮（字符串断言）。
+  9 人设库同步（2026-12-03）：没建过的人设库当目标 → 自动建（9a/9b 幂等）；
+    源库为空或文件全缺失 → 不落空壳库、stickers.json 不变（9c/9d）；
+    未知目标仍 400 且文案「目标库不存在」（9e）；下拉 pools 与同步端同源
+    （9f）；loadStickerPool 函数体内刷新 _stPoolCount（9g）。
 
 隔离方式：import 被测模块前把 QQBOT_DATA_DIR 指到 tempfile.mkdtemp()；服务端
 处理器用 UiHandler.__new__ 直调（不起服务）；跑完删临时目录。
@@ -19,6 +23,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import shutil
 import sys
 import tempfile
@@ -89,6 +94,22 @@ def setup_ab():
             {"id": 1, "file": DST_POOL + "/b1.png", "pool": DST_POOL,
              "tags": ["原有"], "desc": "原有的一张", "uses": 9, "added": 100}]}}
     )
+
+
+def write_personas():
+    """人设清单（隔离目录里补 personas/collection.json）：下划线键不算人设库。"""
+    (DATA_DIR / "personas").mkdir(parents=True, exist_ok=True)
+    (DATA_DIR / "personas" / "collection.json").write_text(
+        json.dumps({"_x": {}, "人设丙": {}, "人设丁": {}},
+                   ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def fresh_iso():
+    """干净的隔离数据：清掉 stickers.json / stickers 目录，重建人设清单与源库。"""
+    shutil.rmtree(DATA_DIR / "stickers", ignore_errors=True)
+    (DATA_DIR / "stickers.json").unlink(missing_ok=True)
+    write_personas()
+    setup_ab()
 
 
 def ui_call(method, path, bodyq=None):
@@ -234,6 +255,76 @@ def main():
     chk("8b 12 个标签原样照抄",
         new_item is not None and new_item.get("tags") == many_tags,
         (new_item or {}).get("tags"))
+
+    # ---- 9 人设库同步（下拉与同步端同源；空复制不落空壳库）----
+    fresh_iso()
+    code, b = sync(SRC_POOL, "人设丙")
+    d = read_stickers()
+    dst = d.get("人设丙", {})
+    items = dst.get("items", [])
+    chk("9a 没建过的人设库当目标 → 200、自动建、copied 3、next_id=4、3 条",
+        code == 200 and b.get("ok") is True and b.get("copied") == 3
+        and isinstance(dst, dict) and dst.get("next_id") == 4
+        and len(items) == 3, (code, b))
+    chk("9a2 新条目 id 1/2/3、file 落「人设丙/」且磁盘存在、pool=人设丙",
+        sorted(it.get("id") for it in items) == [1, 2, 3]
+        and all(str(it.get("file", "")).startswith("人设丙/")
+                and (DATA_DIR / "stickers" / str(it.get("file"))).is_file()
+                and it.get("pool") == "人设丙" for it in items),
+        [(it.get("id"), it.get("file"), it.get("pool")) for it in items])
+    by_desc9 = {str(it.get("desc", "")): it for it in items}
+    chk("9a3 desc/tags 照抄、uses=0",
+        by_desc9.get("第一张", {}).get("tags") == ["开心"]
+        and by_desc9.get("第二张", {}).get("tags") == ["生气"]
+        and all(it.get("uses") == 0 for it in items), list(items))
+
+    code, b = sync(SRC_POOL, "人设丙")
+    chk("9b 再同步一次 → copied 0 / skipped 3、目标仍 3 条（幂等）",
+        code == 200 and b.get("copied") == 0 and b.get("skipped") == 3
+        and len(read_stickers().get("人设丙", {}).get("items", [])) == 3, (code, b))
+
+    fresh_iso()
+    d0 = read_stickers()
+    d0[SRC_POOL]["items"] = []
+    write_stickers(d0)
+    before_bytes = (DATA_DIR / "stickers.json").read_bytes()
+    code, b = sync(SRC_POOL, "人设丁")
+    chk("9c 源库空 → copied 0、目标人设库不落空壳、stickers.json 逐字节不变",
+        code == 200 and b.get("copied") == 0
+        and "人设丁" not in read_stickers()
+        and not (DATA_DIR / "stickers" / "人设丁").exists()
+        and (DATA_DIR / "stickers.json").read_bytes() == before_bytes, (code, b))
+
+    fresh_iso()
+    for i in (1, 2, 3):
+        os.remove(DATA_DIR / "stickers" / SRC_POOL / ("s%d.png" % i))
+    code, b = sync(SRC_POOL, "人设丙")
+    chk("9d 源文件全缺失 → copied 0 / missing 3、目标人设库不落空壳",
+        code == 200 and b.get("copied") == 0 and b.get("missing") == 3
+        and "人设丙" not in read_stickers()
+        and not (DATA_DIR / "stickers" / "人设丙").exists(), (code, b))
+
+    r9e = sync(SRC_POOL, "不存在的库")
+    chk("9e 目标非池/非人设/非_global → 400 且 error=「目标库不存在」",
+        r9e[0] == 400 and r9e[1].get("error") == "目标库不存在", r9e)
+
+    pools9 = ui_call("do_GET", "/api/stickers")[0][1].get("pools", [])
+    results9 = []
+    for p in pools9:
+        if p.get("fav"):
+            continue
+        fresh_iso()
+        code, b = sync(SRC_POOL, p["id"])
+        results9.append((p["id"], code, b.get("copied")))
+    chk("9f 下拉 pools（收藏库除外）逐个当目标同步端都接受",
+        results9 and all(code == 200 and n == 3 for _pid, code, n in results9),
+        results9)
+
+    page9 = SRC_UI.read_text(encoding="utf-8")
+    m9 = re.search(r"function loadStickerPool\(pool\)\{.*?\}", page9, re.S)
+    chk("9g loadStickerPool 函数体内刷新 _stPoolCount",
+        m9 is not None and "_stPoolCount=" in m9.group(0),
+        m9.group(0)[:150] if m9 else "function not found")
 
     shutil.rmtree(_TMP, ignore_errors=True)
     print()

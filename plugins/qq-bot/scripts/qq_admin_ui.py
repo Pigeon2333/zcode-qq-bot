@@ -5195,6 +5195,7 @@ function stickerRows(items,pool){
   <button class="act ghost danger" style="margin:0" onclick="delSticker(${s.id},'${esc(pool)}')">删除</button></td></tr>`).join('');
 }
 async function loadStickerPool(pool){const r=await api('/api/stickers?pool='+encodeURIComponent(pool));
+ _stPoolCount=(r.items||[]).length;
  document.querySelector('#view table').innerHTML='<tr><th>预览</th><th>ID</th><th>备注</th><th>标签</th><th>使用</th><th>操作</th></tr>'+(stickerRows(r.items||[],pool)||'<tr><td colspan=6 class="k">库为空</td></tr>');}
 async function uploadStickers(){
  const files=$('#stfile').files;if(!files.length){toast('请先选择图片',false);return}
@@ -5578,6 +5579,16 @@ def _sticker_pool_next_id(data, pool):
     return 1
 
 
+def _sticker_persona_pool_names():
+    """人设库清单：personas/collection.json 顶层键里不以下划线开头的。
+    表情包页的下拉与同步端的目标校验都只从这里来（两处同源，才不会再出现
+    「下拉里有、后台不认」）。"""
+    personas = load_json_const(PERSONA_COLLECTION_PATH, {})
+    if not isinstance(personas, dict):
+        return []
+    return [str(n) for n in personas.keys() if not str(n).startswith("_")]
+
+
 def _sniff_image_ext(raw):
     """按魔数识别图片扩展名（QQ 表情 URL 无扩展名）。"""
     if raw[:6] in (b"GIF87a", b"GIF89a"):
@@ -5781,9 +5792,13 @@ def stickers_sync_pools(src_pool, dst_pool):
     """把源库的表情复制到目标库（2026-12-02 用户裁决：同步=合并——已有的
     跳过，不删不覆盖）。返回 (copied, skipped, missing)；参数不合法抛
     ValueError（端点转 400）。
-    - 校验：from/to 都必须是 stickers.json 顶层的池；to 允许是不存在或为空的
-      "_global"（自动建）；"_settings" 不是池；from == to 拒绝；池名沿用
-      upload 的同一把尺（_sticker_pool_ok）。
+    - 校验：from 必须是 stickers.json 顶层的池；to 是 stickers.json 顶层的池、
+      "_global"（不存在或为空时自动建，立刻落条目）、或人设库名（
+      personas/collection.json 顶层键，与下拉同源 _sticker_persona_pool_names；
+      没条目时按 upload 同结构自动建，但只在真的复制了至少一张才落条目——
+      源库为空或文件全缺失时不留空壳库）；其它未知名字仍抛「目标库不存在」。
+      "_settings" 不是池；from == to 拒绝；池名沿用 upload 的同一把尺
+      （_sticker_pool_ok）。
     - 去重：目标池里已有「文件内容 sha256 相同」的条目 → skipped。
     - 复制：新文件落在目标池自己的落盘规则上（_global 在根目录、其余在
       <池名>/ 子目录；文件名照 upload 用 st_<uuid>，收藏池照 sync-qq 用
@@ -5809,13 +5824,19 @@ def stickers_sync_pools(src_pool, dst_pool):
     if not isinstance(data.get(src_pool), dict) and not src_items:
         raise ValueError("源库不存在")
     dst_entry = data.get(dst_pool)
+    persona_auto = False
     if dst_pool != "_global" and not isinstance(dst_entry, dict):
-        raise ValueError("目标库不存在")
+        if dst_pool in _sticker_persona_pool_names():
+            # 没建过的人设库：按 upload 同结构自动建；空复制不落盘（见函数尾）
+            persona_auto = True
+        else:
+            raise ValueError("目标库不存在")
     if not isinstance(dst_entry, dict):
         # 不存在或为空的 _global（含旧扁平结构）：自动建，旧 items 原样保留
         dst_entry = {"next_id": _sticker_pool_next_id(data, dst_pool),
                      "items": _sticker_pool_items(data, dst_pool)}
-        data[dst_pool] = dst_entry
+        if not persona_auto:
+            data[dst_pool] = dst_entry
     root = pathlib.Path(STICKERS_ROOT)
 
     def _pool_file(it):
@@ -5880,6 +5901,12 @@ def stickers_sync_pools(src_pool, dst_pool):
             "uses": 0, "added": int(time.time())})
         dst_hashes.add(digest)
         copied += 1
+    if persona_auto:
+        if not copied:
+            # 空复制（源库为空 / 文件全缺失）：不把空壳人设库写进
+            # stickers.json——上面没动过 data，这里直接返回即逐字节不变
+            return copied, skipped, missing
+        data[dst_pool] = dst_entry
     write_const(STICKERS_PATH, json.dumps(data, ensure_ascii=False, indent=2))
     return copied, skipped, missing
 
@@ -6547,11 +6574,8 @@ class UiHandler(BaseHTTPRequestHandler):
             fav_present = bool(fav_pool) and isinstance(data.get(fav_pool), dict) \
                 and data[fav_pool].get("items")
             pools = [{"id": "_global", "label": "通用库"}]
-            personas = load_json_const(PERSONA_COLLECTION_PATH, {})
-            if isinstance(personas, dict):
-                for n in personas.keys():
-                    if not str(n).startswith("_"):
-                        pools.append({"id": str(n), "label": "%s（人设库）" % n})
+            for n in _sticker_persona_pool_names():
+                pools.append({"id": n, "label": "%s（人设库）" % n})
             if fav_present:
                 pools.append({"id": fav_pool,
                               "label": "%s的收藏表情（QQ收藏）" % bot_qq, "fav": True})
