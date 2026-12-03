@@ -517,7 +517,7 @@ class DaemonClient:
         self.port = int(port)
         self.token = token
 
-    def _request(self, method, path, body=None, timeout=15):
+    def _request(self, method, path, body=None, timeout=15, want_status=False):
         if not path.startswith("/") or ".." in path:
             raise ValueError("bad ctl path")
         headers = {"Accept": "application/json"}
@@ -531,7 +531,8 @@ class DaemonClient:
         try:
             conn.request(method, path, body=payload, headers=headers)
             resp = conn.getresponse()
-            return json.loads(resp.read().decode("utf-8"))
+            data = json.loads(resp.read().decode("utf-8"))
+            return (resp.status, data) if want_status else data
         finally:
             conn.close()
 
@@ -626,6 +627,21 @@ class DaemonClient:
             return bool(r.get("ok")), str(r.get("detail") or "")
         except Exception as e:
             return False, "表情回应失败（需要 0.5.14+ 应用）：%s" % e
+
+    def wait_follow(self, chat_type, chat_id, sender_id, anchor, timeout=15):
+        """登记「等到了就接上后续内容」（POST /wait-follow，daemon 0.5.26+）：
+        anchor 是被等的那句原话（裁剪过的条目）。daemon 会回头找这个人已发的
+        后续，没找到才布防等将来的。返回解析后的 JSON；HTTP 非 200 抛
+        RuntimeError（调用方只记日志，不影响 WAIT 路径本身）。"""
+        st, r = self._request("POST", "/wait-follow", body={
+            "chat_type": chat_type,
+            "chat_id": chat_id,
+            "sender_id": sender_id,
+            "anchor": anchor,
+        }, timeout=timeout, want_status=True)
+        if st != 200:
+            raise RuntimeError("wait-follow HTTP %s：%r" % (st, r))
+        return r
 
     def send(self, chat_type, chat_id, texts, reply_message_id=None):
         if isinstance(texts, str):
@@ -1526,6 +1542,13 @@ def wait_gate_enabled():
     """等说完协议开关（reply_config.wait_gate_enabled，默认开启）。"""
     cfg = load_json_const(REPLY_CONFIG_PATH, {})
     return cfg.get("wait_gate_enabled", True)
+
+
+def wait_follow_on():
+    """等到了就接上后续内容开关（reply_config.wait_follow_enabled）。
+    缺键/坏值＝开，只有明确的 False 才算关（daemon 侧同一口径）。"""
+    return load_json_const(REPLY_CONFIG_PATH, {}).get(
+        "wait_follow_enabled", True) is not False
 
 
 def lean_ctx_on():
@@ -3767,7 +3790,9 @@ def _build_messages_impl(daemon, msg, ctx_k=32, v2=False):
             _EVOLVE_INJECTED[str(msg.get("id") or "")] = {
                 "persona": active_name, "mids": _ev_mids, "ts": time.time()}
     skip_block = ""
-    if msg.get("trigger_reason") == "chat_random":
+    if msg.get("trigger_reason") in ("chat_random", "wait_follow"):
+        # wait_follow（等到了就接上后续内容）也是旁观触发：没@我、没回我，
+        # 防插嘴判定照走（2026-12-03 与 chat_random 同等待遇）
         anti = chat_anti_interrupt_enabled()
         if anti or chat_interesting_enabled():
             if anti:
@@ -5169,6 +5194,86 @@ def _parse_proactive_json(text):
             " ".join(str(obj.get("anchor") or "").split())[:60])
 
 
+# 主动「接话」先看图（2026-12-03，设计 B）：由头带图时再调一次视觉，把接话
+# 改好。跟随「看图模式」开关，不加独立设置。
+_PROACTIVE_IMG_WINDOW = 1800   # 只认最近 30 分钟内发的图
+
+_PROACTIVE_LOOK_TASK = (
+    "## 本次任务（把一句接话改好）\n"
+    "你刚才判断此刻可以接话，由头是：%s；你写的初稿是：%s。\n"
+    "对方发的图就在下方。先看图，再结合图和最近的对话把这句接话改好："
+    "仍然通常一条、二十来个字，不出现任何标记、括号动作或说明文字，"
+    "不要描述画面。只输出改好的那句接话本身，不要 JSON。")
+
+_PROACTIVE_LOOK_TASK_FALLBACK = (
+    "\n\n（补充任务·覆盖前文所有关于输出格式的说明：你刚才判断此刻可以接话，"
+    "由头是：%s；你写的初稿是：%s。对方发的图就在下方。先看图，再结合图和"
+    "最近的对话把这句接话改好：仍然通常一条、二十来个字，不出现任何标记、"
+    "括号动作或说明文字，不要描述画面。只输出改好的那句接话本身，"
+    "不要 JSON、不要代码块。）")
+
+
+def _proactive_look_clean(text):
+    """清洗看图改写的输出：剥 think 块（与 _parse_proactive_json 同一正则）、
+    剥 ``` 围栏、剥两端的引号、空白压成一个空格、截 120 字。"""
+    t = re.sub(r"(?is)<\s*think(?:ing)?\s*>.*?<\s*/\s*think(?:ing)?\s*>",
+               "", str(text or "")).strip()
+    if t.startswith("```"):
+        t = re.sub(r"^```[a-zA-Z]*\s*", "", t)
+        t = re.sub(r"\s*```$", "", t)
+    t = t.strip().strip("「」“”\"'").strip()
+    return " ".join(t.split())[:120]
+
+
+def _proactive_look_images(daemon, chat_type, chat_id, msgs, anchor, drafts):
+    """主动「接话」先看图：判定说发之后，取该会话最近 30 分钟内最新一条
+    非机器人、带图、不是转发记录占位的消息（≤2 张），用 call_vision 再调
+    一次「结合图把这句接话改好」，用输出替换初稿。没图/看图模式关/调用失败
+    /输出空或含跳过标记 → 原样返回 drafts（行为同现在）。任何异常都不外抛
+    （主动消息不能因这步挂掉）。"""
+    try:
+        if not vision_enabled():
+            return drafts
+        hist = daemon.history(chat_type, chat_id, limit=40) or []
+        now = time.time()
+        rec = None
+        for h in reversed(hist):     # 从新到旧（history 按时间正序返回）
+            ts = float(h.get("ts") or 0)
+            if ts < now - _PROACTIVE_IMG_WINDOW:
+                break                # 越界即停（历史按时间追加）
+            if h.get("is_bot") or _is_fwd_record_text(h.get("text")):
+                continue
+            if not (h.get("image_urls") or []):
+                continue
+            rec = h
+            break
+        urls = [str(u) for u in ((rec or {}).get("image_urls") or []) if u][:2]
+        if not urls:
+            return drafts
+        sys0 = str(msgs[0]["content"])
+        head, sep, _tail = sys0.partition("## 本次任务")
+        _args = (str(anchor or "").strip(),
+                 " / ".join(str(d) for d in (drafts or [])))
+        if sep:
+            sys_new = head + _PROACTIVE_LOOK_TASK % _args
+        else:
+            # 退一步：找不到分隔就整份 system 并在上面追加同义的覆盖说明
+            sys_new = sys0 + _PROACTIVE_LOOK_TASK_FALLBACK % _args
+        vm = [{"role": "system", "content": sys_new},
+              {"role": "user", "content": msgs[1]["content"]}]
+        _m, text = call_vision(vm, urls, daemon=daemon, record=False)
+        cleaned = _proactive_look_clean(text)
+        _up = cleaned.upper().replace(" ", "")
+        if not cleaned or "[SKIP]" in _up or "[跳过]" in cleaned \
+                or "[WAIT]" in _up:
+            return drafts
+        out("AGENT_PROACTIVE_VISION imgs=%d model=%s" % (len(urls), _m))
+        return [cleaned]
+    except Exception as e:
+        out("AGENT_PROACTIVE_VISION_FAIL %r" % e)
+        return drafts
+
+
 def _proactive_pick(cfg, kind, pool, now, daemon=None):
     """某一类（groups/private）的主动判定：开关/间隔/时段/概率通过则返回目标。
     群目标支持分群覆盖（group_reply_modes 的 proactive_probability/
@@ -5313,6 +5418,10 @@ def _proactive_tick(daemon):
                 return
             out("AGENT_PROACTIVE_REASON chat=%s/%s kind=%s anchor=%.40s"
                 % (chat_type, chat_id, _kind, _anchor))
+            # 主动「接话」先看图（2026-12-03，设计 B）：由头带图时再调一次
+            # 视觉把接话改好；没图/看图关/失败时原样返回初稿（零变化）
+            texts = _proactive_look_images(daemon, chat_type, chat_id,
+                                           msgs, _anchor, texts)
         else:
             msgs, active = _proactive_compose(daemon, chat_type, chat_id)
             _model, reply = call_glm_with_fallback(msgs, "", route="reply")
@@ -8531,9 +8640,31 @@ JSON_RULE_TAIL = ('示例：{"want": 2, "say": ["哈哈这也太离谱了"], "em
 def _len_cap_for(msg):
     """这次回复的长度上限（字）。闲聊类触发按设置页「闲聊回复长度上限」（0=不限）；
     直接@和回复引用不受限——和改造前同一个口径。"""
-    if msg.get("trigger_reason") not in ("chat_random", "burst", "peer_talk"):
+    if msg.get("trigger_reason") not in ("chat_random", "burst", "peer_talk",
+                                         "wait_follow"):
         return 0
     return chat_max_len()
+
+
+def _wait_follow_anchor(msg):
+    """从触发条目裁剪出 daemon /wait-follow 要的原话条目（2026-12-03）：
+    只放能进 JSON 的类型（str/int/float/bool/list），text 截 300 字、
+    image_urls 最多 6 个；没有的键不传。"""
+    a = {}
+    for k in ("id", "ts", "message_id", "chat_type", "chat_id", "chat_name",
+              "sender_id", "sender_name", "text", "image_urls",
+              "trigger_reason", "at_me", "at_users", "face_count"):
+        v = msg.get(k)
+        if v is None:
+            continue
+        if not isinstance(v, (str, int, float, bool, list)):
+            continue
+        if k == "text":
+            v = str(v)[:300]
+        elif k == "image_urls":
+            v = [str(u) for u in (v or [])][:6]
+        a[k] = v
+    return a
 
 
 def _plain_len(reply):
@@ -9337,7 +9468,8 @@ def _process_impl(daemon, msg):
     # all_prob 档的带图消息跳过 gate：看不看图交给后面的概率骰子
     # （转发记录按纯文字处理，不跳）
     _vmode = vision_mode() if vision_enabled() else ""
-    if msg.get("trigger_reason") == "chat_random" and chat_anti_interrupt_enabled() \
+    if msg.get("trigger_reason") in ("chat_random", "wait_follow") \
+            and chat_anti_interrupt_enabled() \
             and lean_ctx_on() and not reply_v2_on() \
             and not (_vmode == "all_prob" and msg.get("image_urls")
                      and not msg.get("_fwd_record")):
@@ -9418,7 +9550,8 @@ def _process_impl(daemon, msg):
     # 和旧闸门同一个前提：「精简上下文」开着才先判定——关着精简上下文等于
     # 用户要的是「不计 token、追求表现」，那就一次调用直接决定
     _gate_note = ""
-    if reply_v2_on() and msg.get("trigger_reason") == "chat_random" \
+    if reply_v2_on() and msg.get("trigger_reason") in ("chat_random",
+                                                       "wait_follow") \
             and chat_anti_interrupt_enabled() and lean_ctx_on() \
             and not (_vmode == "all_prob" and msg.get("image_urls")
                      and not msg.get("_fwd_record") and not msg.get("_vcap")):
@@ -9933,7 +10066,7 @@ def _process_impl(daemon, msg):
     # 字数要求），评测里超 60 字的回复已从约 20% 降到 5%~9%；而且压缩重试
     # 是按文本协议追加一条 user 指令，和结构化输出对不上。
     _cml = chat_max_len()
-    if not reply_v2_on() and _cml and msg.get("trigger_reason") in ("chat_random", "burst", "peer_talk") \
+    if not reply_v2_on() and _cml and msg.get("trigger_reason") in ("chat_random", "burst", "peer_talk", "wait_follow") \
             and len(re.sub(r"\[\w+:?[^\]]*\]", "", reply).strip()) > _cml:
         try:
             _m2, _r2 = call_glm_with_fallback(messages + [
@@ -9954,6 +10087,21 @@ def _process_impl(daemon, msg):
         msg["_img_out"] = "wait"   # Z-25：AGENT_IMG_END 的 outcome
         out("AGENT_WAIT msg_id=%s chat=%s/%s (对方话没说完，先等)"
             % (msg["id"], msg["chat_type"], msg["chat_id"]))
+        # 等到了就接上后续内容（2026-12-03）：开关开＋群聊＋闲聊类触发
+        # （闲聊抽中/关键词/连发/群友对话）时，把原话登记给 daemon——TA 这句
+        # 之后已发的、或接下来窗口里发的内容会与原话合成一条按正常流程回复。
+        # 登记失败只记日志，绝不影响 WAIT 路径本身。
+        try:
+            if wait_follow_on() and msg.get("chat_type") == "group" \
+                    and msg.get("trigger_reason") in ("chat_random", "keyword",
+                                                      "burst", "peer_talk"):
+                _wf_r = daemon.wait_follow(
+                    msg.get("chat_type"), msg.get("chat_id"),
+                    msg.get("sender_id"), _wait_follow_anchor(msg))
+                out("AGENT_WAIT_FOLLOW msg_id=%s picked=%s"
+                    % (msg["id"], _wf_r.get("picked")))
+        except Exception as _wfe:
+            out("AGENT_WAIT_FOLLOW_FAIL msg_id=%s %r" % (msg["id"], _wfe))
         return
     # 连贯性守卫：thinking 档/小预算模型偶尔输出「配音稿说明」式乱码
     # （"这段文字是根据您提供的描述编写的，并非真实的音频转录"）或短语

@@ -157,6 +157,8 @@ def load_reply_config_file():
               "econ_days", "econ_workdays_only", "econ_mode_override",
               "wait_gate_enabled", "burst_merge_enabled", "botloop_guard_enabled",
               "botloop_quiet_mode",
+              "wait_follow_enabled",
+              "text_img_merge_enabled",
               "vision_enabled", "vision_mode",
               "risk_limit_image_fetch",
               "risk_limit_image_fetch_per_min",
@@ -166,8 +168,11 @@ def load_reply_config_file():
             cfg[k] = data[k]
     # 悄悄降温时长（WP-02）：daemon 闸门要读的键，坏值按默认
     # （反复撞线轮数/时间窗 2026-12-02 起固定为 3/30，不再读配置）
-    for _bk, _lo, _hi in (("botloop_quiet_minutes", 1, 120),):
-        _dv = {"botloop_quiet_minutes": 15}[_bk]
+    # 等到了就接上后续内容（2026-12-03）：等待窗口秒数，坏值按默认
+    for _bk, _lo, _hi in (("botloop_quiet_minutes", 1, 120),
+                          ("wait_follow_window_sec", 10, 600)):
+        _dv = {"botloop_quiet_minutes": 15,
+               "wait_follow_window_sec": 60}[_bk]
         try:
             cfg[_bk] = max(_lo, min(_hi, int(data.get(_bk, _dv))))
         except (TypeError, ValueError):
@@ -864,6 +869,11 @@ class Daemon:
         # 裸@补内容：会话+发送者 → {"ts","cancel"}（只@没写正文的等待项；
         # 3s 内 TA 补发的正文/图并入裸@，带正文的@补发则取消裸@防双回）
         self._at_pending = {}
+        # 等到了就接上后续内容（2026-12-03）：会话+发送者 →
+        # {"until": 到期时间戳, "sender_id", "anchor": 裁剪过的原话条目}
+        # ——agent 判「对方话没说完」时布防；TA 接下来 reason="" 的群消息
+        # 并进原话改判 wait_follow（一次性）；过期项在下次布防时顺手清
+        self._wait_follow = {}
         self._img_fetch_window = {"m": []}   # 图片获取限频：分钟窗口时间戳
         self._img_fetch_day = {"d": "", "n": 0}   # 图片获取限频：当日计数
         self._last_chat_ts = {}   # chat_id → 上次闲聊插话 ts（全局单值时
@@ -1182,6 +1192,64 @@ class Daemon:
         if info.pop("_fwd_merge_hold", False) and \
                 reason not in ("at", "reply_to_bot"):
             triggered, reason = False, "img_fwd_merged"
+        # 等到了就接上后续内容（2026-12-03）：此前 agent 判「对方话没说完」
+        # 时为这个人布过防——TA 这条没被任何原因拦下的群消息（reason==""）
+        # 把原话并进来、改判 wait_follow 走正常回复（不再过接话概率）。
+        # 布防一次性（合并即撤）；安静/@别人/回复别人/群友对话中/连发中等
+        # reason 非空的一律不覆盖、布防保留；私聊、别的发送者、别的群不受影响。
+        # 本条是转发记录（就地展平 / 只带卡片 / 补拉后文字带前缀）或语音时不
+        # 并（R1）：记录文字是记录内部行、image_urls 是记录内部的图，并进
+        # 合成条目映射会错（同下方邻近图并入的两处既有豁免）；布防保留，
+        # 让它按原路径走。
+        _wf_hist_text = None
+        if not triggered and reason == "" and chat_type == "group" \
+                and not info.get("record") and not info.get("forward_ids") \
+                and not info.get("forward_inline") \
+                and not str(info.get("text") or "").startswith(_FWD_TEXT_PREFIX):
+            _wf_ck = "%s_%s_%s" % (chat_type, chat_id, user_id)
+            _wf_now = time.time()
+            with self.lock:
+                _wf = self._wait_follow.get(_wf_ck)
+                if _wf is None or \
+                        str(_wf.get("sender_id")) != str(user_id):
+                    _wf = None            # 别的发送者发的：不动 TA 的布防
+                elif _wf_now > float(_wf.get("until") or 0):
+                    # 已过期：顺手丢弃（死条目，下次布防时也会清）
+                    self._wait_follow.pop(_wf_ck, None)
+                    _wf = None
+                else:
+                    # 一次性消费在锁内完成（R2）：同一键并发到达只会有一条并上
+                    self._wait_follow.pop(_wf_ck, None)
+            if _wf is not None:
+                _wf_a = _wf.get("anchor") or {}
+                # 历史推合并前的原文字（R4）：原话本来就在历史里，把合并后的
+                # 长句再推一遍等于原话出现两遍；图用合并后的（item 自带）
+                _wf_hist_text = info.get("text") or (
+                    "[图片]" if info.get("image_urls")
+                    else ("[表情]" if info.get("face_count") else ""))
+                _wf_parts = []
+                if self._wf_line_has_text(_wf_a.get("text")):
+                    _wf_parts.append(str(_wf_a.get("text")))
+                if self._wf_line_has_text(info.get("text")):
+                    _wf_parts.append(str(info.get("text")))
+                if _wf_parts:
+                    info["text"] = "\n".join(_wf_parts)
+                _wf_urls = []
+                for _src in (_wf_a, info):
+                    for _u in (_src.get("image_urls") or []):
+                        if _u and _u not in _wf_urls:
+                            _wf_urls.append(_u)
+                if _wf_urls:
+                    info["image_urls"] = _wf_urls[:6]
+                if _wf_a.get("image_urls"):
+                    info["merged_nearby_image"] = True
+                info["wait_follow"] = True
+                info["wait_follow_parts"] = 1
+                triggered, reason = True, "wait_follow"
+                # 像 chat_random 一样记该群接话冷却（R3）：否则同一群紧接着
+                # 的消息还能再掷一次骰，出现双回
+                with self.lock:
+                    self._last_chat_ts[str(chat_id)] = time.time()
         # 裸@补内容（用户两连报：只@没写正文时机器人对着空气问"你发的是啥"，
         # 还被空文本占位符误导成"对方发了图"——真正想说的内容在 TA 刚发的
         # 前/后一条消息里）。裸@推迟 3s 入箱：届时取同发送者 120s 内最后一条
@@ -1335,6 +1403,11 @@ class Daemon:
                 # 「反复撞线 / 不配合升级」走悄悄降温+通知时的来源标记（WP-02）：
                 # agent 在 AGENT_BOTLOOP_QUIET 日志里记 source=repeat|uncooperative
                 item["botloop_quiet_src"] = info["botloop_quiet_src"]
+            if info.get("wait_follow"):
+                # 等到了就接上后续内容：原话并进本条后的标记（trigger_reason
+                # 已是 wait_follow；agent 按 chat_random 同等待遇处理）
+                item["wait_follow"] = True
+                item["wait_follow_parts"] = int(info.get("wait_follow_parts") or 1)
             if rt_fetch_id:
                 # 后台线程补查被引原文（get_msg）→ 补进 item 再入收件箱；
                 # 本地 NapCat 毫秒级，agent 轮询周期（1-2s）内几乎总能赶上。
@@ -1427,7 +1500,15 @@ class Daemon:
             self.stats["received"] += 1
             if triggered:
                 self.stats["triggered"] += 1
-            self._mem_push(item, ev.get("message_id"), is_bot=False)
+            self._mem_push(item, ev.get("message_id"), is_bot=False,
+                           text=_wf_hist_text)
+        if info.get("wait_follow"):
+            # 等到了就接上后续内容：本条已并入原话（布防已撤）。item 组装完
+            # 再打日志，id 用此刻的最终编号（延迟推送线程内仍可能因 acked_max
+            # 追平而重编号，与其它延迟入箱路径同一口径）
+            out("DAEMON_WAIT_FOLLOW_LIVE id=%s chat=%s/%s img=%d"
+                % (item["id"], chat_type, chat_id,
+                   len(item.get("image_urls") or [])))
         # 观察队列：全量消息（含未触发/非白名单群）供插件旁观学习
         # （on_observe 钩子的数据源；环形上限防内存膨胀，agent 按 seq 拉取）
         with self.lock:
@@ -1532,6 +1613,115 @@ class Daemon:
                    pt.replace("\n", " "), len(it["image_urls"])))
         self.inbox.append(it)
 
+    # ---------- 等到了就接上后续内容（wait_follow，2026-12-03） ----------
+
+    @staticmethod
+    def _wf_line_has_text(t):
+        """这段文字算「有话」：非空、不是三种占位行、不是转发记录展平行。
+        （判定后续记录有没有内容、以及拼接合成条目文字时共用。）"""
+        t = str(t or "")
+        return bool(t.strip()) and t not in ("[图片]", "[表情]", "[语音]") \
+            and not t.startswith(_FWD_TEXT_PREFIX)
+
+    def _wait_follow_emit(self, chat_type, chat_id, anchor, picked):
+        """回头找命中：把原话与各条后续记录合成一条直接入箱（不布防、
+        不写 mem_history——历史里本来就有那几条原消息）。"""
+        it = dict(anchor)
+        with self.lock:
+            # 收件箱按 id>acked_max 拉取：新 id 必须越过 acked_max 本身
+            # （照 _fwd_deferred_push 的重编号写法，否则本条被永久跳过）
+            self.seq = max(self.seq, self.acked_max) + 1
+            it["id"] = self.seq
+        last = picked[-1]
+        it["ts"] = last.get("ts")
+        it["message_id"] = str(last.get("message_id") or "")
+        # 文字：原话在前，各条后续按顺序用 \n 连（纯占位行不连）
+        parts = []
+        if self._wf_line_has_text(anchor.get("text")):
+            parts.append(str(anchor.get("text")))
+        for rec in picked:
+            if self._wf_line_has_text(rec.get("text")):
+                parts.append(str(rec.get("text")))
+        it["text"] = "\n".join(parts)
+        # 图：原话的图＋各条后续的图，去重，最多 6 个
+        urls = []
+        for src in [anchor] + picked:
+            for u in (src.get("image_urls") or []):
+                if u and u not in urls:
+                    urls.append(u)
+        it["image_urls"] = urls[:6]
+        if any(rec.get("image_urls") for rec in picked):
+            it["merged_nearby_image"] = True
+        it["triggered"] = True
+        it["trigger_reason"] = "wait_follow"
+        it["wait_follow"] = True
+        it["wait_follow_parts"] = len(picked)
+        it.pop("base_trigger", None)
+        it.pop("botloop_quiet_src", None)
+        with self.lock:
+            self.inbox.append(it)
+            self.stats["triggered"] += 1
+            # 像 chat_random 一样记该群接话冷却（R3）：合成条目已回复，
+            # 同一群紧接着的消息不该再掷一次骰（防双回）
+            self._last_chat_ts[str(chat_id)] = time.time()
+        out("DAEMON_WAIT_FOLLOW_BACK id=%s chat=%s/%s parts=%d img=%d"
+            % (it["id"], chat_type, chat_id, len(picked), len(it["image_urls"])))
+
+    def wait_follow_handle(self, chat_type, chat_id, sender_id, anchor):
+        """POST /wait-follow 的处理体（agent 判「对方话没说完」时登记原话）。
+        ① 回头找：内存历史里同一发送者、原话之后、窗口内、triggered 为假、
+        有内容的记录——找到就合成一条直接入箱，不布防；
+        ② 没找到才布防（同键覆盖），过期项顺手清掉。
+        开关关：什么都不做（回 on=false）。"""
+        rc = self._reply_config()
+        if rc.get("wait_follow_enabled", True) is False:
+            return {"ok": True, "on": False}
+        win = int(rc.get("wait_follow_window_sec", 60))
+        now = time.time()
+        anchor = anchor if isinstance(anchor, dict) else {}
+        ck = "%s_%s_%s" % (chat_type, chat_id, sender_id)
+        hk = "%s_%s" % (chat_type, chat_id)
+        anchor_ts = float(anchor.get("ts") or 0)
+        anchor_mid = str(anchor.get("message_id") or "")
+        with self.lock:
+            hist = list(self.mem_history.get(hk, []))
+        picked = []
+        for rec in hist:
+            ts = float(rec.get("ts") or 0)
+            if ts < anchor_ts:          # 原话之后（同秒也算）
+                continue
+            if now - ts > win:          # 窗口外
+                continue
+            if rec.get("is_bot") or \
+                    str(rec.get("sender_id") or "") != str(sender_id):
+                continue
+            if anchor_mid and str(rec.get("message_id") or "") == anchor_mid:
+                continue                # 原话自己
+            if str(rec.get("text") or "").startswith(_FWD_TEXT_PREFIX):
+                # 转发记录行整条不挑（R1）：image_urls 是记录内部的图，
+                # 当普通图并进合成条目映射会错（同 L1067-1080 两处既有豁免）
+                continue
+            if rec.get("triggered") is not False:
+                continue                # 缺这个键的旧记录一律不挑
+            if not (rec.get("image_urls")
+                    or self._wf_line_has_text(rec.get("text"))):
+                continue                # 没内容（空占位不算）
+            picked.append(rec)
+        if picked:
+            self._wait_follow_emit(chat_type, chat_id, anchor, picked)
+            return {"ok": True, "picked": len(picked)}
+        with self.lock:
+            # 过期项顺手清掉
+            for k in [k for k, v in self._wait_follow.items()
+                      if now > float(v.get("until") or 0)]:
+                self._wait_follow.pop(k, None)
+            self._wait_follow[ck] = {"until": now + win,
+                                     "sender_id": sender_id,
+                                     "anchor": anchor}
+        out("DAEMON_WAIT_FOLLOW_ARM chat=%s/%s win=%ds"
+            % (chat_type, chat_id, win))
+        return {"ok": True, "picked": 0}
+
     def _mem_push(self, item, message_id, is_bot, text=None, n_images=0):
         # 同一 message_id 只入历史一次：机器人自发消息会经历「发送成功入史」
         # 和 NapCat message_sent 回显入史两条路径，不去重会把"你"的话记两遍，
@@ -1562,6 +1752,10 @@ class Daemon:
             "is_bot": is_bot,
             "text": text if text is not None else item.get("text", ""),
             "n_images": n_images,
+            # 这条消息当时有没有触发回复（2026-12-03 起记录）：「等到了就接上
+            # 后续内容」回头找时只认 triggered 为假的记录——触发过的消息已经
+            # 被回过，不能再并进后续
+            "triggered": bool(item.get("triggered")),
             # 存前 2 张图 URL：之后有人引用这条消息时，被引原图可以
             # 补进视觉输入（历史路径此前只有 n_images 计数，图拿不到）。
             # 上限 600：QQ 图床链接带 rkey 签名，普遍 300 字符以上——此前截到
@@ -3754,6 +3948,17 @@ class CtlHandler(http.server.BaseHTTPRequestHandler):
             if u.path == "/test/inject":
                 d._dispatch_ws_event(body["event"])
                 return self._reply(200, {"ok": True, "injected": True})
+            if u.path == "/wait-follow":
+                # 等到了就接上后续内容（2026-12-03）：agent 判「对方话没说完」
+                # 时登记原话——回头找 TA 已发的后续合成一条入箱，没找到才布防
+                ct = str(body.get("chat_type") or "")
+                cid = str(body.get("chat_id") or "")
+                sid = str(body.get("sender_id") or "")
+                if ct != "group" or not cid or not sid:
+                    return self._reply(400, {"ok": False, "error":
+                        "wait-follow 需要 group 会话与非空 chat_id/sender_id"})
+                return self._reply(200, d.wait_follow_handle(
+                    ct, cid, sid, body.get("anchor")))
             if u.path == "/shutdown":
                 self._reply(200, {"ok": True, "bye": True})
                 threading.Thread(target=self._delayed_stop, daemon=True).start()

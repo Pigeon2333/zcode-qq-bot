@@ -2782,7 +2782,12 @@ function stEcon(rv){return `
   </div></div>`}
 function stTiming(rv){return `
  <div class="card"><label class="master"><input type="checkbox" ${rv.wait_gate_enabled!==false?'checked':''} onchange="saveKVLoad('/api/reply-config',{wait_gate_enabled:this.checked?1:0},'等说完协议已'+(this.checked?'开启':'关闭'))">
-  <span><b>等说完协议（推荐开启）</b><div class="k" style="margin-top:3px">AI 回复前会判断对方这条消息是否是叙述的中间部分（语义没说完、刚开头就断、明显还有下文）。如果判断对方还在说，AI 会先安静等对方说完再回复——避免在别人一句话还没打完时就急着插嘴打断。对完整的问题和闲聊不影响（立刻回复），零额外消耗，仅增加一条判断规则</div></span></label></div>
+  <span><b>等说完协议（推荐开启）</b><div class="k" style="margin-top:3px">AI 回复前会判断对方这条消息是否是叙述的中间部分（语义没说完、刚开头就断、明显还有下文）。如果判断对方还在说，AI 会先安静等对方说完再回复——避免在别人一句话还没打完时就急着插嘴打断。对完整的问题和闲聊不影响（立刻回复），零额外消耗，仅增加一条判断规则</div></span></label>
+  <div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--line)"><label class="master"><input type="checkbox" ${rv.wait_follow_enabled!==false?'checked':''} ${rv.wait_gate_enabled!==false?'':'disabled'} onchange="saveKVLoad('/api/reply-config',{wait_follow_enabled:this.checked?1:0},'等到了就接上后续内容已'+(this.checked?'开启':'关闭'))">
+   <span><b>等到了就接上后续内容</b><div class="k" style="margin-top:3px">判定「对方话没说完」后，机器人会记住在等这个人：TA 这句之后已经发过的、或接下来一段时间里发的内容（文字、图片都算）会和原话合成一条，按正常流程回复，不再过接话概率。只对群里的闲聊触发生效</div></span></label>
+   <div style="margin-top:6px;display:flex;gap:8px;align-items:center;${rv.wait_gate_enabled!==false?'':'opacity:.45'}"><span class="k" style="flex:none">最多等</span>
+    <input type="number" min="10" max="600" value="${rv.wait_follow_window_sec||60}" style="width:76px" ${rv.wait_gate_enabled!==false?'':'disabled'} onchange="saveKVLoad('/api/reply-config',{wait_follow_window_sec:Math.max(10,Math.min(600,parseInt(this.value)||60))},'等待时长已更新')">
+    <span class="k">秒（10–600）</span></div></div></div>
  <div class="card"><label class="master"><input type="checkbox" ${rv.burst_merge_enabled!==false?'checked':''} onchange="saveKVLoad('/api/reply-config',{burst_merge_enabled:this.checked?1:0},'碎片合并已'+(this.checked?'开启':'关闭'))">
   <span><b>碎片合并（推荐开启）</b><div class="k" style="margin-top:3px">QQ 聊天习惯一句话一句话地发。开启后，如果有人在 3 秒内连发了 2 条以上消息（正在打字中），机器人的主动插话会暂缓，等此人停下来后再处理——多条碎片合并成一次回复，上下文更完整。被 @ 和被回复的消息不受影响（始终立刻回应），仅影响关键词/闲聊的主动插话时机，零额外消耗</div></span></label>
   <div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--line)"><label class="master"><input type="checkbox" ${rv.text_img_merge_enabled!==false?'checked':''} onchange="saveKVLoad('/api/reply-config',{text_img_merge_enabled:this.checked?1:0},'文字后紧跟的图并入同一条已'+(this.checked?'开启':'关闭'))">
@@ -6735,6 +6740,12 @@ class UiHandler(BaseHTTPRequestHandler):
                 _rif_d = max(0, min(100000, int(data.get("risk_limit_image_fetch_per_day", 150))))
             except (TypeError, ValueError):
                 _rif_d = 150
+            # 等到了就接上后续内容（2026-12-03）：开关只有明确 False 才算关
+            # （与 daemon/agent 同一口径）；等待窗口秒数缺键/坏值 → 60，钳 10–600
+            try:
+                _wfw = max(10, min(600, int(data.get("wait_follow_window_sec", 60))))
+            except (TypeError, ValueError):
+                _wfw = 60
             return self._reply(200, {"ok": True,
                                      "reply_mode": data.get("reply_mode", "standard"),
                                      "keywords": data.get("keywords", []),
@@ -6835,6 +6846,8 @@ class UiHandler(BaseHTTPRequestHandler):
                                      "wait_gate_enabled": data.get("wait_gate_enabled", True),
                                      "burst_merge_enabled": data.get("burst_merge_enabled", True),
                                      "text_img_merge_enabled": data.get("text_img_merge_enabled", True),
+                                     "wait_follow_enabled": data.get("wait_follow_enabled") is not False,
+                                     "wait_follow_window_sec": _wfw,
                                      "botloop_guard_enabled": data.get("botloop_guard_enabled", True),
                                      "botloop_cooldown_min": data.get("botloop_cooldown_min", 60),
                                      "botloop_quiet_mode": data.get("botloop_quiet_mode", False),
@@ -7943,6 +7956,16 @@ class UiHandler(BaseHTTPRequestHandler):
                         0, int(body["sticker_menu_cap"])))
                 except (TypeError, ValueError):
                     return self._reply(400, {"ok": False, "error": "sticker_menu_cap 必须是整数"})
+            # 等到了就接上后续内容（2026-12-03）：开关存布尔；时长存整数
+            # （坏值回 400），int() 后钳 10–600
+            if "wait_follow_enabled" in body:
+                data["wait_follow_enabled"] = bool(body["wait_follow_enabled"])
+            if "wait_follow_window_sec" in body:
+                try:
+                    data["wait_follow_window_sec"] = min(600, max(
+                        10, int(body["wait_follow_window_sec"])))
+                except (TypeError, ValueError):
+                    return self._reply(400, {"ok": False, "error": "wait_follow_window_sec 必须是整数"})
             if "chat_interesting" in body:
                 data["chat_interesting"] = bool(body["chat_interesting"])
             if "vision_enabled" in body:
