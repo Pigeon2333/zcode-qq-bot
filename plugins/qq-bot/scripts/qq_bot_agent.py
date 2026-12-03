@@ -5882,7 +5882,7 @@ def _intent_botloop_verdict(text, cands):
 
 def _owner_intent_on():
     """主人自然语言指令开关（reply_config.owner_intent_enabled，默认关＝
-    与从前逐字一致）。读法照 _tool_loop_on：读不到、坏值一律 False，
+    与从前逐字一致）。读不到、坏值一律 False（本开关默认关），
     只有布尔值 true 才算开。"""
     cfg = load_json_const(REPLY_CONFIG_PATH, {})
     return isinstance(cfg, dict) and cfg.get("owner_intent_enabled") is True
@@ -8039,11 +8039,11 @@ _TOOL_LAZY_RULES = ("你只看得到最近几条聊天记录，主人让你查�
 
 
 def _tool_loop_on():
-    """工具循环总开关（reply_config.tool_loop_enabled，管理台维护；默认关）。
-    读不到、坏值一律 False＝与从前逐字一致。这个开关会改变发给模型的提示词，
-    所以比别的开关严：只有布尔值 true 才算开（字符串、数字都不认）。"""
+    """工具循环总开关（reply_config.tool_loop_enabled，管理台维护；默认开＝
+    2026-12-03 用户裁决）。读不到、坏值按默认＝开；只有布尔值 false 才算关
+    （字符串、数字、null 都不算关）。"""
     cfg = load_json_const(REPLY_CONFIG_PATH, {})
-    return isinstance(cfg, dict) and cfg.get("tool_loop_enabled") is True
+    return not isinstance(cfg, dict) or cfg.get("tool_loop_enabled") is not False
 
 
 def _tool_confirm_write_on():
@@ -8058,8 +8058,8 @@ def _tool_doc_lazy_on():
     「工具循环（实验性）」卡维护；默认关）。开着时主人的工具清单走精简版
     （qq_tools.list_doc 的 lazy 版，每行只有名字、参数与一句短用途），没做成
     的调用把该工具的完整说明附在结果里回喂，并开放只读的 tool_help 查询
-    工具。关着时清单、回喂、结构化输出说明与从前逐字节一致。读法照
-    _tool_loop_on：读不到、坏值一律 False，只有布尔值 true 才算开。"""
+    工具。关着时清单、回喂、结构化输出说明与从前逐字节一致。读不到、
+    坏值一律 False（本开关默认关），只有布尔值 true 才算开。"""
     cfg = load_json_const(REPLY_CONFIG_PATH, {})
     return isinstance(cfg, dict) and cfg.get("tool_doc_lazy") is True
 
@@ -10623,7 +10623,7 @@ def _web_fetch_tool(url):
 def _web_fetch_tool_enabled():
     """web_fetch 工具的开关函数（D 批，main() 接线）：reply_config 的
     tool_web_fetch_enabled（管理台「工具循环（实验性）」卡维护；默认关）。
-    读法照 _tool_loop_on：读不到、坏值一律 False，只有布尔 true 算开。"""
+    读不到、坏值一律 False（本开关默认关），只有布尔 true 算开。"""
     cfg = load_json_const(REPLY_CONFIG_PATH, {})
     return isinstance(cfg, dict) and cfg.get("tool_web_fetch_enabled") is True
 

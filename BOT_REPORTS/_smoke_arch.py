@@ -1976,6 +1976,7 @@ with patched(A, log_usage=lambda *x, **k: None, _log_context_dump=lambda *x, **k
         (A._resolve_open_target("javascript:alert(1)")[0],))
 
     # 23c 设备操控二次验证关闭：主人请求直接授权、不再索码
+    # 这组测工具循环关着时的旧入口；默认开后要显式关
     def _dev23(text, twofa, sender="888001", ask_open=False):
         sent, loops = [], []
         dm = NullDaemon(history=[])
@@ -1986,7 +1987,7 @@ with patched(A, log_usage=lambda *x, **k: None, _log_context_dump=lambda *x, **k
         A._DEVCTRL_SESSION.update({"msgs": [], "noticed": False})
         msg = group_msg(text, "d23", [], trig="at", sender=sender)
         with patched(A, _device_ctrl_enabled=lambda: True, owner_qq=lambda: "888001",
-                     cfg_2fa_on=lambda: twofa,
+                     cfg_2fa_on=lambda: twofa, _tool_loop_on=lambda: False,
                      devctrl_agent_loop=lambda d, m, r, f: loops.append(str(m.get("text")))):
             LOG.clear()
             handled = A._handle_devctrl(dm, msg)
@@ -2100,6 +2101,7 @@ with patched(A, log_usage=lambda *x, **k: None, _log_context_dump=lambda *x, **k
         and _dm23p.acked == [7001], (_probe_sent, _dm23p.acked, len(_glm_calls23)))
 
     # 23g 对话群管：执行侧检查功能开关（提示词教学处本来就查了）
+    # 这组测工具循环关着时的旧标记分发；默认开后要显式关
     def _gadm23(reply_text, enabled, sender="10001"):
         sent, execs = [], []
         dm = NullDaemon(history=[])
@@ -2112,7 +2114,8 @@ with patched(A, log_usage=lambda *x, **k: None, _log_context_dump=lambda *x, **k
                      call_glm_with_fallback=lambda ms, t="", budget_sec=200, **kwargs: ("mx", reply_text),
                      vision_enabled=lambda: False, chat_anti_interrupt_enabled=lambda: True,
                      lean_ctx_on=lambda: True, _cap_chat_allowed=lambda ct, cid: False,
-                     owner_qq=lambda: "10001", _gadmin_chat_enabled=lambda: enabled):
+                     owner_qq=lambda: "10001", _gadmin_chat_enabled=lambda: enabled,
+                     _tool_loop_on=lambda: False):
             reset_cap()
             LOG.clear()
             A.process(dm, msg)

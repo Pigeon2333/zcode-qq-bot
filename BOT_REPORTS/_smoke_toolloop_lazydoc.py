@@ -523,7 +523,7 @@ chk("L3k 开关关：循环里调 tool_help＝没有这个工具（不进清单�
 
 _w(ISO / "reply_config.json",
    {"tool_loop_enabled": True, "tool_doc_lazy": "true"})
-chk("L4a 字符串 true 不算开（只认布尔，照 _tool_loop_on 的读法）",
+chk("L4a 字符串 true 不算开（只认布尔，照 _tool_doc_lazy_on 的读法）",
     A._tool_doc_lazy_on() is False, "")
 set_cfg(tool_doc_lazy=True)
 chk("L4b 布尔 true 才算开", A._tool_doc_lazy_on() is True, "")

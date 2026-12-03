@@ -126,7 +126,8 @@ def agent_call(method, path, bodyq=None):
 
 def dev_run(text, cfg, *, ask_open=False, code="654321", sender="888001"):
     """按给定配置跑一遍 _handle_devctrl，返回 (handled, sent, loops, ok_until, ask_until)。
-    配置走真实文件（set_cfg），行为分支由 _owner_auth_code_on 真读配置决定。"""
+    配置走真实文件（set_cfg），行为分支由 _owner_auth_code_on 真读配置决定。
+    S5 测工具循环关着时的旧入口；默认开后要显式关 _tool_loop_on。"""
     reset_cfg()
     set_cfg(**cfg)
     set_cfg(device_ctrl_enabled=True)
@@ -140,6 +141,7 @@ def dev_run(text, cfg, *, ask_open=False, code="654321", sender="888001"):
            "chat_id": sender, "sender_id": sender, "sender_name": "t",
            "text": text}
     with patched(A, owner_qq=lambda: "888001", out=lambda line: None,
+                 _tool_loop_on=lambda: False,
                  devctrl_agent_loop=lambda d, m, r, f: loops.append(str(m.get("text")))):
         handled = A._handle_devctrl(dm, msg)
     return handled, dm.sent, loops, A._DEVCTRL_AUTH["ok_until"], A._DEVCTRL_ASK["until"]

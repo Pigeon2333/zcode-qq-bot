@@ -2658,7 +2658,7 @@ function stArchV2(rv){return `
   <div class="k" style="margin-top:10px">这里的三项是生成回复的做法。说话多不多、长不长由下方「风格与活跃程度」决定；后台识图在「看图」卡片里</div></div>`}
 function stToolLoop(rv){return `
  <div class="card"><div class="k" style="margin-bottom:8px"><b>工具循环（实验性）</b></div>
-  <div class="k">打开后，主人让机器人做事时，它可以按工具清单真的去执行，再把结果告诉你；做不了会直说。默认关闭。</div>
+  <div class="k">打开后，主人让机器人做事时，它可以按工具清单真的去执行，再把结果告诉你；做不了会直说。默认开启。</div>
   <label class="master" style="margin-top:8px"><input type="checkbox" ${rv.tool_loop_enabled?'checked':''} onchange="saveKVLoad('/api/reply-config',{tool_loop_enabled:this.checked?1:0},'工具循环已'+(this.checked?'开启':'关闭'))">
    <span><b>启用工具循环</b><div class="k" style="margin-top:3px">只对主人的消息生效。目前内置：联网搜索、给消息挂表情回应、把话发到指定的群、画图、定时任务、设备操控的八个动作（设备操控开关开着才出现）、已启用的 MCP 服务里的外部工具（MCP 总开关开着才出现）、读取网页正文（下面的开关开着才出现）、在聊天记录里找消息、群文件列表与下载链接（对应开关开着才出现）、查工具说明（下面的「工具说明改为调用时再给」开着才出现）</div></span></label>
   <label class="master" style="margin-top:10px"><input type="checkbox" ${rv.tool_confirm_write?'checked':''} onchange="saveKVLoad('/api/reply-config',{tool_confirm_write:this.checked?1:0},'复述确认已'+(this.checked?'开启':'关闭'))">
@@ -6811,10 +6811,11 @@ class UiHandler(BaseHTTPRequestHandler):
                                      "botloop_quiet_mode": data.get("botloop_quiet_mode", False),
                                      "botloop_quiet_minutes": data.get("botloop_quiet_minutes", 15),
                                      "botloop_verdict_intent": data.get("botloop_verdict_intent", False),
-                                     # 统一工具循环（WP-07 A2a）：读取容错，
-                                     # 不是布尔 true 的一律当关（手写 "1"/"true"
-                                     # 与机器人侧一致按关处理）
-                                     "tool_loop_enabled": data.get("tool_loop_enabled") is True,
+                                     # 统一工具循环（WP-07 A2a，2026-12-03 裁决默认开）：
+                                     # 读不到、坏值按默认＝开，只有布尔 false 才算关
+                                     # （与机器人侧 _tool_loop_on 一致）
+                                     "tool_loop_enabled": data.get("tool_loop_enabled") is not False,
+                                     # 复述确认（默认关）：不是布尔 true 的一律当关
                                      "tool_confirm_write": data.get("tool_confirm_write") is True,
                                      # D 批两个工具开关（默认关）：读取容错，
                                      # 不是布尔 true 的一律当关
@@ -8055,7 +8056,7 @@ class UiHandler(BaseHTTPRequestHandler):
                     data["botloop_quiet_minutes"] = 15
             if "botloop_verdict_intent" in body:
                 data["botloop_verdict_intent"] = bool(body["botloop_verdict_intent"])
-            # 统一工具循环（WP-07 A2a）：逐键白名单登记（默认关；界面控件下一批加）
+            # 统一工具循环（WP-07 A2a）：逐键白名单登记（tool_loop_enabled 自 2026-12-03 起默认开，其余默认关）
             if "tool_loop_enabled" in body:
                 data["tool_loop_enabled"] = bool(body["tool_loop_enabled"])
             if "tool_confirm_write" in body:

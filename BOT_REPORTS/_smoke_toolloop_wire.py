@@ -13,7 +13,8 @@
      文字无 [TOOL]，其余文字原样保留。
   W6 开关开+主人：actions[] 带 [TOOL] 条目 → A2a-2 起收进 tool_loop 真执行
      （tool_loop 打桩恰好被调 1 次、run_tool 不走单发路径）、无报错。
-  W7 键登记：/api/reply-config GET 默认两键 False；POST 保存回读一致；
+  W7 键登记：/api/reply-config GET 缺键时 tool_loop_enabled=True（2026-12-03 裁决默认开）、
+     tool_confirm_write=False；显式 False 时读为关；POST 保存回读一致；
      agent 两个读取函数读得到。
   W8 三场景冒烟：无引用无图/带引用/纯图 × 开关开/关 各构建一次，不抛异常。
 
@@ -283,12 +284,16 @@ def ui_call(method, path, bodyq=None):
 
 
 r0 = ui_call("do_GET", "/api/reply-config")
-chk("W7a 文件缺键：GET 默认 tool_loop_enabled=False",
-    len(r0) == 1 and r0[0][0] == 200 and r0[0][1].get("tool_loop_enabled") is False, r0)
+chk("W7a 文件缺键：GET 默认 tool_loop_enabled=True",
+    len(r0) == 1 and r0[0][0] == 200 and r0[0][1].get("tool_loop_enabled") is True, r0)
 chk("W7b 文件缺键：GET 默认 tool_confirm_write=False",
     r0[0][1].get("tool_confirm_write") is False)
-chk("W7c 缺键：_tool_loop_on()/_tool_confirm_write_on() 均 False",
-    A._tool_loop_on() is False and A._tool_confirm_write_on() is False)
+chk("W7c 缺键：_tool_loop_on() 为 True、_tool_confirm_write_on() 为 False",
+    A._tool_loop_on() is True and A._tool_confirm_write_on() is False)
+write_reply_cfg({"tool_loop_enabled": False})
+chk("W7c2 显式写 False：GET 与 _tool_loop_on() 均为 False",
+    ui_call("do_GET", "/api/reply-config")[0][1].get("tool_loop_enabled") is False
+    and A._tool_loop_on() is False)
 rp = ui_call("do_POST", "/api/reply-config",
              {"tool_loop_enabled": True, "tool_confirm_write": True})
 chk("W7d POST 保存返回 ok", rp and rp[0][0] == 200 and rp[0][1].get("ok") is True, rp)
