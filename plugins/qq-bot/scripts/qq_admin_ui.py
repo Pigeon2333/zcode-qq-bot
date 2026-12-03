@@ -66,6 +66,24 @@ WS_TOKEN_PATH = os.path.join(DATA_DIR, "ws_token")
 UI_TOKEN_PATH = os.path.join(DATA_DIR, "ui_token")
 
 
+def _app_icon_png():
+    """返回应用图标 PNG 路径（只读定位，不创建、不复制任何文件）。
+    定位顺序同 qq_app._asset_dir()：打包后 sys._MEIPASS（或 exe 目录）/assets/icon.png；
+    源码运行时 C.SCRIPTS_DIR 上级/assets/icon.png；均缺失时回退 C.DATA_DIR/assets/app_icon.png；
+    仍找不到返回空串。"""
+    if getattr(sys, "frozen", False):
+        base = getattr(sys, "_MEIPASS", None) or os.path.dirname(
+            os.path.abspath(sys.executable))
+        asset_dir = os.path.join(base, "assets")
+    else:
+        asset_dir = os.path.join(os.path.dirname(C.SCRIPTS_DIR), "assets")
+    for p in (os.path.join(asset_dir, "icon.png"),
+              os.path.join(C.DATA_DIR, "assets", "app_icon.png")):
+        if os.path.isfile(p):
+            return p
+    return ""
+
+
 def ui_token():
     """管理台访问令牌：首次读取时生成（32 位十六进制）。
     窗口由 qq_app 携带 ?tk= 打开；浏览器直开需手动解锁（防本机网页 CSRF 打本地接口）。
@@ -499,6 +517,7 @@ def _watchdog_loop():
 PAGE = r"""<!DOCTYPE html>
 <html lang="zh"><head><meta charset="utf-8">
 <title>ZCode QQ机器人</title>
+<link rel="icon" type="image/png" href="/app-icon.png">
 <style>
 :root{
 --bg:#fafafa;--side:#f5f5f5;--card:#ffffff;--fg:#404040;--dim:#737373;--line:#0a0a0a1a;--line2:#0a0a0a33;
@@ -523,7 +542,7 @@ body{background:var(--bg);color:var(--fg);font-family:-apple-system,BlinkMacSyst
 #side{width:212px;flex:none;background:var(--side);border-right:1px solid var(--line);padding:20px 14px;display:flex;flex-direction:column;gap:6px;position:sticky;top:0;height:100vh;overflow-y:auto}
 .brand{display:flex;gap:10px;align-items:center;padding:2px 8px 16px}
 .brand-mark{width:30px;height:30px;flex:none;border-radius:8px;background:var(--btn);display:flex;align-items:center;justify-content:center}
-.brand-mark::after{content:"Z/";color:var(--btn-fg);font-weight:800;font-size:13px;line-height:1;letter-spacing:-.75px}
+.brand-mark img{width:100%;height:100%;object-fit:contain;display:block;border-radius:inherit}
 .brand b{font-size:14.5px;letter-spacing:.2px;display:block}
 .brand .k{font-size:11px;margin-top:1px}
 #nav{display:flex;flex-direction:column;gap:2px}
@@ -615,7 +634,8 @@ button.act:disabled:hover{background:var(--btn)}
 /* 启动闪屏（ZCode 风格品牌动画；watchdog 刷新不重播） */
 #splash{position:fixed;inset:0;background:var(--bg);z-index:300;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:20px;transition:opacity .35s}
 #splash.off{opacity:0;pointer-events:none}
-#splash .mark{width:76px;height:76px;border-radius:17px;background:var(--btn);color:var(--btn-fg);display:flex;align-items:center;justify-content:center;font-size:36px;font-weight:700;font-family:inherit;animation:spIn .5s cubic-bezier(.2,.9,.3,1.25)}
+#splash .mark{width:76px;height:76px;border-radius:17px;background:var(--btn);color:var(--btn-fg);display:flex;align-items:center;justify-content:center;animation:spIn .5s cubic-bezier(.2,.9,.3,1.25)}
+#splash .mark img{width:100%;height:100%;object-fit:contain;display:block;border-radius:inherit}
 #splash .nm{color:var(--fg);font-size:15px;letter-spacing:.5px;animation:spFade .45s .18s both}
 #splash .bar{width:180px;height:3px;background:var(--tint);border-radius:2px;overflow:hidden;animation:spFade .45s .25s both}
 #splash .bar i{display:block;height:100%;background:var(--btn);width:0;animation:spBar .75s .2s ease-out forwards}
@@ -643,7 +663,7 @@ select.mini,input.mini{padding:4px 8px;font-size:12.5px}
 </style></head><body>
 <div id="app">
 <aside id="side">
- <div class="brand"><span class="brand-mark"></span><div><b>ZCode QQ机器人</b><span class="k" id="headline">控制台</span></div></div>
+ <div class="brand"><span class="brand-mark"><img src="/app-icon.png" alt="" draggable="false" onerror="this.style.display='none'"></span><div><b>ZCode QQ机器人</b><span class="k" id="headline">控制台</span></div></div>
  <nav id="nav">
   <button data-t="status" class="on">状态</button>
   <button data-t="backend">框架管理</button>
@@ -672,7 +692,7 @@ select.mini,input.mini{padding:4px 8px;font-size:12.5px}
 </main>
 </div>
 <div id="toast"></div>
-<div id="splash"><div class="mark">Z/</div><div class="nm">ZCode QQ机器人</div><div class="bar"><i></i></div><div class="k" id="splash-step" style="font-size:12.5px;letter-spacing:.3px;min-height:18px"></div></div>
+<div id="splash"><div class="mark"><img src="/app-icon.png" alt="" draggable="false" onerror="this.style.display='none'"></div><div class="nm">ZCode QQ机器人</div><div class="bar"><i></i></div><div class="k" id="splash-step" style="font-size:12.5px;letter-spacing:.3px;min-height:18px"></div></div>
 <script>
 const $=s=>document.querySelector(s);
 let TAB='status';
@@ -3239,7 +3259,7 @@ async function vAbout(){
  const vi=await api('/api/app-info').catch(()=>({}));
  $('#view').innerHTML=head('关于本项目')+
  `<div class="card" style="text-align:center;padding:26px 18px">
-   <div class="brand-mark" style="width:44px;height:44px;font-size:22px;margin:0 auto 10px;display:flex;align-items:center;justify-content:center;border-radius:10px"></div>
+   <div class="brand-mark" style="width:44px;height:44px;margin:0 auto 10px;display:flex;align-items:center;justify-content:center;border-radius:10px"><img src="/app-icon.png" alt="" draggable="false" onerror="this.style.display='none'"></div>
    <div style="font-size:18px;font-weight:600">ZCode QQ机器人</div>
    <div class="k" style="margin-top:6px">一只住在你电脑里、跑在 ZCode 体系上的 QQ 机器人：多人设聊天、长期记忆、表情包、看图生图、任务沙箱、设备操控、主动消息，样样都行。</div>
    <div class="k mono" style="margin-top:10px">版本 ${esc(vi.version||'—')} · Windows · Python 3</div>
@@ -5961,11 +5981,11 @@ class UiHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _reply_bytes(self, content_type, raw):
+    def _reply_bytes(self, content_type, raw, cache_control="no-cache"):
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Cache-Control", cache_control)
         self._cors_apply()
         self.end_headers()
         self.wfile.write(raw)
@@ -6037,6 +6057,15 @@ class UiHandler(BaseHTTPRequestHandler):
         q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
         if u.path == "/" or u.path == "/index.html":
             return self._html(str(q.get("tk") or ""))
+        if u.path == "/app-icon.png":
+            p = _app_icon_png()
+            if not p:
+                return self._reply(404, {"ok": False, "error": "not found"})
+            try:
+                raw = pathlib.Path(p).read_bytes()
+            except OSError:
+                return self._reply(404, {"ok": False, "error": "not found"})
+            return self._reply_bytes("image/png", raw, cache_control="no-store")
         if not self._authed(u, q):
             return self._reply(401, {"ok": False, "error": "unauthorized"})
         if u.path == "/api/daemon-status":
