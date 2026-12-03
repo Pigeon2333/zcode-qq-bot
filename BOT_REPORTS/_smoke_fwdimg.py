@@ -14,7 +14,8 @@
      「共 6 张图，只能看到附带的 4 张（按顺序是第 1 到第 4 张）」。
   A4 3 张图里 1 张本地化失败：带 2 张，系统注写明「共 3 张图，只能看到附带
      的 2 张」；中间那张失败时不谎报「第 1 到第 2 张」；末尾失败时如实带序号。
-  A5 单图成功：系统注与改动前逐字一致（改动前字符串原样钉进断言）。
+  A5 单图成功：系统注与现行 _ground 逐字一致（2026-12-03 起接地注重写为
+     「先看懂图再回 + 别看图说话」分寸指导，组装引用模块常量 _VISION_TACT）。
   A6 全部本地化失败：照旧抛「图片全部获取失败」，由调用方降级。
   B1 daemon 邻近图并入：就地展平的转发记录（forward_inline）的内部图不进
      _nearby_img 缓存，之后的纯文字条不再并进记录内部的图。
@@ -77,15 +78,15 @@ def patched(obj, **names):
 ALOG = []
 
 
-# 改动前的识图系统注（call_vision 里的 _ground，改动前原样抄录）——
-# A5 用它钉住「单图成功时系统注逐字不变」。
-_GROUND_BEFORE = ("\n\n（系统注：这条消息带有图片，图片就在下方——必须先看懂图片"
-                  "实际内容再回复：文字的意思往往建立在图片语境上（梗、价格、"
-                  "画面、表情、场景），只按文字字面回答会答非所问；回复要体现"
-                  "你真的看懂了图，但别用说明腔，自然聊。特别注意：文字里的"
-                  "\"这个/那个/它/图中\"等指代词，指的就是图片里的主体——不是"
-                  "聊天历史里的任何东西（历史里在聊食物而图是遮光罩时，\"想买"
-                  "这个\"指的是遮光罩）。）")
+# 现行的识图系统注（call_vision 里的 _ground；2026-12-03 按用户裁决「别看图
+# 说话」重写，指代词那句修过的真问题原样保留，结尾接 _VISION_TACT 分寸指导）
+# ——A3c/A5 用它逐字钉住。组装引用模块常量 A._VISION_TACT，单一出处。
+def _ground_now():
+    return ("\n\n（系统注：这条消息带有图片，图片就在下方——先看懂图再回："
+            "文字的意思往往建立在图上（梗、价格、画面、表情、场景），只按文字"
+            "字面回答会答非所问。文字里的\"这个/那个/它/图中\"等指代词，指的就是"
+            "图片里的主体——不是聊天历史里的任何东西（历史里在聊食物而图是遮光罩时，"
+            "\"想买这个\"指的是遮光罩）。" + A._VISION_TACT + "）")
 
 
 class _RTFake(object):
@@ -149,15 +150,20 @@ IMG6 = ["https://img.example/%d.jpg" % i for i in range(1, 7)]
 
 
 def run_process_case(msg, **extra):
-    """统一的 process() 打桩面：识图/速写/生成全记录，模型零真实调用。
-    extra：按场景覆盖单个开关桩（如 chat_anti_interrupt_enabled、_reply_gate_v2）。"""
-    rec = {"vcalls": [], "caps": [], "cap_gets": [], "v2msgs": [],
+    """统一的 process() 打桩面：识图/速写/纯文字链全记录，模型零真实调用。
+    extra：按场景覆盖单个开关桩（如 chat_anti_interrupt_enabled、_reply_gate_v2）。
+    2026-12-03 起识图成功后回复走 _generate_reply_v2 策略层（vision=…）：
+    不再桩掉 _generate_reply_v2，打桩面改为 call_vision + call_glm_with_fallback，
+    识图桩返回合法 JSON（say=["识图回复"]）。"""
+    rec = {"vcalls": [], "caps": [], "cap_gets": [], "glm": [],
            "bm_msgs": []}
 
     def _cv(messages, image_urls, daemon=None, record=False):
         rec["vcalls"].append({"urls": list(image_urls or []), "record": record,
                               "content": messages[1]["content"]})
-        return "vm", "识图回复"
+        return "vm", ('{"want":2,"say":["识图回复"],"emoji":null,"memory":[],'
+                      '"wait":false,"voice":false,"sticker":null,'
+                      '"quiet_minutes":null,"actions":[]}')
 
     def _bm(daemon, m, ctx_k=32):
         msgs = [{"role": "system", "content": "SYS"},
@@ -165,8 +171,8 @@ def run_process_case(msg, **extra):
         rec["bm_msgs"].append(msgs)
         return msgs, "P"
 
-    def _v2(daemon, m, messages, gate=""):
-        rec["v2msgs"].append(messages)
+    def _glm(messages, *a, **k):
+        rec["glm"].append([dict(x) for x in messages])
         return "m2", "纯文本回复"
 
     def _ce(chat_type, chat_id, mid, urls, front=False, allowed=None):
@@ -177,7 +183,7 @@ def run_process_case(msg, **extra):
         return {"texts": ["后台速写内容"]}   # 立即返回，避免真等 4 秒
 
     stubs = dict(build_messages=_bm, call_vision=_cv,
-                 _generate_reply_v2=_v2, _caption_enqueue=_ce,
+                 call_glm_with_fallback=_glm, _caption_enqueue=_ce,
                  _caption_get=_cg, reply_v2_on=lambda: True,
                  vision_enabled=lambda: True,
                  vision_mode=lambda: "all_prob",
@@ -216,8 +222,8 @@ chk("A1c 要回复就带图识图：call_vision 被调一次且 record=True",
 chk("A1d 不登记后台速写", rec1["caps"] == [], rec1["caps"])
 chk("A1e 不等后台描述（_caption_get 零调用、_vcap 未设）",
     rec1["cap_gets"] == [] and not msg_fwd.get("_vcap"))
-chk("A1f 回复来自识图（不走文本链，消息发出）",
-    len(rec1["v2msgs"]) == 0 and rec1["dm"].sent
+chk("A1f 识图后走策略层（不走纯文字链，消息发出）",
+    len(rec1["glm"]) == 0 and rec1["dm"].sent
     and any("识图回复" in t for t in rec1["dm"].sent[-1]), rec1["dm"].sent)
 _note_ok = rec1["vcalls"] and rec1["vcalls"][0]["content"] == \
     "BODY\n\n" + A._FWD_RECORD_NOTE
@@ -278,8 +284,8 @@ rec_g = run_process_case(msg_fwd2, chat_anti_interrupt_enabled=lambda: True,
                          _reply_gate_v2=_gate_n)
 chk("A7a 转发记录进了 v2 接话判定（不再被当成带图消息跳过）",
     _gate_calls == [msg_fwd2["message_id"]], _gate_calls)
-chk("A7b 判定不接 → 不回复、不调主模型（_generate_reply_v2 零调用）",
-    rec_g["v2msgs"] == [] and rec_g["dm"].sent == []
+chk("A7b 判定不接 → 不回复、不调主模型（纯文字链零调用）",
+    rec_g["glm"] == [] and rec_g["dm"].sent == []
     and msg_fwd2["id"] in rec_g["dm"].acked
     and any("AGENT_GATE_V2" in l and "verdict=N" in l for l in rec_g["log"]),
     rec_g["log"])
@@ -361,7 +367,7 @@ chk("A3b 系统注写明共 6 张、只看到 4 张、按顺序是第 1 到第 4
     and "（按顺序是第 1 到第 4 张）" in _v6[0]["text"],
     _v6[0]["text"][-200:])
 chk("A3c 缺图说明在原系统注之后（原注仍完整）",
-    _v6[0]["text"].startswith("BODY" + _GROUND_BEFORE))
+    _v6[0]["text"].startswith("BODY" + _ground_now()))
 
 _three = ["https://img.example/h1.jpg", "https://img.example/h2.jpg",
           "https://img.example/h3.jpg"]
@@ -383,8 +389,9 @@ chk("A4d 附的恰好是前 2 张时如实带序号",
 rec_v1 = run_call_vision(["https://img.example/one.jpg"],
                          {"https://img.example/one.jpg"})
 _v1 = rec_v1["attempts"][0][1]["content"]
-chk("A5 单图成功：系统注与改动前逐字一致",
-    _v1[0]["text"] == "BODY" + _GROUND_BEFORE,
+chk("A5 单图成功：系统注与现行 _ground 逐字一致（含别看图说话分寸指导）",
+    _v1[0]["text"] == "BODY" + _ground_now()
+    and "别看图说话" in _v1[0]["text"],
     repr(_v1[0]["text"][-120:]))
 
 rec_v0 = run_call_vision(["https://img.example/f1.jpg",

@@ -5,8 +5,9 @@
 就必须先看图再回——不分识图档位；转发记录里的图有选择地看——最多 4 张、
 跳过 GIF 表情；私聊一律看图）。每个用例钉的规格条目在行内注明：
 
-  1  ask+关键词+图 → 同步识图、回复来自识图、不走文本链、有 AGENT_VISION_GO  [S1]
-  2  ask+闲聊抽样+图、识图成功 → 回复来自识图                                 [S1]
+  1  ask+关键词+图 → 同步识图、识图后走策略层（_generate_reply_v2 带 vision
+     被调一次）、有 AGENT_VISION_GO                                        [S1]
+  2  ask+闲聊抽样+图、识图成功 → 走带图策略层（回复来自 _generate_reply_v2）   [S1]
   3  ask+闲聊抽样+图、识图抛异常 → ack、AGENT_VISION_FAIL_SKIP、不发、不调文本链 [S4]
   4  ask+关键词+图、识图抛异常 → 走文本链，用户内容带更正注                    [S4]
   5  ask+@+图 → 识图（对照，行为不变）                                        [S1]
@@ -146,17 +147,24 @@ def private_msg(text, mid, sender="888", msg_id=8001, **kw):
 
 def run_case(msg, mode="ask", prob=0.0, vision_raise=None, caption=False,
              v2=True, anti=False, gate="Y", vision_on=True):
-    """统一的 process() 打桩面：识图/速写/文本链全记录，模型零真实调用。
+    """统一的 process() 打桩面：识图/速写/纯文字链全记录，模型零真实调用。
     vision_raise：给识图桩注入的异常（None=成功返回）；caption：后台识图开关
-    （ask 档生产上恒为关）；anti=True 时挂 v2 判定桩（返回 gate）。"""
-    rec = {"vcalls": [], "caps": [], "v2msgs": [], "contents": []}
+    （ask 档生产上恒为关）；anti=True 时挂 v2 判定桩（返回 gate）。
+    2026-12-03 起识图成功后回复走 _generate_reply_v2 策略层（vision=…）：
+    不再桩掉 _generate_reply_v2（真身才知道怎么带图、怎么记 _vision_state），
+    打桩面改为 call_vision + call_glm_with_fallback；识图桩返回合法 JSON
+    （say=["识图回复"]，真身的结构化解析照常吃掉）；「不走纯文字链」改用
+    glm 调用次数钉（rec["glm"]）。"""
+    rec = {"vcalls": [], "caps": [], "glm": [], "contents": []}
 
     def _cv(messages, image_urls, daemon=None, record=False):
         rec["vcalls"].append({"urls": list(image_urls or []), "record": record,
                               "content": messages[1]["content"]})
         if vision_raise is not None:
             raise vision_raise
-        return "vm", "识图回复"
+        return "vm", ('{"want":2,"say":["识图回复"],"emoji":null,"memory":[],'
+                      '"wait":false,"voice":false,"sticker":null,'
+                      '"quiet_minutes":null,"actions":[]}')
 
     def _bm(daemon, m, ctx_k=32):
         msgs = [{"role": "system", "content": "SYS"},
@@ -164,15 +172,15 @@ def run_case(msg, mode="ask", prob=0.0, vision_raise=None, caption=False,
         rec["contents"].append(msgs[1]["content"])
         return msgs, "P"
 
-    def _v2(daemon, m, messages, gate=""):
-        rec["v2msgs"].append(messages)
+    def _cg(messages, *a, **k):
+        rec["glm"].append([dict(x) for x in messages])
         return "m2", "纯文本回复"
 
     def _ce(chat_type, chat_id, mid, urls, front=False, allowed=None):
         rec["caps"].append((mid, list(urls or []), front))
 
     stubs = dict(build_messages=_bm, call_vision=_cv,
-                 _generate_reply_v2=_v2, _caption_enqueue=_ce,
+                 call_glm_with_fallback=_cg, _caption_enqueue=_ce,
                  _caption_get=lambda *a, **k: None,
                  reply_v2_on=lambda: v2,
                  vision_enabled=lambda: vision_on,
@@ -245,8 +253,9 @@ r1 = run_case(msg1, mode="ask")
 chk("1a ask+关键词：识图被调一次、带原图、record=False",
     len(r1["vcalls"]) == 1 and r1["vcalls"][0]["urls"] == ["https://img.example/k1.jpg"]
     and r1["vcalls"][0]["record"] is False, r1["vcalls"])
-chk("1b 回复来自识图（不走文本链）",
-    len(r1["v2msgs"]) == 0 and r1["dm"].sent
+chk("1b 识图后走策略层：识图一次、纯文字链零调用、回复发出",
+    len(r1["vcalls"]) == 1 and len(r1["glm"]) == 0
+    and r1["dm"].sent
     and any("识图回复" in t for t in r1["dm"].sent[-1]), r1["dm"].sent)
 chk("1c 日志有 AGENT_VISION_GO（trigger=keyword imgs=1 record=0）",
     any("AGENT_VISION_GO" in l and "trigger=keyword" in l
@@ -258,8 +267,8 @@ chk("1d 消息被 ack 收尾", msg1["id"] in r1["dm"].acked, r1["dm"].acked)
 msg2 = group_msg("大伙看看", "cr%d" % next(_mids),
                  image_urls=["https://img.example/c1.jpg"])
 r2 = run_case(msg2, mode="ask")
-chk("2 ask+闲聊抽样：识图成功 → 回复来自识图、文本链零调用",
-    len(r2["vcalls"]) == 1 and len(r2["v2msgs"]) == 0
+chk("2 ask+闲聊抽样：识图成功 → 走带图策略层（识图一次、纯文字链零调用）、回复发出",
+    len(r2["vcalls"]) == 1 and len(r2["glm"]) == 0
     and any("识图回复" in t for t in r2["dm"].sent[-1]),
     (r2["vcalls"], r2["dm"].sent))
 
@@ -273,7 +282,7 @@ chk("3a 识图失败：ack、AGENT_VISION_FAIL_SKIP、不发送",
     msg3["id"] in r3["dm"].acked and r3["dm"].sent == []
     and any("AGENT_VISION_FAIL_SKIP" in l and "ask 档看图失败" in l
             for l in r3["log"]), r3["log"])
-chk("3b 不调文本链", len(r3["v2msgs"]) == 0, r3["v2msgs"])
+chk("3b 不调文本链", len(r3["glm"]) == 0, r3["glm"])
 
 # ---------------- 4：ask + 关键词 + 图、识图抛异常（S4） ----------------
 
@@ -281,12 +290,12 @@ msg4 = group_msg("这张图什么情况", "kf%d" % next(_mids), trig="keyword",
                  image_urls=["https://img.example/f2.jpg"])
 r4 = run_case(msg4, mode="ask",
               vision_raise=RuntimeError("视觉调用：图片全部获取失败"))
-chk("4a 走文本链（回复来自 v2）",
-    len(r4["v2msgs"]) == 1 and any("纯文本回复" in t for t in r4["dm"].sent[-1]),
+chk("4a 走文本链（纯文字链被调、回复来自它）",
+    len(r4["glm"]) >= 1 and any("纯文本回复" in t for t in r4["dm"].sent[-1]),
     r4["dm"].sent)
 chk("4b 用户内容里有更正注",
-    "系统注·重要更正" in r4["v2msgs"][0][1]["content"],
-    r4["v2msgs"][0][1]["content"][-120:])
+    "系统注·重要更正" in r4["glm"][0][1]["content"],
+    r4["glm"][0][1]["content"][-120:])
 chk("4c 有 FALLBACK 日志、无 FAIL_SKIP",
     any("AGENT_VISION_FALLBACK" in l for l in r4["log"])
     and not any("AGENT_VISION_FAIL_SKIP" in l for l in r4["log"]), r4["log"])
@@ -296,16 +305,16 @@ chk("4c 有 FALLBACK 日志、无 FAIL_SKIP",
 msg5 = group_msg("看看这个", "at%d" % next(_mids), trig="at", at_me=True,
                  image_urls=["https://img.example/a1.jpg"])
 r5 = run_case(msg5, mode="ask")
-chk("5 ask+@：照常识图（对照，行为不变）",
-    len(r5["vcalls"]) == 1 and len(r5["v2msgs"]) == 0, r5["vcalls"])
+chk("5 ask+@：照常识图、走带图策略层（对照，识图行为不变）",
+    len(r5["vcalls"]) == 1 and len(r5["glm"]) == 0, r5["vcalls"])
 
 # ---------------- 6：私聊 + 图，ask 档 → 识图（S2） ----------------
 
 msg6 = private_msg("哈哈哈", "pv%d" % next(_mids),
                    image_urls=["https://img.example/p1.jpg"])
 r6 = run_case(msg6, mode="ask")
-chk("6 私聊+图（ask）：识图",
-    len(r6["vcalls"]) == 1 and len(r6["v2msgs"]) == 0, r6["vcalls"])
+chk("6 私聊+图（ask）：识图、走带图策略层",
+    len(r6["vcalls"]) == 1 and len(r6["glm"]) == 0, r6["vcalls"])
 
 # ---------------- 7：私聊 + 图，all_prob、prob=0 → 仍识图（S2） ----------------
 
@@ -332,7 +341,7 @@ msg9 = group_msg("看看这个", "off%d" % next(_mids), trig="at", at_me=True,
                  image_urls=["https://img.example/o1.jpg"])
 r9 = run_case(msg9, mode="ask", vision_on=False)
 chk("9 总开关关：不调识图、走文本链（对照）",
-    len(r9["vcalls"]) == 0 and len(r9["v2msgs"]) == 1, r9["vcalls"])
+    len(r9["vcalls"]) == 0 and len(r9["glm"]) >= 1, r9["vcalls"])
 
 # ---------------- 10：已有 _vcap → 不调同步识图（对照） ----------------
 
@@ -341,7 +350,7 @@ msg10 = group_msg("大伙看看", "vc%d" % next(_mids),
 msg10["_vcap"] = "后台速写内容"
 r10 = run_case(msg10, mode="ask")
 chk("10 已有 _vcap：不再同步识图、走文本链（对照）",
-    len(r10["vcalls"]) == 0 and len(r10["v2msgs"]) == 1, r10["vcalls"])
+    len(r10["vcalls"]) == 0 and len(r10["glm"]) >= 1, r10["vcalls"])
 
 # ---------------- 11–16：转发记录（S3/S4/S5/S6） ----------------
 
@@ -360,9 +369,10 @@ def record_msg(n_imgs, gif_imgs=(), mid=None, trig="chat_random"):
 # 11：ask + 闲聊抽样 + 闸门判 Y → call_vision 带 record=True、闸门照跑、回复来自识图
 msg11 = record_msg(5, gif_imgs=(2,))
 r11 = run_case(msg11, mode="ask", anti=True, gate="Y")
-chk("11a 记录（闸门 Y）：call_vision 带 record=True、回复来自识图",
+chk("11a 记录（闸门 Y）：call_vision 带 record=True、识图后走策略层（不走纯文字链）",
     len(r11["vcalls"]) == 1 and r11["vcalls"][0]["record"] is True
-    and len(r11["v2msgs"]) == 0 and any("识图回复" in t for t in r11["dm"].sent[-1]),
+    and len(r11["glm"]) == 0
+    and any("识图回复" in t for t in r11["dm"].sent[-1]),
     (r11["vcalls"], r11["dm"].sent))
 chk("11b 闸门判了 Y、日志有 GO record=1",
     any("AGENT_GATE_V2" in l and "verdict=Y" in l for l in r11["log"])
@@ -414,8 +424,8 @@ msg14 = record_msg(2, gif_imgs=(1, 2))
 r14 = run_case(msg14, mode="ask",
                vision_raise=A._VisionNothing("转发记录里的图全是 GIF 表情"))
 chk("14b _VisionNothing → 走文本链、无更正注、回复照发",
-    len(r14["v2msgs"]) == 1
-    and "系统注·重要更正" not in r14["v2msgs"][0][1]["content"]
+    len(r14["glm"]) >= 1
+    and "系统注·重要更正" not in r14["glm"][0][1]["content"]
     and any("纯文本回复" in t for t in r14["dm"].sent[-1])
     and msg14["id"] in r14["dm"].acked, r14["dm"].sent)
 
@@ -442,8 +452,8 @@ msg14c_b = group_msg(REC_TEXT, "fm%d" % next(_mids), trig="at", at_me=True,
 r14c_b = run_case(msg14c_b, mode="ask",
                   vision_raise=RuntimeError("视觉调用：图片全部获取失败"))
 chk("14c-3 混合记录（@）识图失败：文本链带更正注",
-    len(r14c_b["v2msgs"]) == 1
-    and "系统注·重要更正" in r14c_b["v2msgs"][0][1]["content"]
+    len(r14c_b["glm"]) >= 1
+    and "系统注·重要更正" in r14c_b["glm"][0][1]["content"]
     and any("纯文本回复" in t for t in r14c_b["dm"].sent[-1]), r14c_b["dm"].sent)
 
 # 15：记录没有图 → 不调识图、不注入记录系统注
@@ -451,8 +461,8 @@ msg15 = group_msg("[合并转发记录，3条]\n张三: 纯文字 [表情]\n李�
                   "fn%d" % next(_mids))
 r15 = run_case(msg15, mode="ask")
 chk("15 记录无图：不调识图、不带记录系统注",
-    len(r15["vcalls"]) == 0 and len(r15["v2msgs"]) == 1
-    and r15["v2msgs"][0][1]["content"] == "BODY", r15["vcalls"])
+    len(r15["vcalls"]) == 0 and len(r15["glm"]) >= 1
+    and r15["glm"][0][1]["content"] == "BODY", r15["vcalls"])
 
 # 16：记录 + 闲聊抽样 + 取图全失败 → 沉默；记录 + @ + 取图全失败 → 文本链带更正注
 msg16a = record_msg(3)
@@ -466,8 +476,8 @@ msg16b["at_me"] = True
 r16b = run_case(msg16b, mode="ask",
                 vision_raise=RuntimeError("视觉调用：图片全部获取失败"))
 chk("16b 记录+@+取图全失败：文本链带更正注",
-    len(r16b["v2msgs"]) == 1
-    and "系统注·重要更正" in r16b["v2msgs"][0][1]["content"]
+    len(r16b["glm"]) >= 1
+    and "系统注·重要更正" in r16b["glm"][0][1]["content"]
     and any("纯文本回复" in t for t in r16b["dm"].sent[-1]), r16b["dm"].sent)
 
 # ---------------- 17：daemon 展平标记（S6） ----------------

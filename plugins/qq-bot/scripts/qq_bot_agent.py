@@ -1125,6 +1125,7 @@ def call_glm_with_fallback(messages, text_ctx="", budget_sec=None, route="reply"
         cands = _order_candidates_routed(cands, named)
     now = time.time()
     _t0 = now
+    _hot_done = False   # 审核兜底：每条消息最多去一次热点段（去过之后所有候选都用去过的）
     for kid, kv, model, _ctx, _mo in cands:
         if time.time() - _t0 > budget_sec:
             out("AGENT_BUDGET_OUT tried=%s elapsed=%.0fs（服务端不稳，本条放弃）"
@@ -1151,8 +1152,8 @@ def call_glm_with_fallback(messages, text_ctx="", budget_sec=None, route="reply"
                             and str(tv.get("level", "")).lower() != "low":
                         tv["level"] = "low"
                         mt = max(mt, 1500)
-            status, data = glm_chat(model, messages, key=kv,
-                                    extra_body={**th, "max_tokens": mt})
+            _extra = {**th, "max_tokens": mt}
+            status, data = glm_chat(model, messages, key=kv, extra_body=_extra)
             if not isinstance(data, dict):
                 data = {"error": {"message": "非对象响应"}}
             if status == 400 and "不支持关闭思考" in str(
@@ -1161,11 +1162,30 @@ def call_glm_with_fallback(messages, text_ctx="", budget_sec=None, route="reply"
                 # 自动改用 low 档重试一次（同模型同 Key）。th 只含 thinking 一个
                 # 键，这里的重试体直接写明（此前引用了不存在的 extra_body →
                 # NameError，走到这个分支整条消息就丢了）
-                status, data = glm_chat(model, messages, key=kv, extra_body={
+                _extra = {
                     "thinking": {"type": "enabled", "level": "low"},
-                    "max_tokens": max(mt, 2048)})
+                    "max_tokens": max(mt, 2048)}
+                status, data = glm_chat(model, messages, key=kv, extra_body=_extra)
                 if not isinstance(data, dict):
                     data = {"error": {"message": "非对象响应"}}
+            if is_moderation_reject(status, data) and not _hot_done:
+                # 内容审核拒绝：多半是系统提示里热点插件注入的某条标题撞了审核
+                # （2026-12-03 实验证实：去掉热点段同一个模型就能过）。去掉热点
+                # 段、同一个候选马上重试一次；被拒的这次不记健康度、不冷却——
+                # 它不是模型故障。之后所有候选都用去掉热点段的 messages。
+                _sys0 = messages[0].get("content") if (
+                    messages and isinstance(messages[0], dict)) else None
+                _stripped = strip_hot_brief(_sys0) if isinstance(_sys0, str) else ""
+                if _stripped:
+                    _hot_done = True
+                    messages = [dict(messages[0], content=_stripped)] \
+                        + list(messages[1:])
+                    out("AGENT_MODEL_NOHOT model=%s key=%s route=%s（审核拒绝，"
+                        "去掉热点段后重试一次）" % (model, kid, route))
+                    status, data = glm_chat(model, messages, key=kv,
+                                            extra_body=_extra)
+                    if not isinstance(data, dict):
+                        data = {"error": {"message": "非对象响应"}}
         except (OSError, ValueError, http.client.HTTPException) as e:
             # HTTPException（IncompleteRead/BadStatusLine/LineTooLong）是服务端
             # 半途断流/坏响应，和断网同级：照样冷却并换下一候选，不穿出去
@@ -1339,7 +1359,8 @@ def vision_mode():
     """看图模式三档：all=识不识跟着群触发概率走（触发才看图，不掷点）；
     all_prob=带图消息绕过闲聊概率送达，先按 vision_prob 掷点、掷中才看图；
     ask=要回的时候才看图——决定接一条带图消息就先把图看了再开口
-    （关键词、闲聊抽样、私聊都不例外；不在后台预先识别所有图，最省资源）。
+    （关键词、闲聊抽样、私聊都不例外；不在后台预先识别所有图，最省资源）；
+    群里没配字的纯图默认不接（判定按语境例外放行）。
     （all 全识显突兀、ask 全不识变笨——选民证只凭"我们领证啦"文字被当成
     结婚证，用户要求加中间档：看是真看，说不说另算。2026-12-01 起三档统一
     「要回的时候先看图」，档位只差在看不看由概率管还是全看；私聊一律看图。）"""
@@ -6918,6 +6939,44 @@ def _vision_err(status, data):
     return "http %s: 非对象响应" % status
 
 
+_HOT_BRIEF_HEAD = "## 近几天热点速览"   # 热点插件注入段的标题行前缀（market/hot_brief/plugin.py 的 _line）
+
+
+def is_moderation_reject(status, data):
+    """模型服务的内容审核拒绝：HTTP 400 且报错原因写着「不安全或敏感内容」。"""
+    if status != 400 or not isinstance(data, dict):
+        return False
+    _msg = _vision_err(status, data)
+    return ("敏感" in _msg) or ("不安全" in _msg)
+
+
+def strip_hot_brief(system_text):
+    """把热点插件注入的「近几天热点速览」整段从系统提示里去掉：从以
+    _HOT_BRIEF_HEAD 开头的那一行起，到下一条一级标题（以 "## " 开头的行）
+    或空行之前为止（含标题行、不含停止行）。找不到标题行、或去掉的不足
+    20 个字符时返回空串（＝没法去）。只做字符串处理，不读文件。"""
+    if not isinstance(system_text, str):
+        return ""
+    _lines = system_text.split("\n")
+    _start = None
+    for _i, _ln in enumerate(_lines):
+        if _ln.startswith(_HOT_BRIEF_HEAD):
+            _start = _i
+            break
+    if _start is None:
+        return ""
+    _end = len(_lines)
+    for _j in range(_start + 1, len(_lines)):
+        _ln = _lines[_j]
+        if not _ln.strip() or _ln.startswith("## "):
+            _end = _j
+            break
+    _removed = "\n".join(_lines[_start:_end])
+    if len(_removed) < 20:
+        return ""
+    return "\n".join(_lines[:_start] + _lines[_end:])
+
+
 def _vision_text(status, data):
     """HTTP 200 且正文非空 → 正文（去首尾空白）；否则 None。空正文（思考占满
     输出预算）不再被当成「模型看完了但无话可说」。"""
@@ -7180,6 +7239,18 @@ class _VisionNothing(RuntimeError):
     就得如实说，见 call_vision record 分支）。"""
 
 
+# 看图分寸指导（2026-12-03 用户裁决「别看图说话」）：随图系统注（非记录路径
+# 的 _ground、记录路径的 _map）都要带上。常量单列（测试要逐字钉住）。
+_VISION_TACT = (
+    "怎么接图：别看图说话。不要复述画面里有什么，也不要把图里的文字、数字、价格报一遍"
+    "来证明你看了——你已经看到了，不用证明。真人看到图，反应是冲着最戳人的那一点去的："
+    "一句吐槽、一个共鸣、一个追问，多数时候一两句就够，接完就停。只有对方明确问图里是什么、"
+    "要你分析或读出图里的内容时，才认真描述。下面两组只示意分寸，禁止照抄："
+    "配字「今天的天也太好看了」＋一张晚霞照片——不要「这张照片拍的是傍晚的天空，云是粉色的，"
+    "还有楼的轮廓，构图不错」，要「这颜色跟假的一样」；配字「这价格谁买啊」＋一张商品页截图——"
+    "不要「图里这个卖三百多，确实挺贵的」，要「三百多买个这，图啥」。")
+
+
 def call_vision(messages_text, image_urls, daemon=None, record=False):
     """视觉调用：user 内容转 multimodal（图片本地下载转 base64 直传——
     模型端拉 QQ 临时图链常 400，见 _img_to_datauri 注）。
@@ -7198,13 +7269,11 @@ def call_vision(messages_text, image_urls, daemon=None, record=False):
     接地指令：小模型对"文字+图"容易只按文字字面回复（用户实测"窜了是我
     肠胃不好"是在调侃图里华莱士低价，它没看图答非所问）——显式要求结合图。
     """
-    _ground = ("\n\n（系统注：这条消息带有图片，图片就在下方——必须先看懂图片"
-               "实际内容再回复：文字的意思往往建立在图片语境上（梗、价格、"
-               "画面、表情、场景），只按文字字面回答会答非所问；回复要体现"
-               "你真的看懂了图，但别用说明腔，自然聊。特别注意：文字里的"
-               "\"这个/那个/它/图中\"等指代词，指的就是图片里的主体——不是"
-               "聊天历史里的任何东西（历史里在聊食物而图是遮光罩时，\"想买"
-               "这个\"指的是遮光罩）。）")
+    _ground = ("\n\n（系统注：这条消息带有图片，图片就在下方——先看懂图再回："
+               "文字的意思往往建立在图上（梗、价格、画面、表情、场景），只按文字"
+               "字面回答会答非所问。文字里的\"这个/那个/它/图中\"等指代词，指的就是"
+               "图片里的主体——不是聊天历史里的任何东西（历史里在聊食物而图是遮光罩时，"
+               "\"想买这个\"指的是遮光罩）。" + _VISION_TACT + "）")
     _parts = []
     _total = len(image_urls or [])
     _ok_last = 0    # 已附图中最大的原始序号（1 起）：用于判断附上的是否恰好是前 M 张
@@ -7255,7 +7324,7 @@ def call_vision(messages_text, image_urls, daemon=None, record=False):
         if _total - len(_attached) - _gif > 0:
             _map += "记录里其余标 [图片n] 的地方原图你看不到。"
         _map += ("对方没有明确在问的话，不要主动说图没显示，"
-                 "也不要追问发了什么。）")
+                 "也不要追问发了什么。" + _VISION_TACT + "）")
         _note += "\n\n" + _map
     else:
         # 一次带不完的图如实告诉模型（被 4 张上限截掉的 + 前 4 张里本地化失败的），
@@ -7275,6 +7344,7 @@ def call_vision(messages_text, image_urls, daemon=None, record=False):
     tried = []
     vm = vision_model()
     _qt = messages_text[1]["content"] if isinstance(messages_text[1]["content"], str) else ""
+    _hot_done = False   # 审核兜底：每条消息最多去一次热点段（去过之后所有候选都用去过的）
     for kid, kv, m, _ctx, _mo in _vision_candidates(vm):
         ck = "%s:%s" % (kid, m)
         if m in _NO_VISION_MODELS:
@@ -7288,6 +7358,19 @@ def call_vision(messages_text, image_urls, daemon=None, record=False):
             # 显式指定的识图模型沿用旧做法：按消息文字判断要不要开思考；链上兜底的关着
             th, mt = resolve_thinking(m, _qt if (vm and m == vm) else "")
             status, data = _vision_attempt(m, kv, vmsgs, th, mt)
+            if is_moderation_reject(status, data) and not _hot_done:
+                # 内容审核拒绝：原因多半是系统提示里热点插件注入的某条标题撞了
+                # 审核（2026-12-03 实验证实：去掉热点段同一个模型就能过）。去掉
+                # 热点段、同一个候选马上重试一次；之后所有候选都用去掉热点段的
+                # vmsgs。不是审核拒绝、或系统提示里没有热点段：行为与原先一致。
+                _stripped = strip_hot_brief(
+                    vmsgs[0].get("content") if isinstance(vmsgs[0], dict) else None)
+                if _stripped:
+                    _hot_done = True
+                    vmsgs = [{"role": "system", "content": _stripped}, vmsgs[1]]
+                    out("AGENT_VISION_NOHOT model=%s key=%s（审核拒绝，"
+                        "去掉热点段后重试一次）" % (m, kid))
+                    status, data = _vision_attempt(m, kv, vmsgs, th, mt)
         except (OSError, ValueError) as e:
             RT.cooldown(ck); tried.append(m)
             out("AGENT_VISION_FAIL model=%s key=%s net=%r" % (m, kid, e))
@@ -8353,18 +8436,35 @@ _GATE_V2_HEAD = (
     "客套、「是的/哈哈/确实」这类不算想说的）\n")
 _GATE_V2_E = ("- E：不用说话，回个表情就够——对方发了图、表情包或好玩/离谱的东西，"
               "你没话可接但想表示看到了\n")
+# 没配字的纯图消息（ask 档专用）：判定模型看不到图，E 选项的说明又明写
+# 「对方发了图…回个表情就够」，于是大多判 E/Y——线上 87 条带图消息判定 E
+# 55 条里 52 条发了看图说话式的文字（2026-12-03）。用户裁决：交给判定模型
+# 按语境判，提示词加「纯图默认不接」的规则，上下文明确在等这张图才例外。
+_GATE_V2_IMGONLY = ("【现在】是一条没配字的图，你看不到图的内容。没配字的图默认不接：输出 N。"
+                    "只有最近的对话明确在等这张图时才例外——你或别人刚要过图、大家正在聊的就是它、"
+                    "它是对你上一个问题的回答；那时有具体的话想说输出 Y%s。\n")
 _GATE_V2_TAIL = ("- Y：接话——这个话题你懂或感兴趣、能接上梗、对方的问题你能答、"
                  "或你能补一句让人觉得有意思/有用的话\n"
                  "判断依据：最近几行里如果有两三个人在短句往来，那他们在聊自己的事（N）；"
                  "只有当话题确实在等人接、或你真的有具体的话想说时才 Y。只输出 %s。")
 
 
-def _gate_system(persona_name):
+def _img_only_msg(msg):
+    """没配字的纯图消息：带图，且文字去掉 [图片] / [图片n] 占位后什么都不剩。"""
+    return bool(msg.get("image_urls")) and re.fullmatch(
+        r"(?:\[图片\d*\]|\s)*", str(msg.get("text") or "")) is not None
+
+
+def _gate_system(persona_name, img_only=False):
     """判定提示词。「回个表情就够」这个选项只在表情回应开着、且用户允许只挂表情
-    不说话时才给——表情挂不了或用户要它总说话时，这个选项只会让消息白白沉默。"""
+    不说话时才给——表情挂不了或用户要它总说话时，这个选项只会让消息白白沉默。
+    img_only：这条是没配字的纯图消息（判定模型看不到图）——加「纯图默认不接、
+    上下文在等才例外」的规则；False 时输出与从前逐字相同。"""
     name = persona_name or "智谱娘"
     e_on = _gate_e_allowed()
     return ((_GATE_V2_HEAD % (name, name)) + (_GATE_V2_E if e_on else "")
+            + (_GATE_V2_IMGONLY % ("，只想表示看到了输出 E" if e_on else "")
+               if img_only else "")
             + (_GATE_V2_TAIL % ("N、E 或 Y" if e_on else "N 或 Y")))
 
 
@@ -8381,7 +8481,10 @@ def _reply_gate_v2(daemon, msg, messages, persona_name):
         _lu = msg.get("_gate_lean_user")
         if isinstance(_lu, str) and _lu:
             user = _lu
-    _sys = _gate_system(persona_name)
+    # 没配字的纯图消息只给 ask 档加「默认不接」规则（判定模型看不到图）；
+    # all / all_prob 档不看这条（图已带描述或另有概率闸管着）
+    img_only = vision_enabled() and vision_mode() == "ask" and _img_only_msg(msg)
+    _sys = _gate_system(persona_name, img_only=img_only)
     if _lean:
         _sys += ("\n（说明：下面的历史只截取了最近 %d 条，更早的对话没有带；"
                  "判断以【现在】这条和这几条为准。）" % gate_v2_hist_lines())
@@ -8667,10 +8770,17 @@ _GATE_Y_NOTE = ("\n\n（系统提示·本次：刚才的插话判定结论是「
                 "那是你看过同一段历史后的判断，照它正常回应，不要又改口不说话。）")
 
 
-def _generate_reply_v2(daemon, msg, messages, gate=""):
+def _generate_reply_v2(daemon, msg, messages, gate="", *, vision=None):
     """v2 主调用 + 策略层。返回 (model, reply)；reply 是旧协议文本，交给后面的
     既有管线（parse_reply / 去重 / 出站清洗 / 发送）处理。
-    gate：闲聊触发的插话判定结论（'E' 回个表情就够 / 'Y' 有话想说），带进提示词。"""
+    gate：闲聊触发的插话判定结论（'E' 回个表情就够 / 'Y' 有话想说），带进提示词。
+    vision：仅限关键字。None＝纯文字（原有行为，函数行为与传给模型的 messages
+    逐字不变）；(image_urls, record) 二元组＝这条回复要看图——所有模型调用
+    （含后面的必须回应重问、只挂表情重问、长度压缩，以及 JSON 重试）都走
+    call_vision 带图进行，不能退成不带图的纯文字调用（模型没看到图会瞎编）。
+    首次调用失败写在 msg["_vision_state"]：nothing（记录的图全是 GIF 表情，
+    不算失败）/ fail（真失败，msg["_vision_err"] 存原因），两种都返回
+    (None, None) 由调用方走原有失败分支；成功置 "ok"，照常走后面的策略层。"""
     text_ctx = str(msg.get("text", ""))
     direct = msg.get("trigger_reason") in ("at", "reply_to_bot")
     use_json = reply_json_on()
@@ -8683,6 +8793,12 @@ def _generate_reply_v2(daemon, msg, messages, gate=""):
         msgs[0]["content"] += _GATE_Y_NOTE
 
     def _call(_msgs):
+        if vision is not None:
+            # call_vision 自己会遍历整条候选链：失败异常直接上抛、由首次调用
+            # 的包装接住——不在这里做「两次尝试 + sleep(2)」（旧直通路径只调
+            # 一次，外层再包等于失败后睡 2 秒把整条候选链再撞一遍）
+            return call_vision(_msgs, vision[0], daemon=daemon,
+                               record=vision[1])
         last = None
         for _ in range(2):
             try:
@@ -8691,6 +8807,18 @@ def _generate_reply_v2(daemon, msg, messages, gate=""):
                 last = e
                 time.sleep(2)
         raise last
+
+    def _retry(_msgs):
+        """策略层的重试调用。看图模式下失败不外抛：保留上一次成功的
+        (model, raw)（返回 None），不让这条已经看过图的消息丢掉；纯文字
+        模式异常照旧上抛（原有行为逐字不变）。"""
+        if vision is None:
+            return _call(_msgs)
+        try:
+            return _call(_msgs)
+        except Exception as e:
+            out("AGENT_VISION_RETRY_FAIL msg_id=%s %r" % (msg["id"], e))
+            return None
 
     def _with_note(note):
         """把一条系统提示并进 user 消息末尾——保持 system/user 两条的常规形状
@@ -8711,19 +8839,40 @@ def _generate_reply_v2(daemon, msg, messages, gate=""):
         ok, obj = _parse_reply_json(raw)
         return _json_to_legacy(obj) if ok else None
 
-    model, raw = _call(msgs)
+    if vision is None:
+        model, raw = _call(msgs)
+    else:
+        # 看图模式的首次调用单独包一层：失败写给 _vision_state 交给调用方
+        # 分流（nothing→不算失败、fail→真失败），不在这里降级纯文字；
+        # 纯文字路径不写这个键（与改动前一样，不在 msg 上留新键）
+        try:
+            model, raw = _call(msgs)
+        except _VisionNothing:
+            msg["_vision_state"] = "nothing"
+            return None, None
+        except Exception as e:
+            msg["_vision_state"] = "fail"
+            msg["_vision_err"] = repr(e)[:160]
+            return None, None
+        msg["_vision_state"] = "ok"
     reply = _understand(raw)
     if reply is None:
         out("AGENT_JSON_RETRY msg_id=%s head=%.40s"
             % (msg["id"], str(raw)[:40].replace("\n", " ")))
-        model, raw2 = _call(_with_note(
+        _r2 = _retry(_with_note(
             "（系统提示：你上一次的输出不是要求的 JSON 对象。重新输出："
             "只输出那个 JSON 对象，不要任何其它文字。）"))
-        reply = _understand(raw2)
-        if reply is None:
-            # 仍不是 JSON：按文本协议理解这次输出（模型多半还是写了能用的回复）
+        if _r2 is not None:
+            model, raw2 = _r2
+            reply = _understand(raw2)
+            if reply is None:
+                # 仍不是 JSON：按文本协议理解这次输出（模型多半还是写了能用的回复）
+                out("AGENT_JSON_FALLBACK msg_id=%s（按文本协议处理）" % msg["id"])
+                reply = raw2
+        else:
+            # 看图模式重试失败：保留上一次成功的输出，按文本协议处理，不让消息丢掉
             out("AGENT_JSON_FALLBACK msg_id=%s（按文本协议处理）" % msg["id"])
-            reply = raw2
+            reply = raw
 
     if direct and direct_must_reply():
         # 策略层：直接对话必须回应（设置项，默认开）。戳一戳 / 裸@ 这类没有实质
@@ -8741,15 +8890,18 @@ def _generate_reply_v2(daemon, msg, messages, gate=""):
         if silent or (only_react and not trivial):
             out("AGENT_MUST_REPLY_RETRY msg_id=%s why=%s"
                 % (msg["id"], "wait" if is_wait else ("silent" if silent else "react-only")))
-            _m2, raw3 = _call(_with_note(_MUST_REPLY_NOTE))
-            reply3 = _understand(raw3)
-            if reply3 is None:
-                reply3 = raw3
-            t3, _s3, _mm3, _d3, _g3 = parse_reply(reply3)
-            if t3 and t3 != "WAIT":
-                model, reply = _m2, reply3
-            else:
-                out("AGENT_MUST_REPLY_FAIL msg_id=%s（重试后仍未回应）" % msg["id"])
+            _r3 = _retry(_with_note(_MUST_REPLY_NOTE))
+            if _r3 is not None:
+                _m2, raw3 = _r3
+                reply3 = _understand(raw3)
+                if reply3 is None:
+                    reply3 = raw3
+                t3, _s3, _mm3, _d3, _g3 = parse_reply(reply3)
+                if t3 and t3 != "WAIT":
+                    model, reply = _m2, reply3
+                else:
+                    out("AGENT_MUST_REPLY_FAIL msg_id=%s（重试后仍未回应）" % msg["id"])
+            # 看图模式重试失败：保留上一次成功的回复（model/reply 不动），不外抛
 
     # 「只挂表情不说话」没开（默认）：旁观回复只挂了表情 → 请它说一句。
     # 从前的机器人总是说话、表情只作点缀，这里保持一致；直接对话的情况上面已经处理过
@@ -8757,14 +8909,17 @@ def _generate_reply_v2(daemon, msg, messages, gate=""):
         _t5, _s5, _m5, _d5, _g5 = parse_reply(reply)
         if (not _t5) and (bool(_s5) or bool(_REACT_MARK_RE.search(reply))):
             out("AGENT_REACT_ONLY_RETRY msg_id=%s (未开启「只挂表情不说话」)" % msg["id"])
-            _m6, raw6 = _call(_with_note(
+            _r6 = _retry(_with_note(
                 "（系统提示：你这次只挂了表情没有说话。请用你的口吻回一句话——不知道说什么"
                 "就简短应一声。%s）" % ("仍然只输出要求的 JSON 对象。" if use_json else "")))
-            reply6 = _understand(raw6)
-            if reply6 is None:
-                reply6 = raw6
-            if parse_reply(reply6)[0] and reply6 != "[WAIT]":
-                model, reply = _m6, reply6
+            if _r6 is not None:
+                _m6, raw6 = _r6
+                reply6 = _understand(raw6)
+                if reply6 is None:
+                    reply6 = raw6
+                if parse_reply(reply6)[0] and reply6 != "[WAIT]":
+                    model, reply = _m6, reply6
+            # 看图模式重试失败：保留上一次成功的回复（model/reply 不动），不外抛
 
     # 长度兜底：设置页「闲聊回复长度上限」在 v2 下照样管用。生成时已经按上限
     # 要求过（见 json_rule_text）；还是超了就带要求重试一次，仍按结构化输出。
@@ -9376,23 +9531,48 @@ def _process_impl(daemon, msg):
                msg.get("trigger_reason") or "-",
                len(msg.get("image_urls") or []),
                1 if msg.get("_fwd_record") else 0))
-        try:
-            model, reply = call_vision(messages, msg["image_urls"], daemon=daemon,
-                                       record=bool(msg.get("_fwd_record")))
-        except _VisionNothing:
-            # 转发记录里的图全是 GIF 表情、已按规则跳过：不算失败、不注入更正
-            # 注——后面的文本链照常生成（记录文字本身还在，模型按文字回复）
-            reply = None
-            _vision_nothing = True
-        except Exception as e:
-            out("AGENT_VISION_FALLBACK %r" % e)
-            reply = None
-            # 降级纯文本链前必须纠正"图已附/图就在下方"类提示（build_messages
-            # 对带图消息/引用并图注入过）：模型实际上看不到图，却被告知图就在
-            # 下方——于是老实回答"没看到图/图挂了"，用户看着明晃晃的图觉得
-            # 机器人瞎（2026-11-17 用户实测截图："继续""重试"连发被回没图）。
-            # 改为如实告知图传输失败 + 引导重发，观感从"装瞎"变"网络问题"。
-            _vision_fail_note(messages)
+        if reply_v2_on():
+            # v2：看图后走与文字回复同一套策略层——结构化输出规则、判定的
+            # E/Y 附注、长度上限都在 _generate_reply_v2 里，重试也带图
+            # （不能退成纯文字调用，模型没看到图会瞎编）。首次调用失败由它
+            # 写 msg["_vision_state"]（nothing/fail）返回 (None, None)。
+            try:
+                model, reply = _generate_reply_v2(
+                    daemon, msg, messages, gate=_gate_note,
+                    vision=(msg["image_urls"], bool(msg.get("_fwd_record"))))
+            except Exception as e:
+                out("AGENT_VISION_FALLBACK %r" % e)
+                reply = None
+                _vision_fail_note(messages)
+            _vst = msg.pop("_vision_state", None)
+            if _vst == "nothing":
+                # 转发记录里的图全是 GIF 表情：不算失败、不注入更正注——
+                # 后面的文本链照常生成（记录文字本身还在，模型按文字回复）
+                reply = None
+                _vision_nothing = True
+            elif _vst == "fail":
+                out("AGENT_VISION_FALLBACK %s"
+                    % str(msg.pop("_vision_err", None) or "-"))
+                reply = None
+                _vision_fail_note(messages)
+        else:
+            try:
+                model, reply = call_vision(messages, msg["image_urls"], daemon=daemon,
+                                           record=bool(msg.get("_fwd_record")))
+            except _VisionNothing:
+                # 转发记录里的图全是 GIF 表情、已按规则跳过：不算失败、不注入更正
+                # 注——后面的文本链照常生成（记录文字本身还在，模型按文字回复）
+                reply = None
+                _vision_nothing = True
+            except Exception as e:
+                out("AGENT_VISION_FALLBACK %r" % e)
+                reply = None
+                # 降级纯文本链前必须纠正"图已附/图就在下方"类提示（build_messages
+                # 对带图消息/引用并图注入过）：模型实际上看不到图，却被告知图就在
+                # 下方——于是老实回答"没看到图/图挂了"，用户看着明晃晃的图觉得
+                # 机器人瞎（2026-11-17 用户实测截图："继续""重试"连发被回没图）。
+                # 改为如实告知图传输失败 + 引导重发，观感从"装瞎"变"网络问题"。
+                _vision_fail_note(messages)
     # A：裸@带图且图看不了 → 表情回应（戳一戳式）。此前落文本链，模型
     # 对着「已并进本条（见下方图片）」的提示说"图我这边没显示出来"——
     # 图挂了就别硬回，表情回应最像真人（用户实测连着两次都这么说）。

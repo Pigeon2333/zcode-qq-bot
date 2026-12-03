@@ -167,14 +167,21 @@ def run_case(msg, mode="ask", prob=0.0, vision_on=True, vision_raise=None,
     search_fn 打桩 search_web（返回 (文本, backend)）；build_raise 让
     build_messages 抛异常（Z-25 error 用例）。send_boom=True 时桩 daemon 的
     send 抛异常（发送段 error 用例）；gdf_empty=True 时跨会话复读断路器
-    把文字全部丢掉（走到最终收尾却什么都没发的用例）。"""
+    把文字全部丢掉（走到最终收尾却什么都没发的用例）。
+    2026-12-03 起识图成功后回复走 _generate_reply_v2 策略层（vision=…）：
+    不再桩掉 _generate_reply_v2（真身才知道怎么带图、怎么记 _vision_state），
+    打桩面改为 call_vision + call_glm_with_fallback（纯文字链）；识图桩返回
+    合法 JSON（say=["识图回复"]，真身的结构化解析照常吃掉）；rec["v2msgs"]
+    改记纯文字链收到的 messages（第 10 组看的是文字链系统提示里的搜索结果）。"""
     rec = {"vcalls": [], "v2msgs": [], "contents": [], "search": []}
 
     def _cv(messages, image_urls, daemon=None, record=False):
         rec["vcalls"].append({"urls": list(image_urls or []), "record": record})
         if vision_raise is not None:
             raise vision_raise
-        return "vm", "识图回复"
+        return "vm", ('{"want":2,"say":["识图回复"],"emoji":null,"memory":[],'
+                      '"wait":false,"voice":false,"sticker":null,'
+                      '"quiet_minutes":null,"actions":[]}')
 
     def _bm(daemon, m, ctx_k=32):
         if build_raise is not None:
@@ -184,12 +191,12 @@ def run_case(msg, mode="ask", prob=0.0, vision_on=True, vision_raise=None,
         rec["contents"].append(msgs[0]["content"])
         return msgs, "P"
 
-    def _v2(daemon, m, messages, gate=""):
-        rec["v2msgs"].append(messages)
+    def _glm(messages, *a, **k):
+        rec["v2msgs"].append([dict(x) for x in messages])
         return "m2", v2_reply
 
     stubs = dict(build_messages=_bm, call_vision=_cv,
-                 _generate_reply_v2=_v2,
+                 call_glm_with_fallback=_glm,
                  _caption_enqueue=lambda *a, **k: None,
                  _caption_get=lambda *a, **k: None,
                  reply_v2_on=lambda: v2,

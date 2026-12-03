@@ -660,7 +660,8 @@ with patched(A, log_usage=lambda *x, **k: None, _log_context_dump=lambda *x, **k
         and asks[2][2]["max_tokens"] == 8192, [(a[0], a[2]) for a in asks])
     _c0 = asks[0][3][1]["content"]
     chk("11b 图片以本地化后的数据直传，接地指令仍拼在文字后面",
-        isinstance(_c0, list) and "必须先看懂图片" in _c0[0]["text"]
+        isinstance(_c0, list) and "先看懂图再回" in _c0[0]["text"]
+        and "别看图说话" in _c0[0]["text"]
         and _c0[1]["image_url"]["url"].startswith("data:image/png;base64,")
         and asks[0][3][0]["content"] == "S", _c0[0]["text"][-20:] if isinstance(_c0, list) else type(_c0))
     asks.clear()
