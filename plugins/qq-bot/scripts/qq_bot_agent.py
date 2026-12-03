@@ -30,6 +30,7 @@ import json
 import logging
 import os
 import pathlib
+import random
 import re
 import socket
 import ssl
@@ -134,6 +135,7 @@ API_KEY_PATH = os.path.join(DATA_DIR, "zhipu_api_key")
 PERSONA_COLLECTION_PATH = os.path.join(DATA_DIR, "personas", "collection.json")
 STYLE_PATH = os.path.join(DATA_DIR, "styles", "current_style.md")
 STICKERS_PATH = os.path.join(DATA_DIR, "stickers.json")
+STICKER_USES_PATH = os.path.join(DATA_DIR, "sticker_uses.json")
 MEMORY_STREAM_PATH = os.path.join(DATA_DIR, "memory_stream.jsonl")
 MODEL_CHAIN_PATH = os.path.join(DATA_DIR, "model_chain.json")
 MODEL_ROUTES_PATH = os.path.join(DATA_DIR, "model_routes.json")
@@ -1407,6 +1409,49 @@ def reaction_allowed():
     return bool(on), [str(e) for e in ems if str(e) in C.REACT_EMOJI_IDS]
 
 
+def sticker_rate():
+    """表情包使用频率（C1，默认关=维持现状）：返回 (开关, 概率)。
+    开关只认布尔 True（界面存 1 不算开，防手改文件误开）；概率非数字/负数
+    回默认 0.3，大于 1 取 1.0。"""
+    cfg = load_json_const(REPLY_CONFIG_PATH, {})
+    enabled = cfg.get("sticker_rate_enabled") is True
+    prob = cfg.get("sticker_rate_prob", 0.3)
+    try:
+        prob = float(prob)
+    except (TypeError, ValueError):
+        prob = 0.3
+    if prob < 0:
+        prob = 0.3
+    if prob > 1:
+        prob = 1.0
+    return enabled, prob
+
+
+# 主人明确要表情（C3）：动词＋量词（可省）＋表情类名词；动词前紧跟「不/别/
+# 要/禁/止/许/准/的」视为否定或指代、不算索要。
+_OWNER_STICKER_REQ_RE = re.compile(
+    r"(?<![不要别禁止许准的])(?:发|来|给(?:我|你|大家)?|整|甩|丢)"
+    r"(?:我)?(?:一)?[个张点些]?(?:表情包|表情图|表情|斗图)"
+    r"|(?:表情包|表情)(?:呢|看看|来一[个张])")
+
+
+def sticker_roll_apply(msg):
+    """每条消息掷一次表情包频率（C3，process() 入口处调用）：
+    开关关 → 不做任何事（不往 msg 挂键＝这条消息不受频率限制）；
+    开关开 → msg["_sticker_roll"] = 掷点结果；主人明确要表情直接挂 True。
+    同一条消息后面所有读取都只看这个键。"""
+    try:
+        enabled, prob = sticker_rate()
+        if not enabled:
+            return
+        if is_owner(msg) and _OWNER_STICKER_REQ_RE.search(str(msg.get("text") or "")):
+            msg["_sticker_roll"] = True
+            return
+        msg["_sticker_roll"] = (random.random() < prob)
+    except Exception as e:
+        out("AGENT_STICKER_ROLL_FAIL %r" % e)
+
+
 def _react_target_id(msg):
     """表情回应挂哪条（Z-29）：触发消息是引用回复（has_reply 且 reply_id
     非空）→ 挂被引用的那条（主人引用某条说「给这条点赞」就挂那条）；
@@ -2469,10 +2514,30 @@ def fav_pool_name():
         return ""
 
 
+def sticker_menu_cap():
+    """每库最多注入张数（2026-12-03 用户裁决：默认不限＝0，设了上限才截断）。
+    口径照 qq_daemon._img_fetch_limit：None/布尔 → 0；int() 失败 → 0（全出）；
+    负数 → 0；大于 200 → 200（提示词体积保护）。即 12.5 → 12、"20" → 20、
+    "abc" → 0、true → 0——与管理台 GET/POST 的 int() 口径一致。"""
+    raw = load_json_const(REPLY_CONFIG_PATH, {}).get("sticker_menu_cap")
+    if raw is None or isinstance(raw, bool):
+        return 0
+    try:
+        v = int(raw)
+    except (TypeError, ValueError):
+        return 0
+    if v < 0:
+        return 0
+    return min(v, 200)
+
+
 def sticker_menu(active_persona=""):
     """表情包菜单：当前人设专属库 + 通用库 + 本账号 QQ 收藏库（收藏库可用
-    stickers.json 顶层 _settings.fav_enabled 关闭，默认启用）。"""
+    stickers.json 顶层 _settings.fav_enabled 关闭，默认启用）。
+    每库默认不限——库里有多少展示多少；设了 sticker_menu_cap 上限才截断
+    （2026-12-03 用户裁决，取代先前的 12/20 写死值）。"""
     data = load_json_const(STICKERS_PATH, {})
+    cap = sticker_menu_cap()
     rows = []
     if isinstance(data, dict):
         fav = fav_pool_name()
@@ -2489,7 +2554,7 @@ def sticker_menu(active_persona=""):
         if fav and fav_on and isinstance(data.get(fav), dict):
             groups.append(("QQ收藏", data[fav].get("items", [])))
         for label, items in groups:
-            for it in items[:12]:
+            for it in (items[:cap] if cap > 0 else items):
                 rows.append("id=%s tags=%s desc=%s（%s）" % (
                     it.get("id"), ",".join(it.get("tags", [])),
                     it.get("desc", ""), label))
@@ -2586,25 +2651,28 @@ def describe_all_stickers():
         _sticker_describing["running"] = False
 
 
-def sticker_file_path(sid, active_persona=""):
-    """按 id 在 专属库→通用库→QQ收藏库 中查找文件路径；找不到返回 None。"""
+def sticker_lookup(sid, active_persona=""):
+    """按 id 在 专属库→通用库→QQ收藏库 中查找：返回 (文件路径, 池名) 或 None。
+    池名：专属库记 active_persona、通用库记 "_global"（旧扁平结构同）、
+    收藏库记 fav_pool_name()；专属库与通用库有同一个 id 时记在命中的那一个
+    （查找顺序即命中顺序）。发送计数（sticker_uses.json）靠它拿池名。"""
     data = load_json_const(STICKERS_PATH, {})
     if not isinstance(data, dict):
         return None
     pools = []
     if active_persona and isinstance(data.get(active_persona), dict):
-        pools.append(data[active_persona].get("items", []))
+        pools.append((active_persona, data[active_persona].get("items", [])))
     g = data.get("_global")
     if isinstance(g, dict):
-        pools.append(g.get("items", []))
+        pools.append(("_global", g.get("items", [])))
     elif isinstance(data.get("items"), list):  # 兼容旧结构
-        pools.append(data["items"])
+        pools.append(("_global", data["items"]))
     fav = fav_pool_name()
     fav_on = isinstance(data.get("_settings"), dict) \
         and data["_settings"].get("fav_enabled", True)
     if fav and fav_on and isinstance(data.get(fav), dict):
-        pools.append(data[fav].get("items", []))
-    for items in pools:
+        pools.append((fav, data[fav].get("items", [])))
+    for pool, items in pools:
         for it in items:
             if it.get("id") == sid:
                 name = str(it.get("file", ""))
@@ -2620,8 +2688,57 @@ def sticker_file_path(sid, active_persona=""):
                 stickers_root = os.path.realpath(os.path.join(DATA_DIR, "stickers"))
                 if not path.startswith(stickers_root + os.sep):
                     return None
-                return path if os.path.isfile(path) else None
+                return (path, pool) if os.path.isfile(path) else None
     return None
+
+
+def sticker_file_path(sid, active_persona=""):
+    """按 id 在 专属库→通用库→QQ收藏库 中查找文件路径；找不到返回 None。
+    （查找逻辑在 sticker_lookup，这里只回 path——对外行为不变。）"""
+    hit = sticker_lookup(sid, active_persona)
+    return hit[0] if hit else None
+
+
+_STICKER_USES_LOCK = threading.Lock()
+
+
+def _sticker_uses_hit(pairs):
+    """给 (池名, id) 各加一并整批落盘一次（A：用过次数从这一版起计，不做历史
+    回填）。读-改-写在一把锁里；计数出任何异常只记一行日志，绝不影响发送。"""
+    try:
+        with _STICKER_USES_LOCK:
+            data = load_json_const(STICKER_USES_PATH, {})
+            if not isinstance(data, dict):
+                data = {}
+            for pool, sid in pairs:
+                pd = data.get(pool)
+                if not isinstance(pd, dict):
+                    pd = {}
+                    data[pool] = pd
+                key = str(sid)
+                try:
+                    pd[key] = int(pd.get(key, 0) or 0) + 1
+                except (TypeError, ValueError):
+                    pd[key] = 1
+            write_const(STICKER_USES_PATH, json.dumps(data, ensure_ascii=False, indent=2))
+    except Exception as e:
+        out("AGENT_STICKER_USES_FAIL %r" % e)
+
+
+def _send_stickers(daemon, msg, stickers, active_persona, sent_desc):
+    """发送主回复带的表情包并计数（原 _process_impl 发送段抽出的单元）：
+    每张 send_image 入队即给「实际命中的池+id」加一，这一批发完落盘一次；
+    找不到文件的不发也不计。返回实际发出的 (池, id) 列表。"""
+    pairs = []
+    for sid in stickers:
+        hit = sticker_lookup(sid, active_persona)
+        if hit:
+            daemon.send_image(msg["chat_type"], msg["chat_id"], hit[0])
+            pairs.append((hit[1], sid))
+            sent_desc.append("sticker:%d" % sid)
+    if pairs:
+        _sticker_uses_hit(pairs)
+    return pairs
 
 
 
@@ -3530,15 +3647,22 @@ _HR_COMPACT_JSON = (
     "也不拿它当素材\n\n")
 
 
-def _hard_rules_block(security, dedupe):
+def _hard_rules_block(security, dedupe, sticker_relaxed=False):
     """硬性规则整段（含段首「## 硬性规则」与段尾空行），四种变体选一：
     (b) prompt_hard_rules_compact 开 → 压缩版；(a) 去重生效（dedupe，见
     _build_messages_impl 里的 _dedupe_active）→ 各版去掉与 JSON 输出格式重复
     的旧标记格式教学。全关时逐字等于改造前的段。本函数算出完整字符串，
-    调用处经一个 %s 放进大模板。"""
+    调用处经一个 %s 放进大模板。
+    sticker_relaxed（C5）：表情包频率掷中时把「约七八条最多一次」那句换成
+    「有贴合语境的才发、没有就不发」，其余文字原样、仍是单行；False＝原文。"""
     if prompt_hard_rules_compact_on():
-        return (_HR_COMPACT_JSON if dedupe else _HR_COMPACT) % security
-    return (_HR_FULL_JSON if dedupe else _HR_FULL) % security
+        text = (_HR_COMPACT_JSON if dedupe else _HR_COMPACT) % security
+    else:
+        text = (_HR_FULL_JSON if dedupe else _HR_FULL) % security
+    if sticker_relaxed:
+        text = text.replace("约七八条回复最多一次", "有贴合语境的才发、没有就不发")
+        text = text.replace("约七八条最多一次", "有贴合语境的才发、没有就不发")
+    return text
 
 
 def _gate_lean_user(hist_block, legend, hist_note, lead, now_body, rt_note):
@@ -4031,18 +4155,31 @@ def _build_messages_impl(daemon, msg, ctx_k=32, v2=False):
                   "仅供内部判断（见下方硬性规则「时刻保密」）——绝不把具体钟点说出口。"
                   % (_tinfo["iso"], _tinfo["weekday"], _tinfo["clock12"],
                      _tinfo["clock24"], _tinfo["tz"]))
-    # （_aware 环境感知块已提前到档位选择之前——动态上下文预算需要先知道注入量）
+    # 表情包频率（C3/C4）：掷点结果挂在 msg["_sticker_roll"]（process() 入口掷、
+    # 每条一次）。没有键＝不受频率限制（开关关、主动消息/追聊/定时任务路径）→
+    # 照常注入；True＝掷中，注入且克制规则换成「有贴合语境的才发、没有就不发」；
+    # False＝没掷中 → 整段「## 可用表情包」连同菜单都不出现（不留多余空行）。
+    _roll = msg.get("_sticker_roll")
+    _sticker_sec = ""
+    if _roll is None or _roll:
+        _sticker_sec = "## 可用表情包\n%s" % sticker_menu(active_name)
     system = (
         head_line + "\n" + _time_line + "\n"
         + (naming_lines() + "\n" if naming_lines() else "")
         + _aware
         + "\n%s%s%s%s%s%s%s\n\n"
         "%s"          # 硬性规则整段：_hard_rules_block 按开关选一份完整变体
-        "%s## 可用表情包\n%s"
+        "%s%s"        # 画图/设备规则 ＋ 表情包段（没掷中＝整段为空）
         % (global_block, persona_block, style_block, evolved_block, mem_block,
-           skip_block, guard_block, _hard_rules_block(security, _dedupe_active),
-           draw_rule, sticker_menu(active_name))
+           skip_block, guard_block,
+           _hard_rules_block(security, _dedupe_active, _roll is True),
+           draw_rule, _sticker_sec)
     )  # 占位符按序对应；表情回应教学单独拼（开启才教，动态表情集）
+    if not _sticker_sec:
+        # 没掷中＝表情包段整段不出现：规则段尾的换行与后面语音教学前导的
+        # 空行会在原位置叠加出多余空行——核心段收干净，让原位置恰好剩
+        # 一个空行（段落之间都是恰好一个空行）
+        system = system.rstrip("\n")
     # 语音能力提示按插件启用状态追加（不得拼进上面的 % 模板——会改变占位符计数）。
     # 规则文本自身不带前导分隔，补两个换行——此前直接接在表情包清单最后一行
     # 后面，模型把它读成某张表情包说明的一部分
@@ -8657,7 +8794,11 @@ def process(daemon, msg):
     """薄包装（Z-25）：带图消息收尾打一条 AGENT_IMG_END——「带图消息最终回没
     回」一行就能算（outcome=text|reaction|wait|silent|error）。不带图零开销
     直通；带图记起始时间，异常记 outcome=error 后原样重抛不吞。结果由
-    _process_impl 写在 msg["_img_out"]（没写=silent）、看没看图写 msg["_img_looked"]。"""
+    _process_impl 写在 msg["_img_out"]（没写=silent）、看没看图写 msg["_img_looked"]。
+    这也是每条消息进 agent 处理流程的入口（主循环与并发两条路径都只走这里）：
+    表情包使用频率在这里掷一次（C3），结果挂 msg["_sticker_roll"]，后面所有
+    读取（菜单注入/发送剥离）只看这个键。"""
+    sticker_roll_apply(msg)
     if not msg.get("image_urls"):
         return _process_impl(daemon, msg)
     _t0 = time.time()
@@ -9680,6 +9821,12 @@ def _process_impl(daemon, msg):
             and not (_DEVCTRL_AUTH["ok_until"] > time.time()) \
             and not _tool_loop_on():
         _devctrl_ask_by_mark(daemon, msg)
+    # 频率掷点没中（C6）：主回复不带表情包——菜单在提示词阶段就没给过它。
+    # 放在硬频控之前＝重试/守卫链（连贯性重试等）的最终 sticker 结果在这里
+    # 收口；没有键＝不受频率限制（开关关/非主回复路径），行为与从前一致。
+    if msg.get("_sticker_roll") is False and stickers:
+        stickers = []
+        out("AGENT_STICKER_ROLL_OFF msg_id=%s" % msg["id"])
     # 硬频控：同会话 3 分钟内已发过表情则丢弃本次（防高频）
     now_t = time.time()
     last_t = _sticker_rate.get("%s_%s" % (msg["chat_type"], msg["chat_id"]), 0)
@@ -9793,11 +9940,7 @@ def _process_impl(daemon, msg):
                     if _inj["persona"] and _inj["mids"]:
                         _evolve_watch_register(daemon, msg, _inj["persona"], _inj["mids"])
         if stickers:
-            for sid in stickers:
-                path = sticker_file_path(sid, active_persona)
-                if path:
-                    daemon.send_image(msg["chat_type"], msg["chat_id"], path)
-                    sent_desc.append("sticker:%d" % sid)
+            _send_stickers(daemon, msg, stickers, active_persona, sent_desc)
         if memo:
             for _m in memo:  # 一条回复的多条记忆逐条入库（parse_reply 最多给 3 条）
                 _emit_memo(daemon, msg, _m)

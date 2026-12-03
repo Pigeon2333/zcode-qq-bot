@@ -49,6 +49,7 @@ STYLE_PATH = os.path.join(DATA_DIR, "styles", "current_style.md")
 MEMORY_STREAM_PATH = os.path.join(DATA_DIR, "memory_stream.jsonl")
 KEYS_PATH = os.path.join(DATA_DIR, "api_keys.json")
 STICKERS_PATH = os.path.join(DATA_DIR, "stickers.json")
+STICKER_USES_PATH = os.path.join(DATA_DIR, "sticker_uses.json")
 EVOLVED_PATH = os.path.join(DATA_DIR, "styles", "evolved.json")
 PERSONA_ROUTES_PATH = os.path.join(DATA_DIR, "persona_routes.json")
 MEMBER_PROFILES_PATH = os.path.join(DATA_DIR, "member_profiles.json")
@@ -5114,18 +5115,35 @@ async function addMemo(){
  setTimeout(()=>cid.focus(),30)}
 async function clearMem(){if(!await dlgConfirm({title:'清空记忆流水',body:'确认清空记忆流水？此操作不可恢复。',okText:'清空',danger:true}))return;await api('/api/memory/clear',{method:'POST'});toast('记忆流水已清空');load()}
 let _curPool=null;
+let _stPools=[];
+let _stPoolCount=0;
 async function vStickers(){
  const d=await api('/api/stickers');
  const pools=d.pools||[{id:'_global',label:'通用库'}];
  let cur=_curPool&&pools.find(x=>x.id===_curPool)?_curPool:null;
  if(!cur)cur=(d.pools&&d.pools.find(x=>x.id===(d.pool||'_global')))?(d.pool||'_global'):(d.fav_pool||'_global');
- _curPool=cur;
+ _curPool=cur;_stPools=pools;
  const sel=pools.map(x=>`<option value="${esc(x.id)}" ${x.id===cur?'selected':''}>${esc(x.label)}</option>`).join('');
+ const others=pools.filter(x=>x.id!==cur);
+ const selOther=others.map(x=>`<option value="${esc(x.id)}">${esc(x.label)}</option>`).join('');
  const items=_curPool===(d.pool||'_global')?d.items:(await api('/api/stickers?pool='+encodeURIComponent(cur))).items;
  const rows=stickerRows(items||[],cur);
+ _stPoolCount=(items||[]).length;
+ const rv=await api('/api/reply-config').catch(()=>({}));
+ const ratePct=Math.round(((typeof rv.sticker_rate_prob==='number'?rv.sticker_rate_prob:0.3))*100);
+ const menuCap=(typeof rv.sticker_menu_cap==='number'&&rv.sticker_menu_cap>0)?rv.sticker_menu_cap:0;
  $('#view').innerHTML=head('表情包分库管理：机器人选表情 = 当前人设库 + 通用库 + QQ收藏库（收藏库可开关）')+
  `${d.fav_pool?`<div class="card"><label class="master"><input type="checkbox" ${d.fav_enabled!==false?'checked':''} onchange="toggleFavPool(this.checked)">
   <span><b>QQ收藏表情参与回复</b><div class="k" style="margin-top:3px">关闭后机器人选表情时只用人设库和通用库；收藏库数据与同步功能保留，随时可再开启（下一轮回复即生效）</div></span></label></div>`:''}
+ <div class="card"><label class="master"><input type="checkbox" id="srateon" ${rv.sticker_rate_enabled?'checked':''} onchange="saveStickerRate(this.checked)">
+  <span><b>表情包使用频率</b><div class="k" style="margin-top:3px">开启后按概率随语境使用表情包：没掷中的消息不提供表情菜单、也不会发表情（主人明确要表情时不受这个概率限制）。<b id="srateval">${ratePct}%</b>（100%也不保证每句都发——没有贴合语境的表情宁可不发）</div></span></label>
+  <div id="sratectl" style="display:flex;gap:8px;align-items:center;margin-top:8px;${rv.sticker_rate_enabled?'':'opacity:.45'}">
+   <input type="range" id="srateslide" min="0" max="100" value="${ratePct}" style="flex:1" ${rv.sticker_rate_enabled?'':'disabled'} oninput="stickerRatePaint(this.value)" onchange="saveStickerRate(undefined,this.value)">
+   <input type="number" id="sratenum" min="0" max="100" value="${ratePct}" style="width:64px" ${rv.sticker_rate_enabled?'':'disabled'} oninput="stickerRatePaint(this.value)" onchange="saveStickerRate(undefined,this.value)">
+  </div>
+  <div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--line);display:flex;gap:8px;align-items:center">
+   <span class="k">每库最多注入：<input type="number" id="smenucap" min="0" max="200" value="${menuCap}" style="width:64px" onchange="saveStickerMenuCap(this)"> 张（0 = 不限，库里有多少给模型看多少）</span>
+  </div></div>
  <div class="card">
  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
   <select id="stpool">${sel}</select>
@@ -5134,6 +5152,12 @@ async function vStickers(){
   <label style="margin:0"><input type="file" id="stfile" accept=".jpg,.jpeg,.png,.gif,.webp,.bmp" multiple></label>
   <button class="act" style="margin:0" onclick="uploadStickers()">上传到当前库</button>
   <button class="act ghost" style="margin:0" onclick="syncQQ()">同步 QQ 收藏表情到当前库</button>
+  <span style="display:inline-flex;gap:6px;align-items:center">
+   <span class="k">同步当前表情库到：</span>
+   <select id="stsyncto">${selOther}</select>
+   <button class="act ghost" style="margin:0" ${others.length?'':'disabled'} onclick="syncPools()">同步</button>
+   ${others.length?'':'<span class="k">没有其他表情库</span>'}
+  </span>
  </div>
  <table style="margin-top:14px"><tr><th>预览</th><th>ID</th><th>备注</th><th>标签</th><th>使用</th><th>操作</th></tr>${rows||'<tr><td colspan=6 class="k">库为空</td></tr>'}</table></div>`;
  $('#stpool').onchange=()=>{_curPool=$('#stpool').value;loadStickerPool(_curPool)};
@@ -5189,6 +5213,42 @@ async function syncQQ(){
   const r=await api('/api/stickers/sync-qq',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pool:$('#stpool').value,count:100})});
   toast(r.ok?('同步完成：新增 '+r.added+' 张（拉取 '+r.fetched+'，失败 '+r.failed+'，重复自动跳过）'):('同步失败: '+(r.error||'')),r.ok!==false);load();
  }catch(e){toast('同步失败: '+e,false)}
+}
+function stPoolLabel(id){const p=(_stPools||[]).find(x=>x.id===id);return p?p.label:(id==='_global'?'通用库':id)}
+async function syncPools(){
+ const from=_curPool,to=$('#stsyncto').value;
+ if(!to||to===from){toast('没有其他表情库',false);return}
+ const n=_stPoolCount;
+ if(!await dlgConfirm({title:'同步表情库',body:'把「'+esc(stPoolLabel(from))+'」里的 '+n+' 张表情复制到「'+esc(stPoolLabel(to))+'」？内容相同的会跳过，不会删除或覆盖「'+esc(stPoolLabel(to))+'」里的任何表情。',okText:'同步'}))return;
+ toast('同步中…');
+ try{
+  const r=await api('/api/stickers-sync',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({from,to})});
+  if(r.ok===false){toast('同步失败: '+(r.error||''),false);return}
+  toast('已复制 '+r.copied+' 张到「'+stPoolLabel(to)+'」，跳过 '+r.skipped+' 张（已存在）'+(r.missing?('，'+r.missing+' 张文件缺失已跳过'):''));
+  load();
+ }catch(e){toast('同步失败: '+e,false)}
+}
+function stickerRatePaint(v){
+ v=Math.max(0,Math.min(100,parseInt(v)||0));
+ $('#srateslide').value=v;$('#sratenum').value=v;
+ const t=document.getElementById('srateval');if(t)t.textContent=v+'%';
+}
+function stickerRateEnable(on){
+ const ctl=document.getElementById('sratectl');
+ if(ctl)ctl.style.opacity=on?'1':'.45';
+ ['srateslide','sratenum'].forEach(id=>{const el=document.getElementById(id);if(el)el.disabled=!on});
+}
+async function saveStickerRate(on,probPct){
+ const body={};
+ if(on!==undefined)body.sticker_rate_enabled=!!on;
+ if(probPct!==undefined)body.sticker_rate_prob=Math.max(0,Math.min(100,parseInt(probPct)||0))/100;
+ await saveKV('/api/reply-config',body,'表情包使用频率已保存（下一条消息生效）');
+ if(on!==undefined)stickerRateEnable(on);
+}
+async function saveStickerMenuCap(el){
+ const n=Math.max(0,Math.min(200,parseInt(el.value)||0));
+ const r=await saveKV('/api/reply-config',{sticker_menu_cap:n},'每库注入上限已保存（下一条消息生效）');
+ if(r&&r.ok!==false)el.value=n;   // 保存成功才把钳过的值写回：失败时框里保留原值，与失败提示一致
 }
 /* ---- 长任务进度卡：runTask(label, url, body) → 右下角任务卡轮询直至完成 ----
    后端约定：POST 返回 {task: id}；GET /api/task/status?id= → {phase,pct,msg,done,ok,result} */
@@ -5479,6 +5539,13 @@ def _sticker_pool_items(data, pool):
     return []
 
 
+def _sticker_uses_all():
+    """sticker_uses.json：{"<池>": {"<id>": 次数}}（agent 发送段写）。
+    文件不存在 / 坏 JSON / 结构不对 → 当作空（{}）。"""
+    d = load_json_const(STICKER_USES_PATH, {})
+    return d if isinstance(d, dict) else {}
+
+
 def _sticker_pool_next_id(data, pool):
     entry = data.get(pool) if isinstance(data, dict) else None
     if isinstance(entry, dict) and isinstance(entry.get("next_id"), int):
@@ -5683,6 +5750,113 @@ def sync_qq_favorite_stickers(pool, count):
             failed += 1
     write_const(STICKERS_PATH, json.dumps(data, ensure_ascii=False, indent=2))
     return added, failed, len(urls)
+
+
+def stickers_sync_pools(src_pool, dst_pool):
+    """把源库的表情复制到目标库（2026-12-02 用户裁决：同步=合并——已有的
+    跳过，不删不覆盖）。返回 (copied, skipped, missing)；参数不合法抛
+    ValueError（端点转 400）。
+    - 校验：from/to 都必须是 stickers.json 顶层的池；to 允许是不存在或为空的
+      "_global"（自动建）；"_settings" 不是池；from == to 拒绝；池名沿用
+      upload 的同一把尺（_sticker_pool_ok）。
+    - 去重：目标池里已有「文件内容 sha256 相同」的条目 → skipped。
+    - 复制：新文件落在目标池自己的落盘规则上（_global 在根目录、其余在
+      <池名>/ 子目录；文件名照 upload 用 st_<uuid>，收藏池照 sync-qq 用
+      内容寻名 f_<md5>）；新条目 id 取目标池 next_id 并自增，tags/desc 照抄，
+      uses: 0，added=当前时间戳（与 upload 同格式）。写回用 write_const，
+      重复同步第二次 copied 必为 0（幂等）。"""
+    import hashlib
+    src_pool = str(src_pool or "").strip()
+    dst_pool = str(dst_pool or "").strip()
+    if not src_pool or not dst_pool:
+        raise ValueError("要指定源库和目标库")
+    if src_pool == dst_pool:
+        raise ValueError("源库和目标库不能相同")
+    if src_pool == "_settings" or dst_pool == "_settings":
+        raise ValueError("_settings 不是表情库")
+    for p in (src_pool, dst_pool):
+        if p != "_global" and not _sticker_pool_ok(p):
+            raise ValueError("库名非法：不能用 / \\ : * ? \" < > | 和 ..")
+    data = load_json_const(STICKERS_PATH, {})
+    if not isinstance(data, dict):
+        data = {}
+    src_items = _sticker_pool_items(data, src_pool)
+    if not isinstance(data.get(src_pool), dict) and not src_items:
+        raise ValueError("源库不存在")
+    dst_entry = data.get(dst_pool)
+    if dst_pool != "_global" and not isinstance(dst_entry, dict):
+        raise ValueError("目标库不存在")
+    if not isinstance(dst_entry, dict):
+        # 不存在或为空的 _global（含旧扁平结构）：自动建，旧 items 原样保留
+        dst_entry = {"next_id": _sticker_pool_next_id(data, dst_pool),
+                     "items": _sticker_pool_items(data, dst_pool)}
+        data[dst_pool] = dst_entry
+    root = pathlib.Path(STICKERS_ROOT)
+
+    def _pool_file(it):
+        rel = str(it.get("file", "") or "")
+        if not rel:
+            return None
+        p = (root / rel).resolve()
+        if not str(p).startswith(str(root.resolve()) + os.sep) or not p.is_file():
+            return None
+        return p
+
+    def _digest(p):
+        return hashlib.sha256(p.read_bytes()).hexdigest()
+
+    dst_hashes = set()
+    for it in dst_entry.get("items", []):
+        if not isinstance(it, dict):
+            continue
+        fp = _pool_file(it)
+        if fp is None:
+            continue
+        try:
+            dst_hashes.add(_digest(fp))
+        except OSError:
+            continue
+    copied = skipped = missing = 0
+    for it in src_items:
+        if not isinstance(it, dict):
+            continue
+        src_fp = _pool_file(it)
+        if src_fp is None:
+            missing += 1
+            continue
+        try:
+            raw = src_fp.read_bytes()
+        except OSError:
+            missing += 1
+            continue
+        digest = hashlib.sha256(raw).hexdigest()
+        if digest in dst_hashes:
+            skipped += 1
+            continue
+        ext = src_fp.suffix.lower() or ".png"
+        if dst_pool.startswith("fav_"):
+            name = "f_%s%s" % (hashlib.md5(raw).hexdigest()[:12], ext)
+        else:
+            name = "st_%s%s" % (uuid.uuid4().hex[:12], ext)
+        subdir = root if dst_pool == "_global" else root / dst_pool
+        subdir.mkdir(parents=True, exist_ok=True)
+        (subdir / name).write_bytes(raw)
+        sid = int(dst_entry.get("next_id", 1) or 1)
+        dst_entry["next_id"] = sid + 1
+        dst_entry["items"].append({
+            "id": sid,
+            "file": (name if dst_pool == "_global" else dst_pool + "/" + name),
+            "pool": "" if dst_pool == "_global" else dst_pool,
+            # tags/desc 原样照抄：入库/编辑时已各自校验过（update 允许备注
+            # 200 字、标签 15 个），同步是库间复制、不做入口截断——截断会把
+            # 模型选表情依赖的备注悄悄改短
+            "tags": [str(t) for t in (it.get("tags") or [])],
+            "desc": str(it.get("desc", "") or ""),
+            "uses": 0, "added": int(time.time())})
+        dst_hashes.add(digest)
+        copied += 1
+    write_const(STICKERS_PATH, json.dumps(data, ensure_ascii=False, indent=2))
+    return copied, skipped, missing
 
 
 def proxy_get(host, port, path, token="", timeout=2.5):
@@ -6321,6 +6495,19 @@ class UiHandler(BaseHTTPRequestHandler):
             pool = q.get("pool", "_global")
             data = load_json_const(STICKERS_PATH, {})
             items = _sticker_pool_items(data, pool)
+            # 用过次数（读时叠加，不改 stickers.json）：stickers.json 里的
+            # uses ＋ sticker_uses.json 里 池→id 的计数（agent 发送段写）
+            pool_uses = _sticker_uses_all().get(pool)
+            if not isinstance(pool_uses, dict):
+                pool_uses = {}
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                try:
+                    it["uses"] = int(it.get("uses", 0) or 0) \
+                        + int(pool_uses.get(str(it.get("id")), 0))
+                except (TypeError, ValueError):
+                    pass
             bot_qq = str(C.load_app_config().get("bot_qq") or "").strip()
             fav_pool = ("fav_" + bot_qq) if bot_qq else ""
             fav_present = bool(fav_pool) and isinstance(data.get(fav_pool), dict) \
@@ -6498,6 +6685,18 @@ class UiHandler(BaseHTTPRequestHandler):
                 _vp = min(1.0, max(0.0, float(data.get("vision_prob", 0.3))))
             except (TypeError, ValueError):
                 _vp = 0.3
+            # 表情包使用频率（缺键/坏值 → 默认 0.3）
+            try:
+                _srp = min(1.0, max(0.0, float(data.get("sticker_rate_prob", 0.3))))
+            except (TypeError, ValueError):
+                _srp = 0.3
+            # 每库最多注入张数（缺键/坏值/布尔 → 0＝不限；钳 0–200）
+            _smc_raw = data.get("sticker_menu_cap", 0)
+            try:
+                _smc = 0 if isinstance(_smc_raw, bool) \
+                    else min(200, max(0, int(_smc_raw)))
+            except (TypeError, ValueError):
+                _smc = 0
             # 取图限频上限（用户可设）：缺键/坏值 → 默认（0 = 该项不限）
             try:
                 _rif_m = max(0, min(1000, int(data.get("risk_limit_image_fetch_per_min", 10))))
@@ -6526,6 +6725,9 @@ class UiHandler(BaseHTTPRequestHandler):
                                      "web_search_enabled": data.get("web_search_enabled", False),
                                      "reaction_enabled": data.get("reaction_enabled", True),
                                      "reaction_emojis": data.get("reaction_emojis") or list(C.REACT_EMOJI_IDS),
+                                     "sticker_rate_enabled": data.get("sticker_rate_enabled", False),
+                                     "sticker_rate_prob": _srp,
+                                     "sticker_menu_cap": _smc,
                                      "abuse_guard_enabled": data.get("abuse_guard_enabled", True),
                                      "task_bridge_enabled": data.get("task_bridge_enabled", True),
                                      "remote_control_enabled": data.get("remote_control_enabled", True),
@@ -7698,6 +7900,19 @@ class UiHandler(BaseHTTPRequestHandler):
                     data["chat_probability"] = min(1.0, max(0.0, float(body["chat_probability"])))
                 except (TypeError, ValueError):
                     return self._reply(400, {"ok": False, "error": "chat_probability 必须是数字"})
+            if "sticker_rate_enabled" in body:
+                data["sticker_rate_enabled"] = bool(body["sticker_rate_enabled"])
+            if "sticker_rate_prob" in body:
+                try:
+                    data["sticker_rate_prob"] = min(1.0, max(0.0, float(body["sticker_rate_prob"])))
+                except (TypeError, ValueError):
+                    return self._reply(400, {"ok": False, "error": "sticker_rate_prob 必须是数字"})
+            if "sticker_menu_cap" in body:
+                try:
+                    data["sticker_menu_cap"] = min(200, max(
+                        0, int(body["sticker_menu_cap"])))
+                except (TypeError, ValueError):
+                    return self._reply(400, {"ok": False, "error": "sticker_menu_cap 必须是整数"})
             if "chat_interesting" in body:
                 data["chat_interesting"] = bool(body["chat_interesting"])
             if "vision_enabled" in body:
@@ -8565,6 +8780,17 @@ class UiHandler(BaseHTTPRequestHandler):
                                          "failed": failed, "fetched": total})
             except Exception as e:
                 return self._reply(400, {"ok": False, "error": repr(e)})
+        if u.path == "/api/stickers-sync":
+            # 同步当前表情库到指定表情库（合并：已有的跳过，不删不覆盖）
+            try:
+                copied, skipped, missing = stickers_sync_pools(
+                    body.get("from"), body.get("to"))
+            except ValueError as e:
+                return self._reply(400, {"ok": False, "error": str(e)})
+            except Exception as e:
+                return self._reply(400, {"ok": False, "error": repr(e)})
+            return self._reply(200, {"ok": True, "copied": copied,
+                                     "skipped": skipped, "missing": missing})
         if u.path == "/api/stickers/update":
             pool = str(body.get("pool", "_global")).strip() or "_global"
             sid = body.get("id")
