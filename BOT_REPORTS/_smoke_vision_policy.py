@@ -5,7 +5,8 @@
 
   1  _img_only_msg：[图片]/[图片2]/[图片1] [图片2]/空串（带图）→ 真；
      看这个 [图片] → 假；不带图 → 假                                  [C1]
-  2  _gate_system(p, img_only=False) 与三常量拼接逐字相同；img_only=True
+  2  _gate_system(p, img_only=False) 与常量拼接逐字相同（2026-12-04 起
+     group=True 默认在 TAIL 前多插 _GATE_V2_NOT_ASKED 一段）；img_only=True
      含 _GATE_V2_IMGONLY、位置在 E 与 TAIL 之间；E 不可用时无「输出 E」  [C2]
   3  _reply_gate_v2：ask＋纯图 → 带规则；ask＋配字带图 / all＋纯图 /
      all_prob＋纯图 → 不带                                            [C3]
@@ -150,15 +151,19 @@ chk("1f 不带图 → 假",
 with patched(A, _react_allowed=lambda: True, react_only_on=lambda: True):
     P = "小智"
     g_off = A._gate_system(P, img_only=False)
+    # 「不是在问你」规则（2026-12-04）：group=True（默认）在 TAIL 之前多插
+    # _GATE_V2_NOT_ASKED 一段——期望拼接跟着加这一段
     g_e_expect = ((A._GATE_V2_HEAD % (P, P)) + A._GATE_V2_E
+                  + (A._GATE_V2_NOT_ASKED % (P, P, P, P))
                   + (A._GATE_V2_TAIL % "N、E 或 Y"))
-    chk("2a img_only=False 与三常量拼接逐字相同（E 可用）",
+    chk("2a img_only=False 与常量拼接逐字相同（E 可用，含群聊规则段）",
         g_off == g_e_expect, repr(g_off)[:100])
     g_on = A._gate_system(P, img_only=True)
     g_on_expect = (g_e_expect[:len((A._GATE_V2_HEAD % (P, P)) + A._GATE_V2_E)]
                    + (A._GATE_V2_IMGONLY % "，只想表示看到了输出 E")
+                   + (A._GATE_V2_NOT_ASKED % (P, P, P, P))
                    + (A._GATE_V2_TAIL % "N、E 或 Y"))
-    chk("2b img_only=True 逐字等于 HEAD+E+IMGONLY(%E)+TAIL",
+    chk("2b img_only=True 逐字等于 HEAD+E+IMGONLY(%E)+规则段+TAIL",
         g_on == g_on_expect, repr(g_on)[:100])
     chk("2c IMGONLY 的文本位置在 E 与 TAIL 之间",
         g_on.index("不用说话，回个表情就够") < g_on.index("没配字的图默认不接")
@@ -173,6 +178,7 @@ with patched(A, _react_allowed=lambda: True, react_only_on=lambda: False):
         and (A._GATE_V2_IMGONLY % "") in g_no_e, repr(g_no_e)[:100])
     chk("2e' img_only=False 仍与 E 不可用形态逐字相同",
         A._gate_system(P) == ((A._GATE_V2_HEAD % (P, P))
+                              + (A._GATE_V2_NOT_ASKED % (P, P, P, P))
                               + (A._GATE_V2_TAIL % "N 或 Y")))
 
 # ---------------- 3：_reply_gate_v2 按 ask＋纯图传规则 ----------------

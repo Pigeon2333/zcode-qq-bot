@@ -2813,6 +2813,12 @@ def _interrupt_gate(daemon, msg, persona_name):
         _reply_rule = ("【现在】是引用回复：发言者在回复「%s」的消息（不是回复你）——"
                        "他们在双向对话，默认输出 N；只有内容明显点你名字/向你提问才 Y。"
                        % str(rt.get("sender_name") or "某人")[:16] + nl)
+    # 「不是在问你」规则（2026-12-04）：有条件注入——群聊且满足条件（最近别人的话
+    # 里出现「你」字〔含当前这条〕且机器人 5 分钟内没发过言）才插规则段与处境句；
+    # 否则与改前逐字相同（无条件注入会让判定整体变保守，两轮真实模型对照）。
+    # 年龄用上面取的 10 条 hist 算。
+    _inject = msg.get("chat_type") == "group" and \
+        _not_asked_inject(hist, extra_text=now_line)[0]
     system = (
         "你是QQ群AI机器人「%s」的插话判定器。下面是群最近对话，最后一条【现在】"
         "不是对你说的，你在随机旁观。判断这个话题值不值得「%s」接一句话：" + nl +
@@ -2822,6 +2828,10 @@ def _interrupt_gate(daemon, msg, persona_name):
         "（尤其「没」「告诉我」「你倒是说啊」这类省略主语的接话短句），"
         "说明他们在聊自己的事——哪怕话题有趣也输出 N。" + nl +
         _img_rule + _reply_rule +
+        (((_GATE_V2_NOT_ASKED % (persona_name, persona_name, persona_name, persona_name))
+          + "\n（处境：%s。）" % _bot_presence_fact(_bot_presence_age(hist),
+                                                   who=u"「%s」" % persona_name))
+         if _inject else "") +
         "宁可 N。只输出 Y 或 N，不要其他任何字。") % (persona_name, persona_name)
     user = ("【最近对话】" + nl + "%s" + nl + nl + "【现在】%s") % (hist_block, now_line)
     try:
@@ -3324,6 +3334,73 @@ def _rel_time(delta):
     if delta < 172800:
         return "昨天"
     return "%d天前" % (delta // 86400)
+
+
+def _bot_presence_age(history, now_ts=None):
+    """机器人在这个会话最近一条消息距今多少秒；这份记录里没有机器人的消息返回 None。
+    （「不是在问你」规则用的事实：机器人最近有没有在这个群开过口。只挂表情不是消息，不算。）"""
+    now_ts = time.time() if now_ts is None else now_ts
+    for h in reversed(list(history or [])):
+        if h.get("is_bot"):
+            try:
+                return max(0, int(now_ts - float(h.get("ts") or now_ts)))
+            except (TypeError, ValueError):
+                return 0
+    return None
+
+
+def _bot_presence_fact(age, who=u"你"):
+    """「你的处境」事实句——只陈述事实，不下结论。who 传机器人名时用第三人称（判定提示词里
+    「你」和对话行里的「你」容易混）。"""
+    if age is None:
+        return u"%s最近没在这个群发过话（上面的记录里没有%s的消息）" % (who, u"你" if who == u"你" else u"它")
+    if age < 60:
+        return u"%s刚刚才发过话" % who
+    return u"%s上一条消息发在%s" % (who, _rel_time(age))
+
+
+_NOT_ASKED_SILENT_SEC = 300     # 机器人最近 5 分钟内发过言＝正在参与聊天，不注入「不是在问你」规则
+_NOT_ASKED_SCAN_N = 6           # 只看最近 6 条别人说的话
+_NOT_ASKED_SCAN_SEC = 1800      # 且只看最近 30 分钟内的
+
+_YOU_RE = re.compile(u"你(?!们)")
+
+
+def _you_addressed(text):
+    """只认对某一个人说的「你」：「你们」是对群里所有人说的、「迷你」不是在叫人，都不算。"""
+    t = str(text or "")
+    for m in _YOU_RE.finditer(t):
+        if m.start() == 0 or t[m.start() - 1] != u"迷":
+            return True
+    return False
+
+
+def _not_asked_inject(history, extra_text="", now_ts=None):
+    """要不要把「不是在问你」规则送进提示词。本函数判两个条件，都成立才注入：最近几条别人的话里
+    出现了对某一个人说的「你」字（extra_text 是当前这条消息的文字，旁观判定用）、机器人最近 5 分钟内
+    没在这个群发过言；「只在群聊里用」由调用方判。缺一个就不注入，提示词与从前逐字相同——无条件
+    注入会让判定整体变保守（2026-12-04 两轮真实模型对照）。返回 (是否注入, 机器人上一条消息距今秒数或 None)。"""
+    now_ts = time.time() if now_ts is None else now_ts
+    age = _bot_presence_age(history, now_ts)
+    if age is not None and age < _NOT_ASKED_SILENT_SEC:
+        return False, age
+    if _you_addressed(extra_text):
+        return True, age
+    n = 0
+    for h in reversed(list(history or [])):
+        if h.get("is_bot"):
+            continue
+        try:
+            if now_ts - float(h.get("ts") or now_ts) > _NOT_ASKED_SCAN_SEC:
+                break
+        except (TypeError, ValueError):
+            pass
+        if _you_addressed(h.get("text")):
+            return True, age
+        n += 1
+        if n >= _NOT_ASKED_SCAN_N:
+            break
+    return False, age
 
 
 _HIST_TEXT_V2 = (("[图片]", "（发了张图）"), ("[表情包]", "（表情包）"),
@@ -3877,6 +3954,35 @@ def _build_messages_impl(daemon, msg, ctx_k=32, v2=False):
                 for h in _miss:
                     _caption_enqueue(msg["chat_type"], msg["chat_id"], h["message_id"],
                                      h["image_urls"], allowed=_ok)
+    # 「不是在问你」规则（2026-12-04）：旁观触发（chat_random/wait_follow）的群聊
+    # 防插嘴判定，仅在满足注入条件（最近别人的话里出现「你」字且机器人 5 分钟内
+    # 没发过言）时补规则句与「你的处境」事实句；否则 skip_block 与改前逐字相同
+    # （无条件注入会让判定整体变保守，两轮真实模型对照）。v2 复用上面取过的 _h0
+    # （同一份历史不算两遍）；非 v2 在这里自己取一次。注入与否挂到 msg["_not_asked"]
+    # 供 _reply_gate_v2 复用（True/False 都挂，算的时候出异常就不挂）；年龄照旧挂
+    # msg["_bot_last_age"]（是 int 才挂）。任何异常退回不加的版本，不影响回复。
+    if skip_block and msg.get("chat_type") == "group" \
+            and msg.get("trigger_reason") in ("chat_random", "wait_follow"):
+        try:
+            _ph = _h0
+            if _ph is None:
+                _ph = daemon.history(msg["chat_type"], msg["chat_id"],
+                                     limit=hist_lines_v2() + 2)
+            _inject, _page = _not_asked_inject(_ph, extra_text=msg.get("text"))
+            msg["_not_asked"] = bool(_inject)
+            if isinstance(_page, int):
+                msg["_bot_last_age"] = _page
+            if _inject:
+                _sb = skip_block.replace(
+                    "- 话题与你无关，你本来不会想说这句话",
+                    _ANTI_NOT_ASKED + "- 话题与你无关，你本来不会想说这句话")
+                _sb = _sb.replace(
+                    "如果与你无关、接不上话、或没必要掺和，只输出 [SKIP]",
+                    "对方用「你」说的话，如果你最近没在跟对方说话、也没人 @你或回复你，"
+                    "多半不是在问你——那就不接。如果与你无关、接不上话、或没必要掺和，只输出 [SKIP]")
+                skip_block = _sb + "\n（你的处境：%s。）" % _bot_presence_fact(_page)
+        except Exception:
+            pass
     if msg.get("trigger_reason") == "botloop_probe":
         guard_block = (
             "\n\n## 本次消息性质（互聊试探）\n"
@@ -5060,6 +5166,8 @@ def _proactive_compose(daemon, chat_type, chat_id):
              for h in hist]
     hist_block = "\n".join(lines[-12:]) or "（暂无）"
     label = "群 %s" % chat_id if chat_type == "group" else "私聊对象(QQ:%s)" % chat_id
+    # 「不是在问你」规则（2026-12-04）：有条件注入（同 v2），规则段与事实句同进同退
+    _inject = chat_type == "group" and _not_asked_inject(hist)[0]
     system = (
         "你是QQ里的AI机器人。身份由「全局通用设定」和「当前人设」唯一决定，"
         "严格按人设行动。\n\n## 全局通用设定\n%s\n\n## 当前人设\n%s%s%s\n\n"
@@ -5079,14 +5187,19 @@ def _proactive_compose(daemon, chat_type, chat_id):
         "时间感只用来决定说什么，绝不把具体钟点念出来（几点几分、"
         "\"X点\"、整点都不行），只用早上/中午/晚上这类时段。"
         "输出一句自然、简短、贴合人设的话，"
-        "不要复读之前说过的内容。如果没有合适的话可说，只输出 [SKIP]。"
+        "不要复读之前说过的内容。如果没有合适的话可说，只输出 [SKIP]。%s"
         % (global_base or "（无）", persona or "（无）",
            ("\n\n## 说话风格卡\n" + style) if style else "",
            evolved_block, mem_block,
            ((naming_lines() + "\n\n") if naming_lines() else ""),
-           tstr, label, _HIST_TIME_NOTE))
-    content = ("【%s | 最近对话】\n%s\n%s\n%s\n\n【现在】请你主动发一条消息。"
+           tstr, label, _HIST_TIME_NOTE,
+           # 「不是在问你」规则（2026-12-04）：任务段末尾、满足注入条件才加（与改前逐字相同）
+           ("\n" + _YOU_RULE_PROACTIVE) if _inject else ""))
+    content = ("【%s | 最近对话】\n%s%s\n%s\n%s\n\n【现在】请你主动发一条消息。"
                % (label, hist_block,
+                  # 「你的处境」事实行：与规则段同进同退
+                  ("\n【你的处境】%s。" % _bot_presence_fact(_bot_presence_age(hist)))
+                  if _inject else "",
                   _zcode_context_line(chat_type, chat_id),
                   _weather_proactive_bridge()))
     return [{"role": "system", "content": system},
@@ -5121,6 +5234,10 @@ def _proactive_compose_v2(daemon, chat_type, chat_id):
     hist_block, _lg, _ncap = _render_history_v2(
         hist, time.time(), 30, budget=3500, chat=(chat_type, chat_id))
     label = "这个群" if chat_type == "group" else "和这位对象的对话"
+    # 「不是在问你」规则（2026-12-04）：有条件注入——最近别人的话里出现「你」字且机器人
+    # 5 分钟内没发过言才送进提示词；否则 system/user 与改前逐字相同（无条件注入会让
+    # 判定整体变保守，两轮真实模型对照）。规则段与事实句同进同退。
+    _inject = chat_type == "group" and _not_asked_inject(hist)[0]
     system = (
         "你是QQ里的AI机器人。身份由「全局通用设定」和「当前人设」唯一决定，"
         "严格按人设行动。\n\n## 全局通用设定\n%s\n\n## 当前人设\n%s%s\n\n"
@@ -5138,6 +5255,7 @@ def _proactive_compose_v2(daemon, chat_type, chat_id):
         "- 插一句：正在聊的话题，你恰好有相关的经历或一手信息\n"
         "不算由头（一律不发）：想刷存在感、问候早晚和吃饭、提醒加衣喝水、"
         "没话找话、复述别人已经说过的结论、深夜或清早的寒暄。\n"
+        "%s"
         "拿不准就不发——实际情形是十次里九次都不该发。\n"
         "时间感只用来判断该不该说、说什么；绝不把具体钟点念出来，只用早上/中午/"
         "晚上这类时段。上午/中午绝不说\"今晚/早点休息\"，深夜绝不说\"早上好\"。\n"
@@ -5153,10 +5271,16 @@ def _proactive_compose_v2(daemon, chat_type, chat_id):
         % (global_base or "（无）", persona or "（无）",
            ("\n\n## 说话风格卡\n" + style) if style else "",
            evolved_block, mem_block, tstr, label,
+           # 「不是在问你」规则（2026-12-04）：仅群聊且有注入条件才加，否则为空（与改前逐字相同）
+           (_YOU_RULE_PROACTIVE + "\n") if _inject else "",
            ((naming_lines() + "\n\n") if naming_lines() else "")))
-    content = ("【最近对话（旧→新；每行开头是距现在多久，后面是谁说的）】\n%s\n%s\n%s\n\n"
+    content = ("【最近对话（旧→新；每行开头是距现在多久，后面是谁说的）】\n%s%s\n%s\n%s\n\n"
                "【现在】按上面的要求判断：此刻有没有具体的由头让你说句话？"
-               % (hist_block, _zcode_context_line(chat_type, chat_id),
+               % (hist_block,
+                  # 「你的处境」事实行：与规则段同进同退
+                  ("\n【你的处境】%s。" % _bot_presence_fact(_bot_presence_age(hist)))
+                  if _inject else "",
+                  _zcode_context_line(chat_type, chat_id),
                   _weather_proactive_bridge()))    # 天气插件的素材行，和旧版一样
     return [{"role": "system", "content": system},
             {"role": "user", "content": content}], persona_name
@@ -5198,19 +5322,52 @@ def _parse_proactive_json(text):
 # 改好。跟随「看图模式」开关，不加独立设置。
 _PROACTIVE_IMG_WINDOW = 1800   # 只认最近 30 分钟内发的图
 
+# 「不是在问你」规则（2026-12-04）：群友用「你」说的话未必是对机器人说的——发完图问「你是？」
+# 问的是那张图，或者是在问群里另一个人。用户裁决：只有机器人最近在这个群发过言、或被 @／被回复／
+# 被叫到名字时才算对它说的。四处判断共用同一套说法；私聊不适用（私聊里的话都是对机器人说的）。
+# 2026-12-04 第二轮：真实模型对照显示第一版把判定整体压保守（它刚说过话后对方回「你是？」8/8→1/8、
+# 没有「你」字的普通图 8/8→4/8），改成「先看处境、只针对带「你」字的话、例外在前」的写法。
+_YOU_RULE_PROACTIVE = (
+    "还有一条要对照【你的处境】来看，只针对「别人的话里带着『你』字」这一种情况：\n"
+    "- 你几分钟内刚在这个群说过话、正和人聊着，或者对方 @你、叫你的名字、回复你的话"
+    "——那个「你」就是在说你，照常判断要不要接，和别的消息一样；\n"
+    "- 除此之外（你最近没在这个群开过口，也没人叫你）——对方用「你」说的那句不是对你说的："
+    "多半是在说 TA 自己刚发的东西（发完图问「你是？」「这是什么」「好看吗」），"
+    "或者在问群里的另一个人。别替自己对号入座去回答，这不算由头。\n"
+    "别人的话里没有冲着谁说的「你」字时（分享、吐槽、提问、发图），这条不适用，照常判断。")
+
+_GATE_V2_NOT_ASKED = (
+    "另有一种容易看错的情况：【现在】这条或它前面紧挨着的一两句里，有人用「你」在说话或问话"
+    "（你是？／你是谁／几岁了／在吗），但「%s」并没有刚说过话（比如 5 分钟内）、最近几行里也没人"
+    "@「%s」、回复「%s」或叫它的名字——那个「你」说的是对方自己刚发的东西（刚发的图、刚说的话）"
+    "或者群里的另一个人，不是在问「%s」。这种情况输出 N。\n")
+
+_ANTI_NOT_ASKED = (
+    "- 对方用「你」在说话或问话（你是？／你是谁／几岁了／在吗），但你并没有在跟对方说话"
+    "——上面的记录里你最近没发过话（比如 5 分钟内一条也没发）、没有人@你、回复你或叫你的名字"
+    "——那个「你」多半说的是对方自己刚发的东西（刚发的图、刚说的话）或群里的另一个人，不是在问你；"
+    "别对号入座去回答，必须 [SKIP]\n")
+
 _PROACTIVE_LOOK_TASK = (
     "## 本次任务（把一句接话改好）\n"
     "你刚才判断此刻可以接话，由头是：%s；你写的初稿是：%s。\n"
+    "（你的处境：%s。）\n"
     "对方发的图就在下方。先看图，再结合图和最近的对话把这句接话改好："
     "仍然通常一条、二十来个字，不出现任何标记、括号动作或说明文字，"
-    "不要描述画面。只输出改好的那句接话本身，不要 JSON。")
+    "不要描述画面。只输出改好的那句接话本身，不要 JSON。\n"
+    "注意：图上的字（表情包、配图上写的字）多半是对方借图在说自己刚发的东西、或在跟别人说话，"
+    "不是在问你。你最近没在这个群说过话、也没人 @你或回复你时，图上出现「你是？」「在吗」这类字眼，"
+    "不要当成在问你，不要自我介绍或应一声——初稿如果是这种对号入座的话，说明你误会了由头。"
+    "看过图后如果你发现这句话其实不该接，只输出 [SKIP]。")
 
 _PROACTIVE_LOOK_TASK_FALLBACK = (
     "\n\n（补充任务·覆盖前文所有关于输出格式的说明：你刚才判断此刻可以接话，"
-    "由头是：%s；你写的初稿是：%s。对方发的图就在下方。先看图，再结合图和"
+    "由头是：%s；你写的初稿是：%s。（你的处境：%s。）对方发的图就在下方。先看图，再结合图和"
     "最近的对话把这句接话改好：仍然通常一条、二十来个字，不出现任何标记、"
     "括号动作或说明文字，不要描述画面。只输出改好的那句接话本身，"
-    "不要 JSON、不要代码块。）")
+    "不要 JSON、不要代码块。注意：图上的字多半是对方借图在说自己刚发的东西、或在跟别人说话，"
+    "不是在问你；你最近没在这个群说过话、也没人 @你或回复你时，不要把图上的「你是？」「在吗」"
+    "当成在问你，不要自我介绍或应一声；看过图后如果你发现这句话其实不该接，只输出 [SKIP]。）")
 
 
 def _proactive_look_clean(text):
@@ -5229,8 +5386,9 @@ def _proactive_look_images(daemon, chat_type, chat_id, msgs, anchor, drafts):
     """主动「接话」先看图：判定说发之后，取该会话最近 30 分钟内最新一条
     非机器人、带图、不是转发记录占位的消息（≤2 张），用 call_vision 再调
     一次「结合图把这句接话改好」，用输出替换初稿。没图/看图模式关/调用失败
-    /输出空或含跳过标记 → 原样返回 drafts（行为同现在）。任何异常都不外抛
-    （主动消息不能因这步挂掉）。"""
+    /输出空或含 [WAIT] → 原样返回 drafts（行为同现在）；模型明确输出
+    [SKIP]/[跳过] → 返回 None（看过图后判断不该接，调用方不发）。任何异常
+    都不外抛（主动消息不能因这步挂掉）。"""
     try:
         if not vision_enabled():
             return drafts
@@ -5253,7 +5411,10 @@ def _proactive_look_images(daemon, chat_type, chat_id, msgs, anchor, drafts):
         sys0 = str(msgs[0]["content"])
         head, sep, _tail = sys0.partition("## 本次任务")
         _args = (str(anchor or "").strip(),
-                 " / ".join(str(d) for d in (drafts or [])))
+                 " / ".join(str(d) for d in (drafts or [])),
+                 (_bot_presence_fact(_bot_presence_age(hist, now))
+                  if chat_type == "group"
+                  else u"这是私聊，对方的话都是对你说的"))
         if sep:
             sys_new = head + _PROACTIVE_LOOK_TASK % _args
         else:
@@ -5264,8 +5425,10 @@ def _proactive_look_images(daemon, chat_type, chat_id, msgs, anchor, drafts):
         _m, text = call_vision(vm, urls, daemon=daemon, record=False)
         cleaned = _proactive_look_clean(text)
         _up = cleaned.upper().replace(" ", "")
-        if not cleaned or "[SKIP]" in _up or "[跳过]" in cleaned \
-                or "[WAIT]" in _up:
+        if "[SKIP]" in _up or "[跳过]" in cleaned:
+            out("AGENT_PROACTIVE_VISION_SKIP imgs=%d" % len(urls))
+            return None
+        if not cleaned or "[WAIT]" in _up:
             return drafts
         out("AGENT_PROACTIVE_VISION imgs=%d model=%s" % (len(urls), _m))
         return [cleaned]
@@ -5419,9 +5582,14 @@ def _proactive_tick(daemon):
             out("AGENT_PROACTIVE_REASON chat=%s/%s kind=%s anchor=%.40s"
                 % (chat_type, chat_id, _kind, _anchor))
             # 主动「接话」先看图（2026-12-03，设计 B）：由头带图时再调一次
-            # 视觉把接话改好；没图/看图关/失败时原样返回初稿（零变化）
+            # 视觉把接话改好；没图/看图关/失败时原样返回初稿（零变化）；
+            # 「不是在问你」规则（2026-12-04）：看过图后模型明确 [SKIP] → 不发
             texts = _proactive_look_images(daemon, chat_type, chat_id,
                                            msgs, _anchor, texts)
+            if texts is None:
+                out("AGENT_PROACTIVE_SKIP chat=%s/%s (看过图后判断不该接)"
+                    % (chat_type, chat_id))
+                return
         else:
             msgs, active = _proactive_compose(daemon, chat_type, chat_id)
             _model, reply = call_glm_with_fallback(msgs, "", route="reply")
@@ -8564,17 +8732,22 @@ def _img_only_msg(msg):
         r"(?:\[图片\d*\]|\s)*", str(msg.get("text") or "")) is not None
 
 
-def _gate_system(persona_name, img_only=False):
+def _gate_system(persona_name, img_only=False, group=True, presence=u""):
     """判定提示词。「回个表情就够」这个选项只在表情回应开着、且用户允许只挂表情
     不说话时才给——表情挂不了或用户要它总说话时，这个选项只会让消息白白沉默。
     img_only：这条是没配字的纯图消息（判定模型看不到图）——加「纯图默认不接、
-    上下文在等才例外」的规则；False 时输出与从前逐字相同。"""
+    上下文在等才例外」的规则；False 时输出与从前逐字相同。
+    group=True 表示注入「不是在问你」规则段（2026-12-04，是否注入由调用方按
+    _not_asked_inject 决定）；False 时不加（输出与从前逐字相同）。
+    presence：「处境」事实句，非空时追加在末尾。"""
     name = persona_name or "智谱娘"
     e_on = _gate_e_allowed()
     return ((_GATE_V2_HEAD % (name, name)) + (_GATE_V2_E if e_on else "")
             + (_GATE_V2_IMGONLY % ("，只想表示看到了输出 E" if e_on else "")
                if img_only else "")
-            + (_GATE_V2_TAIL % ("N、E 或 Y" if e_on else "N 或 Y")))
+            + ((_GATE_V2_NOT_ASKED % (name, name, name, name)) if group else "")
+            + (_GATE_V2_TAIL % ("N、E 或 Y" if e_on else "N 或 Y"))
+            + (("\n（处境：%s。）" % presence) if presence else ""))
 
 
 def _reply_gate_v2(daemon, msg, messages, persona_name):
@@ -8593,7 +8766,35 @@ def _reply_gate_v2(daemon, msg, messages, persona_name):
     # 没配字的纯图消息只给 ask 档加「默认不接」规则（判定模型看不到图）；
     # all / all_prob 档不看这条（图已带描述或另有概率闸管着）
     img_only = vision_enabled() and vision_mode() == "ask" and _img_only_msg(msg)
-    _sys = _gate_system(persona_name, img_only=img_only)
+    # 「不是在问你」规则（2026-12-04）：有条件注入——msg["_not_asked"]（build 阶段
+    # 挂的，True/False 都挂）为真才传规则段与「处境」事实句；键不存在时自己取一次
+    # 历史用 _not_asked_inject 算。为假（含私聊）：group=False、presence 空——
+    # 判定提示词与改前逐字相同，且不再取历史（无条件注入会让判定整体变保守，
+    # 两轮真实模型对照）。
+    _grp = msg.get("chat_type") == "group"
+    _na = msg.get("_not_asked")
+    _age = None
+    if _grp and _na is None:
+        try:
+            _na, _age = _not_asked_inject(daemon.history(
+                msg["chat_type"], msg["chat_id"], limit=hist_lines_v2() + 2),
+                extra_text=msg.get("text"))
+        except Exception:
+            _na, _age = False, None
+    _presence = ""
+    if _grp and _na:
+        try:
+            if _age is None:
+                _age = msg.get("_bot_last_age")
+            if _age is None:
+                _age = _bot_presence_age(daemon.history(
+                    msg["chat_type"], msg["chat_id"], limit=hist_lines_v2() + 2))
+        except Exception:
+            _age = None
+        _presence = _bot_presence_fact(
+            _age, who=u"「%s」" % (persona_name or "智谱娘"))
+    _sys = _gate_system(persona_name, img_only=img_only,
+                        group=(_grp and bool(_na)), presence=_presence)
     if _lean:
         _sys += ("\n（说明：下面的历史只截取了最近 %d 条，更早的对话没有带；"
                  "判断以【现在】这条和这几条为准。）" % gate_v2_hist_lines())

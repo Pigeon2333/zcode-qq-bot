@@ -16,7 +16,8 @@
     vm[1] 与 compose 的 user 内容原样一致。
   3 看图模式关 → 不调。
   4 call_vision 抛异常（含图全部取不到）→ 用初稿，AGENT_PROACTIVE_VISION_FAIL。
-  5 输出带 think 块 / 围栏 / 两端引号 → 清洗；输出 [SKIP] / [跳过] / [WAIT]
+  5 输出带 think 块 / 围栏 / 两端引号 → 清洗；输出 [SKIP] / [跳过] → None
+    不发（2026-12-04「不是在问你」规则：看过图后判断不该接）；输出 [WAIT] / 空
     → 用初稿；system 里没有「## 本次任务」分隔 → 退路：整份 system＋覆盖说明。
   6 机器人自己的图、转发记录占位行、超过 30 分钟的 → 都跳过；3 张图只带前 2。
   7 设置登记：窗口默认 60、钳 10–600；管理台「等说完协议」卡的 HTML 含
@@ -232,9 +233,13 @@ sent5a, _f5a, _v5a, _l5a, _c5a = run_tick(
 chk("5a think 块 / 围栏 / 两端引号都剥掉",
     sent5a == [["改好的那句接话"]], sent5a)
 sent5b, _f5b, _v5b, _l5b, _c5b = run_tick(HIST_IMG, vision_side="[SKIP]")
-chk("5b 输出 [SKIP] → 当作没改，用初稿", sent5b == [["难道说啥呀"]], sent5b)
+chk("5b 输出 [SKIP] → None 不发、记 VISION_SKIP 与「看过图后判断不该接」",
+    sent5b == [] and any("AGENT_PROACTIVE_VISION_SKIP" in l for l in _l5b)
+    and any("AGENT_PROACTIVE_SKIP" in l and "看过图后判断不该接" in l for l in _l5b),
+    (sent5b, _l5b[-3:]))
 sent5c, _f5c, _v5c, _l5c, _c5c = run_tick(HIST_IMG, vision_side="先[跳过]一下")
-chk("5c 输出含 [跳过] → 用初稿", sent5c == [["难道说啥呀"]], sent5c)
+chk("5c 输出含 [跳过] → None 不发",
+    sent5c == [] and any("AGENT_PROACTIVE_VISION_SKIP" in l for l in _l5c), sent5c)
 sent5d, _f5d, _v5d, _l5d, _c5d = run_tick(HIST_IMG, vision_side="[WAIT]")
 chk("5d 输出 [WAIT] → 用初稿", sent5d == [["难道说啥呀"]], sent5d)
 sent5e, _f5e, _v5e, _l5e, _c5e = run_tick(HIST_IMG, vision_side="   ")
