@@ -2791,7 +2791,8 @@ class Daemon:
                     del self._out_dedup[kk]
         return True
 
-    def send_texts(self, chat_type, chat_id, texts, reply_message_id=None):
+    def send_texts(self, chat_type, chat_id, texts, reply_message_id=None,
+                   bypass_dedupe=False):
         if not isinstance(texts, list) or not texts:
             raise ValueError("texts 必须是非空数组")
         chat_key = "%s_%s" % (chat_type, chat_id)
@@ -2807,7 +2808,9 @@ class Daemon:
         n = 0
         for i, t in enumerate(texts[:8]):
             t = str(t)
-            if not self._out_dup_ok(chat_key, t):
+            # bypass_dedupe：这段文字不做出站同文去重（只给复述确认的复述用
+            # ——复述必须原样送达主人，2026-12-05 修补）。
+            if not bypass_dedupe and not self._out_dup_ok(chat_key, t):
                 out("SEND_DUP_DROP chat=%s text=%.40s" % (chat_key, t))
                 continue
             if i == 0:
@@ -3929,7 +3932,8 @@ class CtlHandler(http.server.BaseHTTPRequestHandler):
                     bool(body.get("probation"))))
             if u.path == "/send":
                 res = d.send_texts(body["chat_type"], body["chat_id"], body["texts"],
-                                   reply_message_id=body.get("reply_message_id"))
+                                   reply_message_id=body.get("reply_message_id"),
+                                   bypass_dedupe=bool(body.get("bypass_dedupe")))
                 return self._reply(200, {"ok": True, **res})
             if u.path == "/send-image":
                 res = d.send_image(body["chat_type"], body["chat_id"],

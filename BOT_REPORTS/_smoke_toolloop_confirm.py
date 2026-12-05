@@ -117,6 +117,12 @@ def clear_pending():
         A._TOOL_PENDING.clear()
 
 
+def clear_global_sent():
+    """清跨会话断路器的 30 分钟窗口（用例之间互不串扰）。"""
+    with A._GLOBAL_SENT_LOCK:
+        A._GLOBAL_SENT[:] = []
+
+
 def reset_cap():
     with A._CAP["lock"]:
         A._CAP["by_mid"].clear()
@@ -165,6 +171,7 @@ class RunDaemon(object):
         self._send_results = list(send_results) if send_results else None
         self.acked = []
         self.sent = []
+        self.sent_bypass = []
         self.reactions = []
         self.quiets = []
 
@@ -178,8 +185,10 @@ class RunDaemon(object):
     def ack(self, ids):
         self.acked += list(ids)
 
-    def send(self, chat_type, chat_id, texts, reply_message_id=None):
+    def send(self, chat_type, chat_id, texts, reply_message_id=None,
+             bypass_dedupe=False):
         self.sent.append(list(texts))
+        self.sent_bypass.append(bool(bypass_dedupe))
         if self._send_results:
             item = self._send_results.pop(0)
             if isinstance(item, Exception):
@@ -665,6 +674,358 @@ chk("I5a 续跑回复里的 [QUIET:5] 被普通后处理剥离",
     and "[QUIET" not in joined_of(dmI5), joined_of(dmI5)[:120])
 chk("I5b [QUIET:5] 真实触发安静（daemon.set_quiet 收到 5）",
     dmI5.quiets == [5], dmI5.quiets)
+
+# ============ T1–T9 复述确认修补（2026-12-05 派单，先 RED 后 GREEN） ============
+# T1 两个会话发同一段 ≥40 字复述：都发出、都落表（修前第二个被跨会话断路器丢）
+# T2 对照：无候选的普通消息两层守卫逐字节不变
+# T3 候选撞同会话复读守卫：不被换说法、原样发出并落表
+# T4 daemon 回「入队 0 段」：不落表、候选摘除、打 NOT_SENT
+# T5 语音开关命中：候选仍按文字发出并落表；不走语音转换
+# T6 群聊无@、识图概率 0：「确认」+图 → 续跑发生
+# T7 gate v2 判 N 且挂着续跑：仍续跑
+# T8 限额 hold：「确认」不续跑（保持不动）
+# T9 私聊 all_prob 识图失败不沉默（与 ask 档一致）；T9b 群聊识图失败挂续跑仍续跑
+
+# ---- T1 ----
+
+clear_pending()
+clear_global_sent()
+ALOG.clear()
+SEARCH_CALLS.clear()
+dmT1a = RunDaemon()
+_mT1a = owner_priv(id="t1a", message_id="t1a", text="给这条消息点个赞")
+run_process(_mT1a, [BODY_REACT], dmT1a, confirm_write=True)
+_entT1a = copy.deepcopy(A._TOOL_PENDING.get(KEY_PRIV))
+dmT1b = RunDaemon()
+_mT1b = owner_grp(id="t1b", message_id="t1b", text="给这条消息点个赞")
+run_process(_mT1b, ['[TOOL] react {"emoji_id": "129"}'], dmT1b, confirm_write=True)
+_entT1b = A._TOOL_PENDING.get(KEY_GRP)
+chk("T1a 会话 A 复述发出并落表",
+    dmT1a.sent and "回复「确认」我就执行" in joined_of(dmT1a)
+    and _entT1a is not None, (dmT1a.sent, _entT1a is not None))
+chk("T1b 会话 B 同段复述也发出并落表（修前被跨会话断路器丢弃）",
+    dmT1b.sent and "回复「确认」我就执行" in joined_of(dmT1b)
+    and _entT1b is not None,
+    (dmT1b.sent, list(A._TOOL_PENDING)))
+chk("T1c B 会话无跨会话断路器丢弃日志",
+    not any("AGENT_GLOBAL_DUP_DROP" in l and "t1b" in l for l in ALOG),
+    alog_of("AGENT_GLOBAL_DUP_DROP"))
+chk("T1d 两段复述发送都带 bypass_dedupe（不做出站去重）",
+    dmT1a.sent_bypass == [True] and dmT1b.sent_bypass == [True],
+    (dmT1a.sent_bypass, dmT1b.sent_bypass))
+
+# ---- T2 对照：没有候选的普通消息，两层守卫逐字节不变 ----
+
+clear_pending()
+clear_global_sent()
+ALOG.clear()
+TXT2 = ("这是一段用来钉住跨会话断路器的普通模型回复文案，长度刻意超过四十个字"
+        "的归一化阈值，确保去重比较能命中；内容纯属虚构，与任何真实对话无关。")
+dmT2a1 = RunDaemon()
+_mT2a1 = base_msg(id="t2a1", message_id="t2a1", text="随便说点什么")
+run_process(_mT2a1, [TXT2], dmT2a1, confirm_write=True)
+dmT2a2 = RunDaemon()
+_mT2a2 = base_msg(id="t2a2", message_id="t2a2", chat_id="555002",
+                  chat_name="冒烟群二", text="随便说点什么")
+run_process(_mT2a2, [TXT2], dmT2a2, confirm_write=True)
+chk("T2a1 第一条普通长文照发并登记进断路器窗口",
+    dmT2a1.sent == [[TXT2]] and dmT2a1.sent_bypass == [False]
+    and len(A._GLOBAL_SENT) == 1,
+    (dmT2a1.sent, dmT2a1.sent_bypass, list(A._GLOBAL_SENT)))
+chk("T2a2 第二个会话同段普通文仍被断路器丢掉（守卫不回归）",
+    dmT2a2.sent == []
+    and any("AGENT_GLOBAL_DUP_DROP" in l and "t2a2" in l for l in ALOG),
+    (dmT2a2.sent, alog_of("AGENT_GLOBAL_DUP_DROP")))
+clear_global_sent()
+ALOG.clear()
+dmT2b = RunDaemon(history=[{"is_bot": True, "text": TXT2}])
+_mT2b = base_msg(id="t2b", message_id="t2b", chat_id="555003",
+                 chat_name="冒烟群三", text="再说说")
+_, callsT2b, _ = run_process(
+    _mT2b, [TXT2, "换一个说法的新回复，内容和刚才完全不同，同样纯属冒烟用途的虚构文案。"],
+    dmT2b, confirm_write=True)
+chk("T2b1 同会话复读守卫仍丢弃重复段（AGENT_DUP_DROP）",
+    any("AGENT_DUP_DROP" in l and "t2b" in l for l in ALOG),
+    alog_of("AGENT_DUP_DROP"))
+chk("T2b2 守卫仍触发「换个说法」重试并发新文案（守卫不回归）",
+    dmT2b.sent and TXT2 not in dmT2b.sent[0]
+    and any("AGENT_DUP_RETRY_OK" in l for l in ALOG),
+    (dmT2b.sent, alog_of("AGENT_DUP_RETRY_OK")))
+
+# ---- T3 候选撞同会话复读守卫：不被换说法、原样发出并落表 ----
+
+clear_pending()
+clear_global_sent()
+ALOG.clear()
+SEARCH_CALLS.clear()
+dmT3cap = RunDaemon()
+_mT3cap = owner_priv(id="t3cap", message_id="t3cap", text="给这条消息点个赞")
+run_process(_mT3cap, [BODY_REACT], dmT3cap, confirm_write=True)
+CONF_T3 = (dmT3cap.sent[0][0]
+           if dmT3cap.sent and dmT3cap.sent[0] and dmT3cap.sent[0][0] else "")
+clear_pending()
+clear_global_sent()
+ALOG.clear()
+dmT3 = RunDaemon(history=[{"is_bot": True, "text": CONF_T3}])
+_mT3 = owner_priv(id="t3", message_id="t3", text="给这条消息点个赞")
+_, _, _ = run_process(_mT3, [BODY_REACT, "换个说法：已经处理完毕啦。"],
+                      dmT3, confirm_write=True)
+_entT3 = A._TOOL_PENDING.get(KEY_PRIV)
+chk("T3a 候选撞复读守卫：复述原样发出（修前发出的是「换个说法」）",
+    bool(CONF_T3) and dmT3.sent == [[CONF_T3]],
+    (CONF_T3[:40], dmT3.sent))
+chk("T3b 且照常落表（主人看到什么就武装什么）",
+    _entT3 is not None
+    and (_entT3.get("calls") or [{}])[0].get("args") == {"emoji_id": "129"},
+    _entT3)
+chk("T3c 未触发换说法重试", not alog_of("AGENT_DUP_RETRY_OK"),
+    alog_of("AGENT_DUP_RETRY_OK"))
+chk("T3d 复述发送带 bypass_dedupe", dmT3.sent_bypass == [True],
+    dmT3.sent_bypass)
+
+# ---- T4 桩 daemon 回「入队 0 段」：不落表、候选摘除、打 NOT_SENT ----
+
+clear_pending()
+clear_global_sent()
+ALOG.clear()
+dmT4 = RunDaemon(send_results=[{"ok": True, "queued": 0}])
+_mT4 = owner_priv(id="t4", message_id="t4", text="给这条消息点个赞")
+run_process(_mT4, [BODY_REACT], dmT4, confirm_write=True)
+chk("T4a daemon 回入队 0 段：不落表（修前只看 ok 照样落）",
+    KEY_PRIV not in A._TOOL_PENDING, list(A._TOOL_PENDING))
+chk("T4b 候选被从消息上摘掉", "_tool_confirm_candidate" not in _mT4,
+    [k for k in _mT4 if k.startswith("_")])
+chk("T4c 打出 AGENT_TOOL_CONFIRM_NOT_SENT",
+    any("AGENT_TOOL_CONFIRM_NOT_SENT" in l for l in ALOG),
+    alog_of("AGENT_TOOL_CONFIRM_NOT_SENT"))
+
+# ---- T5 语音开关命中：候选仍按文字发出并落表；不走语音转换 ----
+
+clear_pending()
+clear_global_sent()
+ALOG.clear()
+import qq_tts as TTS
+T5_VOICE = []
+_old_tts = (TTS.should_voice, TTS.send_voice, TTS.voice_cfg, TTS.voice_with_text)
+TTS.should_voice = lambda m: True
+TTS.voice_cfg = lambda: {"enabled": True}
+TTS.send_voice = lambda *a, **k: (T5_VOICE.append(
+    list(a[3]) if len(a) > 3 else []), True)[1]
+TTS.voice_with_text = lambda: False
+try:
+    dmT5 = RunDaemon()
+    _mT5 = owner_priv(id="t5", message_id="t5", text="给这条消息点个赞")
+    run_process(_mT5, [BODY_REACT], dmT5, confirm_write=True)
+finally:
+    (TTS.should_voice, TTS.send_voice, TTS.voice_cfg, TTS.voice_with_text) = _old_tts
+_entT5 = A._TOOL_PENDING.get(KEY_PRIV)
+chk("T5a 语音开关命中：候选消息仍按文字发出（修前被清空不发送不落表）",
+    dmT5.sent and "回复「确认」我就执行" in joined_of(dmT5),
+    (dmT5.sent, T5_VOICE))
+chk("T5b 且照常落表", _entT5 is not None, _entT5 is not None)
+chk("T5c 复述不走语音转换（send_voice 未被调）", T5_VOICE == [], T5_VOICE)
+
+# ---- T6 群聊、无@、识图概率 0：「确认」+图 → 续跑发生 ----
+
+clear_pending()
+clear_global_sent()
+ALOG.clear()
+seed_pending(KEY_GRP, [{"tool": "react", "args": {"emoji_id": "129"},
+                        "raw": "", "error": None}])
+dmT6 = RunDaemon()
+_mT6 = owner_grp(id="t6", message_id="t6", text="确认", at_me=False,
+                 trigger_reason="chat_random",
+                 image_urls=["http://smoke.example/1.jpg"])
+chainT6, callsT6 = make_chain(["办好了。"])
+set_cfg(True, True)
+_forceT6 = dict(PROMPT_V2_FORCE=True, REPLY_V2_FORCE=False, REPLY_JSON_FORCE=False,
+                REACT_ONLY_FORCE=False, VCAP_FORCE=False,
+                vision_enabled=lambda: True, vision_mode=lambda: "all_prob",
+                vision_prob=lambda: 0.0, vision_caption_on=lambda: False,
+                web_search_enabled=lambda: False,
+                chat_anti_interrupt_enabled=lambda: True, lean_ctx_on=lambda: True,
+                _cap_chat_allowed=lambda ct, cid: False,
+                call_glm_with_fallback=chainT6,
+                call_vision=lambda ms, urls, daemon=None, record=False:
+                    ("vm", "图看到了。"),
+                _interrupt_gate=lambda d, m, p: False,
+                owner_qq=lambda: OWNER_QQ)
+mark = len(ALOG)
+with patched(A, **_forceT6):
+    reset_cap()
+    try:
+        A.process(dmT6, _mT6)
+    except Exception as exc:
+        dmT6.sent = [["EXC:%r" % exc]]
+chk("T6a 群聊无@、识图概率 0：「确认」仍续跑（GO、react 执行）",
+    dmT6.reactions == [("t6", "129", True)]
+    and any("AGENT_TOOL_CONFIRM_GO" in l for l in ALOG[mark:]),
+    (dmT6.reactions, alog_of("AGENT_TOOL_CONFIRM_GO")))
+chk("T6b 未被识图概率 0 早退（无 ZERO_SKIP）",
+    not any("AGENT_VISION_ZERO_SKIP" in l for l in ALOG[mark:]),
+    [l for l in ALOG[mark:] if "VISION" in l])
+chk("T6c 续跑回复发出", dmT6.sent and "办好了。" in joined_of(dmT6), dmT6.sent)
+
+# ---- T7 gate v2 判 N 且挂着续跑：仍续跑 ----
+
+clear_pending()
+clear_global_sent()
+ALOG.clear()
+seed_pending(KEY_GRP, [{"tool": "react", "args": {"emoji_id": "131"},
+                        "raw": "", "error": None}])
+dmT7 = RunDaemon()
+_mT7 = owner_grp(id="t7", message_id="t7", text="确认", at_me=False,
+                 trigger_reason="wait_follow", image_urls=[])
+chainT7, callsT7 = make_chain(["办好了。"])
+set_cfg(True, True)
+_forceT7 = dict(PROMPT_V2_FORCE=True, REPLY_V2_FORCE=True, REPLY_JSON_FORCE=False,
+                REACT_ONLY_FORCE=False, VCAP_FORCE=False,
+                vision_enabled=lambda: False, web_search_enabled=lambda: False,
+                chat_anti_interrupt_enabled=lambda: True, lean_ctx_on=lambda: True,
+                _cap_chat_allowed=lambda ct, cid: False,
+                call_glm_with_fallback=chainT7,
+                call_vision=lambda *a, **k: (_ for _ in ()).throw(
+                    AssertionError("同步识图不应被调")),
+                _reply_gate_v2=lambda d, m, ms, p: "N",
+                owner_qq=lambda: OWNER_QQ)
+mark = len(ALOG)
+with patched(A, **_forceT7):
+    reset_cap()
+    try:
+        A.process(dmT7, _mT7)
+    except Exception as exc:
+        dmT7.sent = [["EXC:%r" % exc]]
+chk("T7a gate v2 判 N 且挂着续跑：仍续跑（GO、react 执行）",
+    dmT7.reactions == [("t7", "131", True)]
+    and any("AGENT_TOOL_CONFIRM_GO" in l for l in ALOG[mark:]),
+    (dmT7.reactions, alog_of("AGENT_TOOL_CONFIRM_GO")))
+chk("T7b 续跑回复发出", dmT7.sent and "办好了。" in joined_of(dmT7), dmT7.sent)
+
+# ---- T8 限额 hold：「确认」不续跑（保持不动，钉住不回归） ----
+
+clear_pending()
+clear_global_sent()
+ALOG.clear()
+seed_pending(KEY_PRIV, [{"tool": "react", "args": {"emoji_id": "129"},
+                         "raw": "", "error": None}])
+dmT8 = RunDaemon()
+_mT8 = owner_priv(id="t8", message_id="t8", text="确认")
+chainT8, callsT8 = make_chain([])
+set_cfg(True, True)
+_forceT8 = dict(PROMPT_V2_FORCE=True, REPLY_V2_FORCE=False, REPLY_JSON_FORCE=False,
+                REACT_ONLY_FORCE=False, VCAP_FORCE=False,
+                vision_enabled=lambda: False, web_search_enabled=lambda: False,
+                chat_anti_interrupt_enabled=lambda: True, lean_ctx_on=lambda: True,
+                _cap_chat_allowed=lambda ct, cid: False,
+                call_glm_with_fallback=chainT8,
+                token_limit_state=lambda: (True, 99000, 100000, 1),
+                owner_qq=lambda: OWNER_QQ)
+mark = len(ALOG)
+with patched(A, **_forceT8):
+    reset_cap()
+    try:
+        A.process(dmT8, _mT8)
+    except Exception as exc:
+        dmT8.sent = [["EXC:%r" % exc]]
+chk("T8a 限额 hold：「确认」不续跑（保持）",
+    dmT8.reactions == [] and callsT8 == []
+    and any("AGENT_LIMIT_HOLD" in l for l in ALOG[mark:])
+    and not any("AGENT_TOOL_LOOP" in l for l in ALOG[mark:]),
+    (dmT8.reactions, len(callsT8), alog_of("AGENT_LIMIT_HOLD")))
+
+# ---- T9 私聊 + all_prob + 识图抛异常：不沉默（与 ask 档私聊一致） ----
+
+def _boom_vision(*a, **k):
+    raise RuntimeError("识图服务挂了（冒烟）")
+
+
+clear_pending()
+clear_global_sent()
+ALOG.clear()
+dmT9 = RunDaemon()
+_mT9 = owner_priv(id="t9", message_id="t9", text="看看这张图",
+                  image_urls=["http://smoke.example/2.jpg"])
+chainT9, callsT9 = make_chain(["图这边挂了，方便再发一次吗？"])
+set_cfg(True, True)
+_forceT9 = dict(PROMPT_V2_FORCE=True, REPLY_V2_FORCE=False, REPLY_JSON_FORCE=False,
+                REACT_ONLY_FORCE=False, VCAP_FORCE=False,
+                vision_enabled=lambda: True, vision_mode=lambda: "all_prob",
+                vision_prob=lambda: 0.0, vision_caption_on=lambda: False,
+                web_search_enabled=lambda: False,
+                chat_anti_interrupt_enabled=lambda: True, lean_ctx_on=lambda: True,
+                _cap_chat_allowed=lambda ct, cid: False,
+                call_glm_with_fallback=chainT9,
+                call_vision=_boom_vision,
+                owner_qq=lambda: OWNER_QQ)
+mark = len(ALOG)
+with patched(A, **_forceT9):
+    reset_cap()
+    try:
+        A.process(dmT9, _mT9)
+    except Exception as exc:
+        dmT9.sent = [["EXC:%r" % exc]]
+chk("T9a 私聊 all_prob 识图失败：不沉默（落文本链回复发出）",
+    dmT9.sent and "再发一次" in joined_of(dmT9), (dmT9.sent, callsT9))
+chk("T9b 无 all_prob 看图失败沉默日志",
+    not any("AGENT_VISION_FAIL_SKIP" in l for l in ALOG[mark:]),
+    [l for l in ALOG[mark:] if "VISION" in l])
+clear_global_sent()
+ALOG.clear()
+dmT9c = RunDaemon()
+_mT9c = owner_priv(id="t9c", message_id="t9c", text="看看这张图",
+                   image_urls=["http://smoke.example/3.jpg"])
+chainT9c, callsT9c = make_chain(["图挂了呢，麻烦重发。"])
+_f9c = dict(_forceT9)
+_f9c["call_glm_with_fallback"] = chainT9c
+_f9c["vision_mode"] = (lambda: "ask")
+mark = len(ALOG)
+with patched(A, **_f9c):
+    reset_cap()
+    try:
+        A.process(dmT9c, _mT9c)
+    except Exception as exc:
+        dmT9c.sent = [["EXC:%r" % exc]]
+chk("T9c 对照 ask 档私聊识图失败也回复（all_prob 私聊表现与之一致）",
+    dmT9c.sent and "重发" in joined_of(dmT9c), (dmT9c.sent, callsT9c))
+
+# ---- T9b 群聊 all_prob 识图失败且挂续跑：确认不被沉默吞掉 ----
+
+clear_pending()
+clear_global_sent()
+ALOG.clear()
+seed_pending(KEY_GRP, [{"tool": "react", "args": {"emoji_id": "129"},
+                        "raw": "", "error": None}])
+dmT9b = RunDaemon()
+_mT9b = owner_grp(id="t9b", message_id="t9b", text="确认", at_me=False,
+                  trigger_reason="chat_random",
+                  image_urls=["http://smoke.example/4.jpg"])
+chainT9b, callsT9b = make_chain(["办好了。"])
+set_cfg(True, True)
+_f9b = dict(PROMPT_V2_FORCE=True, REPLY_V2_FORCE=False, REPLY_JSON_FORCE=False,
+            REACT_ONLY_FORCE=False, VCAP_FORCE=False,
+            vision_enabled=lambda: True, vision_mode=lambda: "all_prob",
+            vision_prob=lambda: 1.0, vision_caption_on=lambda: False,
+            web_search_enabled=lambda: False,
+            chat_anti_interrupt_enabled=lambda: True, lean_ctx_on=lambda: True,
+            _cap_chat_allowed=lambda ct, cid: False,
+            call_glm_with_fallback=chainT9b,
+            call_vision=_boom_vision,
+            _interrupt_gate=lambda d, m, p: False,
+            owner_qq=lambda: OWNER_QQ)
+mark = len(ALOG)
+with patched(A, **_f9b):
+    reset_cap()
+    try:
+        A.process(dmT9b, _mT9b)
+    except Exception as exc:
+        dmT9b.sent = [["EXC:%r" % exc]]
+chk("T9b1 群聊 all_prob 识图失败且挂续跑：确认仍续跑（GO、react 执行）",
+    dmT9b.reactions == [("t9b", "129", True)]
+    and any("AGENT_TOOL_CONFIRM_GO" in l for l in ALOG[mark:]),
+    (dmT9b.reactions, alog_of("AGENT_TOOL_CONFIRM_GO")))
+chk("T9b2 无看图失败沉默日志",
+    not any("AGENT_VISION_FAIL_SKIP" in l for l in ALOG[mark:]),
+    [l for l in ALOG[mark:] if "VISION" in l])
 
 # ============ 收尾：不许有残留进程状态 ============
 

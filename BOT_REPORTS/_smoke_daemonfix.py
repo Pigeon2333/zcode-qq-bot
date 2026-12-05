@@ -819,6 +819,33 @@ want_keys = {"running", "pid", "uptime", "ws_url", "ws_connected", "ws_last_ok",
              "wl_error", "data_dir", "wl_groups", "wl_allow_all"}
 chk("3-3h /status 字段不增不减", set(s) == want_keys, sorted(set(s) ^ want_keys))
 
+# ================= X. /send 出站去重如实回报与 bypass_dedupe =================
+# （2026-12-05 复述确认修补 F3：send_texts 如实回报实际入队段数；复述可带
+#  bypass_dedupe 绕过出站同文去重——只给复述用。行为断言 + HTTP 接线源码
+#  断言；离线实例，drain 线程发送失败只记日志、不影响入队计数。）
+
+SRC_DMN = pathlib.Path("plugins", "qq-bot", "scripts", "qq_daemon.py").read_text(
+    encoding="utf-8")
+dmX = fresh(cfg={"risk_human_pace": False, "typing_delay_ms": [0, 0]})
+XDUP = ("冒烟出站去重专用文本：这段话足够长，会被出站同文去重记住，"
+        "第二次同会话发送应当被拦下；内容纯属虚构。")
+rX1 = dmX.send_texts("private", "190001", [XDUP])
+chk("Xa 首次发送入队 1 段（响应带 queued）", rX1 == {"queued": 1}, rX1)
+rX2 = dmX.send_texts("private", "190001", [XDUP])
+chk("Xb 同会话 300 秒内同文被 _out_dup_ok 拦下：入队 0 段",
+    rX2 == {"queued": 0} and logs_of("SEND_DUP_DROP"),
+    (rX2, logs_of("SEND_DUP_DROP")[-1:]))
+try:
+    rX3 = dmX.send_texts("private", "190001", [XDUP], bypass_dedupe=True)
+    _x3 = (rX3 == {"queued": 1})
+except TypeError as _te:
+    rX3, _x3 = repr(_te), False
+chk("Xc bypass_dedupe=True：不做去重、照常入队 1 段", _x3, rX3)
+rX4 = dmX.send_texts("private", "190002", [XDUP])
+chk("Xd 出站去重只在本会话生效（别的会话同文照发）", rX4 == {"queued": 1}, rX4)
+chk("Xe HTTP /send 把 bypass_dedupe 传给 send_texts",
+    'bypass_dedupe=bool(body.get("bypass_dedupe"))' in SRC_DMN, "")
+
 print()
 print("%d 项通过，%d 项失败" % (n_pass, len(fails)))
 sys.exit(1 if fails else 0)

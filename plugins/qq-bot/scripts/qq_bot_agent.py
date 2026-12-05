@@ -643,7 +643,8 @@ class DaemonClient:
             raise RuntimeError("wait-follow HTTP %s：%r" % (st, r))
         return r
 
-    def send(self, chat_type, chat_id, texts, reply_message_id=None):
+    def send(self, chat_type, chat_id, texts, reply_message_id=None,
+             bypass_dedupe=False):
         if isinstance(texts, str):
             texts = [texts]
         clean = []
@@ -657,6 +658,9 @@ class DaemonClient:
         body = {"chat_type": chat_type, "chat_id": chat_id, "texts": clean}
         if reply_message_id:
             body["reply_message_id"] = str(reply_message_id)
+        if bypass_dedupe:
+            # 只给复述确认的复述用：这段文字不做出站同文去重（2026-12-05 修补）
+            body["bypass_dedupe"] = True
         return self._send_checked("POST", "/send", body, "send",
                                   chat_type, chat_id, timeout=15)
 
@@ -4813,8 +4817,12 @@ def _global_dup_filter(texts, msg):
                         other = c
                         break
                 if other:
+                    # other= 打码（2026-12-05 修补）：这里的会话键是下划线拼的，
+                    # 先换回冒号再过 _tool_confirm_chat_disp（_mask_key_tail 按
+                    # ":" 分段，直接套会把全号原样带出）
                     out("AGENT_GLOBAL_DUP_DROP msg_id=%s other=%s len=%d"
-                        % (msg.get("id"), other, len(n)))
+                        % (msg.get("id"), _tool_confirm_chat_disp(
+                            other.replace("_", ":", 1)), len(n)))
                     continue
             keep.append(t)
             if len(n) >= 20:
@@ -6301,7 +6309,12 @@ def _intent_command(daemon, msg):
                      "（两分钟内）" % rendered)
             _confirm_state = "confirm=asked"
         try:
-            _send_r = daemon.send("private", msg["chat_id"], [reply])
+            if msg.get("_tool_confirm_candidate"):
+                # 指令类复述：带 bypass_dedupe（不做出站同文去重，复述必须送达）
+                _send_r = daemon.send("private", msg["chat_id"], [reply],
+                                      bypass_dedupe=True)
+            else:
+                _send_r = daemon.send("private", msg["chat_id"], [reply])
         except Exception as e:
             _send_r = None
             out("AGENT_OWNER_CMD_FAIL %r" % e)
@@ -8449,8 +8462,11 @@ def _tool_confirm_intercept(msg):
 
 
 def _tool_commit_pending(msg, send_resp):
-    """复述文字发送出口处调用：发送成功（daemon.send 返回 ok 为真）才把
-    这条消息上挂的候选落进待确认表；发送失败/没走到发送不落（I1）。
+    """复述文字发送出口处调用：发送成功（daemon.send 返回 ok 为真）且实际
+    入队段数 ≥1 才把这条消息上挂的候选落进待确认表；发送失败/没走到发送/
+    一段都没入队（如 daemon 出站同文去重拦下）都不落，摘掉候选并打
+    AGENT_TOOL_CONFIRM_NOT_SENT（I1——主人没看到复述就不能被执行）。
+    响应里没有 queued 字段＝旧版 daemon，按已发送处理（兼容）。
     同会话已有待确认 → 覆盖并打 AGENT_TOOL_CONFIRM_REPLACE（I2）。
     候选带 ttl（秒）就用它当有效期（授权类候选带 300），没有就用默认
     120 秒；kind（"auth"＝授权类、"cmd"＝指令类）原样存进表里，WAIT 日志
@@ -8460,10 +8476,20 @@ def _tool_commit_pending(msg, send_resp):
         cand = msg.pop("_tool_confirm_candidate", None)
     if not isinstance(cand, dict):
         return
-    if not (isinstance(send_resp, dict) and send_resp.get("ok")):
-        return
     key = "%s:%s" % (msg.get("chat_type"), msg.get("chat_id"))
     disp = _tool_confirm_chat_disp(key)
+    if not (isinstance(send_resp, dict) and send_resp.get("ok")):
+        out("AGENT_TOOL_CONFIRM_NOT_SENT chat=%s reason=send_not_ok" % disp)
+        return
+    # daemon 如实回报：实际入队段数 <1 ＝复述没送到主人眼前，绝不武装。
+    try:
+        _queued = int(send_resp.get("queued", 1))
+    except (TypeError, ValueError):
+        _queued = 1
+    if _queued < 1:
+        out("AGENT_TOOL_CONFIRM_NOT_SENT chat=%s reason=queued_%s"
+            % (disp, send_resp.get("queued")))
+        return
     tools = ",".join(str(c.get("tool") or "") for c in (cand.get("calls") or []))
     _ttl = cand.get("ttl")
     _ttl = float(_ttl) if isinstance(_ttl, (int, float)) and _ttl > 0 \
@@ -9573,7 +9599,8 @@ def _process_impl(daemon, msg):
             and chat_anti_interrupt_enabled() \
             and lean_ctx_on() and not reply_v2_on() \
             and not (_vmode == "all_prob" and msg.get("image_urls")
-                     and not msg.get("_fwd_record")):
+                     and not msg.get("_fwd_record")) \
+            and not msg.get("_tool_resume"):
         _pcoll, _pname = load_persona_collection()
         if _interrupt_gate(daemon, msg, _pname or "智谱娘"):
             daemon.ack([msg["id"]])
@@ -9602,7 +9629,8 @@ def _process_impl(daemon, msg):
         # （2026-11-25 复审发现：识图概率是默认的 0% 时，每张闲聊图都白等一轮）。
         # 描述仍照常登记到后台补上，供以后的对话用；没人在等，就不插队。
         # 话里明确提到这张图的不掷点（对话正等着图的信息）。
-        if _wait_cap and _vmode == "all_prob" and not _img_ref_check(msg):
+        if _wait_cap and _vmode == "all_prob" and not _img_ref_check(msg) \
+                and not msg.get("_tool_resume"):
             _p = vision_prob()
             _vision_dice_passed = _p > 0 and __import__("random").random() < _p
             if not _vision_dice_passed:
@@ -9655,7 +9683,8 @@ def _process_impl(daemon, msg):
                                                        "wait_follow") \
             and chat_anti_interrupt_enabled() and lean_ctx_on() \
             and not (_vmode == "all_prob" and msg.get("image_urls")
-                     and not msg.get("_fwd_record") and not msg.get("_vcap")):
+                     and not msg.get("_fwd_record") and not msg.get("_vcap")) \
+            and not msg.get("_tool_resume"):
         _g = _reply_gate_v2(daemon, msg, messages, active_persona)
         out("AGENT_GATE_V2 msg_id=%s chat=%s/%s verdict=%s"
             % (msg["id"], msg["chat_type"], msg["chat_id"], _g))
@@ -9743,7 +9772,8 @@ def _process_impl(daemon, msg):
             and msg.get("chat_type") != "private" \
             and not msg.get("_fwd_record") \
             and msg.get("trigger_reason") not in ("at", "reply_to_bot") \
-            and not _img_ref_check(msg):
+            and not _img_ref_check(msg) \
+            and not msg.get("_tool_resume"):
         _p = vision_prob()
         if _p <= 0:
             daemon.ack([msg["id"]])
@@ -9810,7 +9840,8 @@ def _process_impl(daemon, msg):
     # A：裸@带图且图看不了 → 表情回应（戳一戳式）。此前落文本链，模型
     # 对着「已并进本条（见下方图片）」的提示说"图我这边没显示出来"——
     # 图挂了就别硬回，表情回应最像真人（用户实测连着两次都这么说）。
-    if reply is None and _bare_at_msg and msg.get("image_urls"):
+    if reply is None and _bare_at_msg and msg.get("image_urls") \
+            and not msg.get("_tool_resume"):
         daemon.ack([msg["id"]])
         RT.count_processed()
         _on, _ems = reaction_allowed()
@@ -9830,7 +9861,9 @@ def _process_impl(daemon, msg):
     # 明确提到这张图（这图/这张/看看这个/如图/图里/截图…）→ 骰子跳过、
     # 一定看图——此时沉默等于答非所问。
     if _vision_go and _vmode == "all_prob" and \
-            msg.get("trigger_reason") not in ("at", "reply_to_bot"):
+            msg.get("trigger_reason") not in ("at", "reply_to_bot") \
+            and msg.get("chat_type") != "private" \
+            and not msg.get("_tool_resume"):
         if reply is None and not _vision_nothing:
             daemon.ack([msg["id"]])
             RT.count_processed()
@@ -9850,7 +9883,8 @@ def _process_impl(daemon, msg):
     if _vision_go and _vmode == "ask" and reply is None \
             and not _vision_nothing \
             and msg.get("trigger_reason") not in ("at", "reply_to_bot", "keyword") \
-            and msg.get("chat_type") != "private":
+            and msg.get("chat_type") != "private" \
+            and not msg.get("_tool_resume"):
         daemon.ack([msg["id"]])
         RT.count_processed()
         out("AGENT_VISION_FAIL_SKIP msg_id=%s chat=%s/%s (ask 档看图失败，不猜)"
@@ -10285,14 +10319,22 @@ def _process_impl(daemon, msg):
         return
     # 复读守卫：剔除与最近发言重复的段落；全重复时带"别复读"指令重试一次——
     # 主题守卫（n-gram 重叠）对正常话题延续有误杀，宁可重试也不能无视对方（不回最伤真人感）
+    # 复述确认的候选消息不走守卫（2026-12-05 修补）：复述是确定性代码文案
+    # （qq_tools._confirm_line 拼的），必须原样送达主人——守卫会把它当复读
+    # 丢掉、「换个说法」重试还会换成普通回复却照样落表（错体武装）。
+    _cf_cand = bool(msg.get("_tool_confirm_candidate"))
     try:
-        texts, dropped = _dedup_reply(daemon, msg, texts)
+        if _cf_cand:
+            dropped = 0
+        else:
+            texts, dropped = _dedup_reply(daemon, msg, texts)
         if dropped:
             out("AGENT_DUP_DROP msg_id=%s dropped=%d/%d chat=%s/%s"
                 % (msg["id"], dropped, dropped + len(texts),
                    msg["chat_type"], msg["chat_id"]))
         # C·语义去重（字面/关键词守卫的补网）：疑似同话题才多花一次轻量判定
-        if texts:
+        # （复述候选不参与，见上方 _cf_cand 说明）
+        if texts and not _cf_cand:
             _recent_bot = [str(h.get("text", "")) for h in
                            daemon.history(msg["chat_type"], msg["chat_id"], limit=8)
                            if h.get("is_bot")][-4:]
@@ -10300,7 +10342,7 @@ def _process_impl(daemon, msg):
             if len(_kept) != len(texts):
                 dropped += len(texts) - len(_kept)
                 texts = _kept
-        if not texts and not stickers:
+        if not texts and not stickers and not _cf_cand:
             recent_raw = [str(h.get("text", ""))[:60] for h in
                           daemon.history(msg["chat_type"], msg["chat_id"], limit=8)
                           if h.get("is_bot")]
@@ -10330,14 +10372,19 @@ def _process_impl(daemon, msg):
     try:
         if texts:
             texts = _apply_owner_name(texts)
-            # 跨会话复读断路器：模型退化时会把同一段话发给多个会话
-            texts = _global_dup_filter(texts, msg)
+            # 跨会话复读断路器：模型退化时会把同一段话发给多个会话。
+            # 复述确认的候选不进断路器（既不比较也不登记进 30 分钟窗口——
+            # 复述必须原样送达；登记还会污染窗口、反咬之后别的会话的正常回复）
+            if not _cf_cand:
+                texts = _global_dup_filter(texts, msg)
             # 语音回复：插件「语音回复」开启且命中策略时，本条改发语音
-            # （失败自动回退文字，绝不因语音故障丢回复）
+            # （失败自动回退文字，绝不因语音故障丢回复）；复述确认的候选
+            # 不走语音转换——主人要逐字看到将执行的是什么，照常按文字发。
             try:
                 import qq_tts as _TTS
                 _sv = _TTS.should_voice(msg)
-                if _sv or (voice_ask and _TTS.voice_cfg().get("enabled")):
+                if (_sv or (voice_ask and _TTS.voice_cfg().get("enabled"))) \
+                        and not _cf_cand:
                     out("AGENT_VOICE_TRY should_voice=%s voice_ask=%s" % (_sv, voice_ask))
                     sent_v = _TTS.send_voice(None, msg["chat_type"],
                                              msg["chat_id"], texts)
@@ -10352,8 +10399,15 @@ def _process_impl(daemon, msg):
                 # 被@或被回复的针对性回应：引用原消息（更像真人回话）；其余触发不引用
                 reply_target = str(msg.get("message_id") or "") \
                     if msg.get("trigger_reason") in ("at", "reply_to_bot") else None
-                _send_r = daemon.send(msg["chat_type"], msg["chat_id"], texts,
-                                      reply_message_id=reply_target)
+                if _cf_cand:
+                    # 复述确认的复述：带 bypass_dedupe（不做出站同文去重）；
+                    # 参数只给候选带，普通消息的这次调用与从前逐字节一致
+                    _send_r = daemon.send(msg["chat_type"], msg["chat_id"], texts,
+                                          reply_message_id=reply_target,
+                                          bypass_dedupe=True)
+                else:
+                    _send_r = daemon.send(msg["chat_type"], msg["chat_id"], texts,
+                                          reply_message_id=reply_target)
                 sent_desc.append("text:%d%s" % (len(texts), "+quote" if reply_target else ""))
                 # 复述确认（A2b-2）：主回复文本真的发送成功（返回 ok 为真）
                 # 才把这条消息上挂的候选落进待确认表；发送失败/没走到发送

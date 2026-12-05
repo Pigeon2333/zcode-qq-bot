@@ -152,7 +152,8 @@ class NullDaemon(object):
     def ack(self, ids):
         self.acked += list(ids)
 
-    def send(self, chat_type, chat_id, texts, reply_message_id=None):
+    def send(self, chat_type, chat_id, texts, reply_message_id=None,
+             bypass_dedupe=False):
         self.sent.append(list(texts))
         return {"ok": True, "queued": 1}
 
