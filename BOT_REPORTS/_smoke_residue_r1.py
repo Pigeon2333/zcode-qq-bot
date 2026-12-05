@@ -7,8 +7,13 @@ C.tz_now_info()["line"]——tz_now_info 从未有过 "line" 键（qq_common.tz_
 qq_common.py），KeyError 被外层 except Exception 吞掉，人设全栈里的
 当前时间一行从搭起来那天起就没出现过（3234dc2 引入即坏）。
 修复按站内既有格式（5161/5232 同款）拼一行：日期 星期 12小时制（24小时制）。
-本文件钉住：_persona_stack_text() 的输出含今天的日期与星期——修复前 FAIL、
-修复后 PASS。
+本文件钉住：_persona_stack_text() 的输出按既有格式（iso 星期 clock12（clock24））
+拼 tz_now_info 的返回值——修复前 FAIL、修复后 PASS。
+
+2026-12-05 修正假红：本文件原本自己读一次 tz_now_info 当期望值、被测函数内部
+再读一次拼实际值，两次读数跨过整分（如 16:09→16:10）就不相等（当天 16:09 全套
+回归实撞一次，单跑必过）。现按站内既有手法（_smoke_sticker_menu.py FROZEN_TZ
+同款）冻结时钟：期望值与实际值都从同一份固定值推出。
 
 用法：python BOT_REPORTS/_smoke_residue_r1.py
 """
@@ -37,9 +42,15 @@ def chk(name, cond, extra=""):
         fails.append(name)
 
 
-_ti = C.tz_now_info()
+# 冻结时钟（站内既有手法，_smoke_sticker_menu.py FROZEN_TZ 同款）：期望值与
+# 被测函数内部读的时间都从同一份固定值推出，不再各自读一次系统时间。
+FROZEN_TZ = {"iso": "2026-12-05", "weekday": "周六",
+             "clock12": "下午4:09", "clock24": "16:09",
+             "tz": "Asia/Shanghai", "hour": 16, "period": "下午"}
+C.tz_now_info = lambda: dict(FROZEN_TZ)
+_ti = FROZEN_TZ
 stack = A._persona_stack_text()
-chk("R1 人设全栈带当前时间行（含今天日期 %s）" % _ti["iso"], _ti["iso"] in stack,
+chk("R1 人设全栈带当前时间行（含日期 %s）" % _ti["iso"], _ti["iso"] in stack,
     repr(stack[-90:]))
 chk("R1 时间行含星期（%s）" % _ti["weekday"], _ti["weekday"] in stack)
 # 一行文本、按站内格式拼（日期 星期 clock12（clock24））
