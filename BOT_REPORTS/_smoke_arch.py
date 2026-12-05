@@ -135,6 +135,11 @@ with patched(A, log_usage=lambda *x, **k: None, _log_context_dump=lambda *x, **k
                                 '"wait": false, "voice": false, "sticker": null, '
                                 '"quiet_minutes": null, "actions": []}')
     chk("1a say 是字符串 → 单元素数组", ok and o["say"] == ["哈哈"], o)
+    # Z-16 加固（2026-12-05）：quiet_minutes 非 null 值改名进内部键 quiet——
+    # 原有用例一条只喂 null（1a）、一条绕过改名直接喂内部键（2e），改名行没被钉住
+    ok, o = A._parse_reply_json('{"want": 1, "say": "好", "quiet_minutes": 20}')
+    chk("1f quiet_minutes=20 → 改名进内部键 quiet（Z-16）",
+        ok and o["quiet"] == 20, o and o.get("quiet"))
     ok, o = A._parse_reply_json('```json\n{"say": ["a", "b", "c", "d"]}\n```')
     chk("1b 代码块包裹可解析；say 最多 3 条", ok and o["say"] == ["a", "b", "c"], o and o["say"])
     ok, o = A._parse_reply_json('{"want": 9, "say": ["x"], "memory": [{"qq": "12345", "text": "t"}, {"text": "无号"}]}')

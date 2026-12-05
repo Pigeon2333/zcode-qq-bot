@@ -3235,7 +3235,8 @@ class Daemon:
                         % json.dumps(repr(e)[:120]))
 
     def _group_admin_cfg(self):
-        """群管配置热加载（group_admin.json；结构见 _group_admin_default）。"""
+        """群管配置热加载（group_admin.json；结构见本文件头部 GROUP_ADMIN_PATH
+        定义处的注释——UI 群管理页维护，daemon 只往组内 _state 写执行日期）。"""
         sig = file_sig(GROUP_ADMIN_PATH)
         if sig != self._ga_sig:
             data = {}
