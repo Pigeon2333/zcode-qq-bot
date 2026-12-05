@@ -503,7 +503,7 @@ def run_cv_real(urls, record=False):
                      AssertionError("离线冒烟不应直接调 glm_chat")),
                  vision_model=lambda: "vm-x",
                  _vision_candidates=lambda pref: [("k1", "KEY", "vm-x", 0, 0)],
-                 resolve_thinking=lambda m, t="": ({}, 600),
+                 resolve_thinking=lambda m, t="", route="reply": ({}, 600),
                  _img_to_datauri=lambda u, daemon=None:
                  "data:image/png;base64,AAA",
                  _vision_attempt=_attempt):

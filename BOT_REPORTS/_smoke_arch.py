@@ -653,7 +653,7 @@ with patched(A, log_usage=lambda *x, **k: None, _log_context_dump=lambda *x, **k
 
     base11 = dict(glm_chat=None, _img_to_datauri=lambda u, daemon=None: "data:image/png;base64,AA",
                   vision_model=lambda: "vm", RT=_RT(), _NO_VISION_MODELS=set(),
-                  resolve_thinking=lambda m, t="": ({"thinking": {"type": "disabled"}}, 600),
+                  resolve_thinking=lambda m, t="", route="reply": ({"thinking": {"type": "disabled"}}, 600),
                   _chain_candidates=lambda: [])
     # ① 不接受关闭思考 → low 档重试；② low 档正文为空且被截断 → 放大预算重试
     base11["glm_chat"] = _scripted(
@@ -1308,7 +1308,7 @@ with patched(A, log_usage=lambda *x, **k: None, _log_context_dump=lambda *x, **k
                  _chain_candidates=lambda: [("main", {"key": "M"}, "zzv-flash", 4, 0),
                                             ("k1", {"key": "A"}, "zzv-flash", 4, 0),
                                             ("k3", {"key": "C"}, "zz-text", 4, 0)],
-                 _vision_attempt=_va19b, resolve_thinking=lambda m, t: ({"thinking": {"type": "disabled"}}, 300),
+                 _vision_attempt=_va19b, resolve_thinking=lambda m, t, route="reply": ({"thinking": {"type": "disabled"}}, 300),
                  econ_on=lambda: False), patched(A.RT, cooldowns={}):
         _mv19, _rv19 = A.call_vision([{"role": "system", "content": "s"},
                                       {"role": "user", "content": "看看这张图"}], [U1])

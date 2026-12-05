@@ -499,6 +499,66 @@ def t_api():
     reset_routes_file()
 
 
+# ------------------------------------------------- I 高峰降耗按路由
+def _write_rc(cfg):
+    write_json(os.path.join(DATA, "reply_config.json"), cfg)
+
+
+def t_econ_routes():
+    setup_chain()
+    reset_state()
+    reset_routes_file()
+    _write_rc({})   # reply_config 里没有 econ_routes 键＝缺键（全部）
+    # econ_on 桩 True：时段判定由 _smoke_usage.py 的 econ_active 单测钉住，
+    # 这里只钉「econ_routes 白名单」这一层。
+    with patched(A, econ_on=lambda: True):
+        # 缺键＝全部：主链四条路由与识图候选（caption）都照旧剔链首
+        reset_state()
+        got = run_chain(route="reply", fail=("mod-b", "mod-c"))
+        chk("I1 缺键＝全部：reply 照旧剔链首", got == ["mod-b", "mod-c"], got)
+        reset_state()
+        rest = [c[2] for c in A._vision_candidates("mod-x")]
+        chk("I1' 缺键＝全部：识图候选（caption）照旧剔链首（pref 不在链上时自居首位）",
+            rest == ["mod-x", "mod-b", "mod-c"], rest)
+        # 只选 reply：其它路由与识图候选都不剔
+        _write_rc({"econ_routes": ["reply"]})
+        reset_state()
+        got = run_chain(route="reply", fail=("mod-b", "mod-c"))
+        chk("I2 只选 reply：reply 照旧剔链首", got == ["mod-b", "mod-c"], got)
+        for route in ("gate", "judge", "memo"):
+            reset_state()
+            got = run_chain(route=route, fail=("mod-b", "mod-c"))
+            chk("I2' 只选 reply：%s 不剔链首（首打仍是链首 mod-a）" % route,
+                got == ["mod-a"], got)
+        reset_state()
+        rest = [c[2] for c in A._vision_candidates("mod-x")]
+        chk("I2\" 只选 reply：识图候选（caption）不剔链首",
+            rest == ["mod-x", "mod-a", "mod-b", "mod-c"], rest)
+        # 关思考也按路由：reply 关、gate 不关
+        reset_state()
+        th_r = A.resolve_thinking("mod-a", "", route="reply")
+        chk("I3 只选 reply：resolve_thinking(route=reply) 关思考",
+            th_r[0].get("thinking") == {"type": "disabled"}, th_r)
+        th_g = A.resolve_thinking("mod-a", "", route="gate")
+        chk("I3' 只选 reply：resolve_thinking(route=gate) 不关思考",
+            th_g[0].get("thinking", {}).get("type") != "disabled", th_g)
+        # 点名条目语义不变：gate 点名 mod-b 时点名仍排最前、主链不剔首
+        reset_state()
+        write_routes(routes={"gate": {"model": "mod-b", "key": "k1"}})
+        got = run_chain(route="gate", fail=("mod-b", "mod-c"))
+        chk("I4 只选 reply + gate 点名 mod-b：点名最前、其余主链不剔首",
+            got == ["mod-b", "mod-a"], got)
+        # 降耗没开时白名单无关紧要：什么都不剔
+        _write_rc({"econ_routes": ["gate"]})
+    reset_state()
+    got = run_chain(route="reply", fail=("mod-b", "mod-c"))
+    chk("I5 降耗没开：即使路由不在名单里也不剔（首打仍是链首 mod-a）",
+        got == ["mod-a"], got)
+    _write_rc({})
+    reset_state()
+    reset_routes_file()
+
+
 # ------------------------------------------------- H 静态断言
 _CALL_OWNER_ROUTES = {
     "_interrupt_gate": "gate", "_nudge_compose": "reply", "_nudge_compose_v2": "gate",
@@ -593,6 +653,7 @@ def main():
     t_named()
     t_missing()
     t_pin_econ()
+    t_econ_routes()
     t_budget()
     t_usage()
     t_api()

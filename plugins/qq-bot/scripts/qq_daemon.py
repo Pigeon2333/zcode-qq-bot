@@ -155,6 +155,7 @@ def load_reply_config_file():
     # 透传，漏透传则用户改设置永不生效
     for k in ("econ_enabled", "econ_manual", "econ_start", "econ_end",
               "econ_days", "econ_workdays_only", "econ_mode_override",
+              "econ_routes",
               "wait_gate_enabled", "burst_merge_enabled", "botloop_guard_enabled",
               "botloop_quiet_mode",
               "wait_follow_enabled",

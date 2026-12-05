@@ -231,7 +231,7 @@ def run_call_vision_rec(urls):
                  glm_chat=_no_glm,
                  vision_model=lambda: "vm-x",
                  _vision_candidates=lambda pref: [("k1", "KEY", "vm-x", 0, 0)],
-                 resolve_thinking=lambda m, t="": (False, 64),
+                 resolve_thinking=lambda m, t="", route="reply": (False, 64),
                  _img_to_datauri=_uri, _vision_attempt=_attempt):
         try:
             m, text = A.call_vision(

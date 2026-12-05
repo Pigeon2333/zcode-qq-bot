@@ -198,7 +198,7 @@ def run_vision(attempt_fn, cands):
                      AssertionError("离线冒烟不应直接调 glm_chat")),
                  vision_model=lambda: "vm-x",
                  _vision_candidates=lambda pref: list(cands),
-                 resolve_thinking=lambda m, t="": ({}, 600),
+                 resolve_thinking=lambda m, t="", route="reply": ({}, 600),
                  _img_to_datauri=lambda u, daemon=None:
                  "data:image/png;base64,AAA",
                  _vision_attempt=_attempt):
@@ -308,7 +308,7 @@ def run_glm(glm_fn, msgs, budget=30):
                  glm_chat=_glm,
                  log_usage=lambda m, u, k, route=None:
                  rec["usage"].append((m, route)),
-                 resolve_thinking=lambda m, t="": ({}, 600),
+                 resolve_thinking=lambda m, t="", route="reply": ({}, 600),
                  _chain_candidates=lambda: [("k1", "KEY1", "m-a", 0, 0),
                                             ("k2", "KEY2", "m-b", 0, 0)],
                  _route_named=lambda route, cands: None,

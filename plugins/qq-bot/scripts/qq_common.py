@@ -474,6 +474,25 @@ def econ_active(cfg):
         return False
 
 
+# 高峰降耗按路由（reply_config.econ_routes，PP-2）：降耗生效时要「关思考 /
+# 剔链首」的路由名单；缺键/坏值＝全部（与从前逐字节一致）。值域＝四条模型
+# 路由＋识图（识图候选的剔链首归 caption 这一条）；写侧校验与本判定共用此表。
+ECON_ROUTES = ("reply", "gate", "judge", "memo", "caption")
+
+
+def econ_route_allowed(cfg, route):
+    """econ_routes 白名单判定（与 econ_active 同一配置对象）：
+    缺键/坏值＝全部放行；给了列表＝只有名单内的路由生效。
+    异常放行（与「全部」同义，不给坏配置把降耗整个打断）。"""
+    try:
+        routes = (cfg or {}).get("econ_routes")
+        if not isinstance(routes, list):
+            return True
+        return str(route or "") in routes
+    except Exception:
+        return True
+
+
 def tz_now_info():
     """按配置时区返回结构化当前时间（agent 注入 system prompt 用）。
     时区名无效时回退系统本地时间。

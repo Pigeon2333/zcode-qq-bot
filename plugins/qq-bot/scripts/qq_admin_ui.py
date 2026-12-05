@@ -1306,7 +1306,7 @@ async function vModels(){
  const thKey=(m)=>{const e=th[m];if(!e)return '';return e.enabled?e.level:'off'};
  const thOpt=(v)=>{const map={'':'跟随默认','off':'关闭思考','high':'思考·高','low':'思考·低'};
   return Object.keys(map).map(k=>'<option value="'+k+'"'+(v===k?' selected':'')+'>'+map[k]+'</option>').join('')};
- const entries=(c.models||[]).map(x=>{const base=typeof x==='string'?{model:x,key:'',ctx:'',maxout:''}:{model:String(x.model||''),key:String(x.key||''),ctx:x.ctx||'',maxout:x.max_out||''};
+ const entries=(c.models||[]).map(x=>{const base=typeof x==='string'?{model:x,key:'',ctx:'',maxout:'',pricein:'',priceout:''}:{model:String(x.model||''),key:String(x.key||''),ctx:x.ctx||'',maxout:x.max_out||'',pricein:(x.price_in||''),priceout:(x.price_out||'')};
   base.think=thKey(base.model);return base});
  window._mEntries=entries;window._mKeys=keysL;window._mThink=th;
  const keyLabel=e=>{if(!e.key)return '主Key';const k=keysL.find(x=>x.id===e.key);return k?(k.primary?'★':'')+esc(k.label||k.id):'（Key已删）'};
@@ -1327,9 +1327,12 @@ async function vModels(){
  const stat=(label,v,calls)=>`<div class="card" style="flex:1;min-width:150px"><div class="k">${label}</div>
   <div style="font-size:22px;font-weight:500;margin-top:4px" class="tabular-nums">${(v||0).toLocaleString()} <span style="font-size:12px;color:var(--dim)">tokens</span></div>
   <div class="k mono" style="margin-top:2px">${calls||0} 次调用</div></div>`;
+ const hasPrice=!!(u.prices&&Object.keys(u.prices).length);
  const mrow=(u.by_model||[]).map(x=>`<tr><td>${esc(x.model)}</td><td class="tabular-nums">${x.calls}</td>
   <td class="tabular-nums">${x.prompt.toLocaleString()}</td><td class="tabular-nums">${x.completion.toLocaleString()}</td>
-  <td class="tabular-nums"><b>${x.total.toLocaleString()}</b></td><td class="mono">${esc(x.last)}</td></tr>`).join('');
+  <td class="tabular-nums"><b>${x.total.toLocaleString()}</b></td>
+  ${hasPrice?`<td class="tabular-nums">${x.cost!=null?x.cost:'—'}</td>`:''}
+  <td class="mono">${esc(x.last)}</td></tr>`).join('');
  $('#view').innerHTML=head('模型降级链、思考模式与 token 用量统计')+saveHint(_SAVE_HINT)+
  ` <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px">
   ${stat('总量',u.total_tokens,u.total_calls)}${stat('近30天',u.d30_tokens,u.d30_calls)}
@@ -1343,8 +1346,19 @@ async function vModels(){
   </span></div>
   <div id="trend" style="margin-top:8px"></div></div>
  <div class="card"><div class="k">按模型用量（输入/输出/总量，单位 token）</div>
- <table style="margin-top:8px"><tr><th>模型</th><th>调用</th><th>输入</th><th>输出</th><th>总量</th><th>最近使用</th></tr>
- ${mrow||'<tr><td colspan=6 class="k">暂无调用记录</td></tr>'}</table></div>
+ <table style="margin-top:8px"><tr><th>模型</th><th>调用</th><th>输入</th><th>输出</th><th>总量</th>${hasPrice?'<th>约花费</th>':''}<th>最近使用</th></tr>
+ ${mrow||'<tr><td colspan=7 class="k">暂无调用记录</td></tr>'}</table>
+ ${hasPrice?'<div class="k" style="margin-top:6px">约花费按你在模型编辑里填的单价（每百万 token）估算；没填单价的模型算不出来，显示 —。只用来显示，不会替你改路由或模型链。</div>':''}</div>
+ <div class="card"><div class="k">按用途用量
+  <span style="margin-left:8px">
+   <button class="act ghost" id="pp_d30" onclick="setPurposeRange('d30')">近30天</button>
+   <button class="act ghost" id="pp_d7" onclick="setPurposeRange('d7')">近7天</button>
+   <button class="act ghost" id="pp_today" onclick="setPurposeRange('today')">当日</button>
+  </span></div>
+ <table style="margin-top:8px"><tr><th>用途</th><th>调用</th><th>输入</th><th>输出</th><th>总量</th><th>次数占比</th><th>token占比</th>${hasPrice?'<th>约花费</th><th title="按你填的单价估算，token 数按当前用途的用量">换用别的模型大约省多少</th>':''}</tr>
+ <tbody id="pu-body"><tr><td colspan=9 class="k">读取中…</td></tr></tbody></table>
+ <div class="k" style="margin-top:6px">按用途统计的是机器人调用模型的次数与 token，不是消息数；没归到用途的调用（旧记录、不认识的值）都算「未标注」。</div>
+ ${hasPrice?'<div class="k" style="margin-top:4px">「大约省多少」＝当前花费 − 有价其它模型里最便宜那个的假设花费（按你填的单价估算，token 数按当前用途的用量；跟随主链的用途按它实际落到的模型算）。只显示，不会替你改路由或模型链。</div>':''}</div>
  <div class="card"><div class="k">视觉模型覆盖（一般留空即可：主模型链的 glm-5.3-flash 等新模型原生支持看图；仅当需要指定专用视觉模型如 glm-4.5v 时填写；改完回车或点别处自动保存）</div>
   <div style="display:flex;gap:8px;margin-top:8px"><input id="vmodel" value="${esc(c.vision_model||'')}" style="flex:1;max-width:360px" placeholder="留空=用模型链直接看图" onchange="saveVisionModel()"></div></div>
  <div class="card"><div class="k">思考模式（开思考回答更深入，但 token 消耗显著增加；开思考时自动放大回复长度上限，防止思考把答案挤掉；改动即时生效）</div>
@@ -1374,8 +1388,28 @@ async function vModels(){
    <span class="k" id="tlimit-usage"></span>
   </div>
   <div class="k" style="margin-top:8px">参考（本机实测）：普通群聊回复约 0.15万–0.3万 tokens/条（含上下文与人设）；长文/开思考约 0.5万–1万/条；看图另加约 0.1万–0.2万。例如每小时 30 万 ≈ 100–200 条普通回复。窗口 1–24 小时可调。</div></div>`;
- _usageCache=u;renderTrend();
+ _usageCache=u;renderTrend();renderPurposes();
  if(tl&&tl.ok!==false)renderLimitUsage(tl);
+}
+// ---- 按用途用量表（PP-2）：三档切换，行序＝接口词表序；约花费/省多少
+// 只在用户填了模型单价时出现（接口不给字段＝不留空壳）。
+let _pRange='d30';
+function setPurposeRange(r){_pRange=r;if(_usageCache)renderPurposes()}
+function renderPurposes(){
+ const u=_usageCache;if(!u)return;
+ const hasPrice=!!(u.prices&&Object.keys(u.prices).length);
+ const rows=(u.by_purpose_ranges&&u.by_purpose_ranges[_pRange])||u.by_purpose||[];
+ const body=rows.map(x=>'<tr><td>'+esc(x.name)+'</td><td class="tabular-nums">'+x.calls+'</td>'
+  +'<td class="tabular-nums">'+x.prompt.toLocaleString()+'</td><td class="tabular-nums">'+x.completion.toLocaleString()+'</td>'
+  +'<td class="tabular-nums"><b>'+x.total.toLocaleString()+'</b></td>'
+  +'<td class="tabular-nums">'+(x.call_ratio*100).toFixed(1)+'%</td>'
+  +'<td class="tabular-nums">'+(x.token_ratio*100).toFixed(1)+'%</td>'
+  +(hasPrice?'<td class="tabular-nums">'+(x.cost!=null?x.cost:'—')+'</td>'
+   +'<td class="tabular-nums" title="按你填的单价估算，token 数按当前用途的用量">'+(x.save!=null?(x.save+'（假设换 '+esc(x.save_model)+'）'):'—')+'</td>':'')
+  +'</tr>').join('');
+ const el=document.getElementById('pu-body');
+ if(el)el.innerHTML=body||'<tr><td colspan=9 class="k">暂无调用记录</td></tr>';
+ ['d30','d7','today'].forEach(id=>{const b=document.getElementById('pp_'+id);if(b)b.style.borderColor=(id===_pRange)?'var(--acc)':'transparent'});
 }
 function getEntries(){return window._mEntries||[]}
 function getChain(){return chainOf(getEntries())}
@@ -1506,9 +1540,9 @@ async function pinModel(i,un){
  if(!r||r.ok===false){toast((r&&r.error)||'操作失败（agent 未运行？）',false);return}
  toast(un?'已取消锁定，恢复自动切换':'已切换：下一条消息起使用 '+e.model+'（无视冷却）');
  load()}
-function chainOf(entries){return entries.map(e=>(e.key||e.ctx||e.maxout)?{model:e.model,...(e.key?{key:e.key}:{}),...(e.ctx?{ctx:e.ctx}:{}),...(e.maxout?{max_out:e.maxout}:{})}:e.model)}
+function chainOf(entries){return entries.map(e=>(e.key||e.ctx||e.maxout||e.pricein||e.priceout)?{model:e.model,...(e.key?{key:e.key}:{}),...(e.ctx?{ctx:e.ctx}:{}),...(e.maxout?{max_out:e.maxout}:{}),...(e.pricein?{price_in:e.pricein}:{}),...(e.priceout?{price_out:e.priceout}:{})}:e.model)}
 async function editModel(i){
- const creating=i<0;const e=creating?{model:'',key:'',ctx:'',think:'',maxout:''}:Object.assign({},window._mEntries[i]);
+ const creating=i<0;const e=creating?{model:'',key:'',ctx:'',think:'',maxout:'',pricein:'',priceout:''}:Object.assign({},window._mEntries[i]);
  const keysL=window._mKeys||[];
  const keyOpts='<option value=""'+(!e.key?' selected':'')+'>主 Key（未指定条目默认用）</option>'
   +keysL.map(k=>`<option value="${esc(k.id)}"${e.key===k.id?' selected':''}>${k.primary?'★ ':''}${esc(k.label||k.id)}（${esc(k.provider_label||'未设置供应商')}）</option>`).join('');
@@ -1521,6 +1555,8 @@ async function editModel(i){
   +row('上下文档位（千 token）','<input id="em_ctx" type="number" min="4" max="128" value="'+(e.ctx||'')+'" placeholder="按模型默认（flash 系 128）" style="width:100%">','控制注入的对话历史与记忆规模；人设/风格/安全规则永不裁剪')
   +row('思考模式','<select id="em_th" class="mini" style="width:100%">'+thOpts+'</select>')
   +row('最大输出（tokens）','<input id="em_maxout" type="number" min="600" max="32768" step="256" value="'+(e.maxout||'')+'" placeholder="默认（按思考档 600–4096）" style="width:100%">','单次回复的输出上限（建议 600 以上；设太小会截断回复、丢失回复末尾的记忆标记）')
+  +row('输入单价（每百万 token）','<input id="em_pricein" type="number" min="0" step="0.1" value="'+(e.pricein||'')+'" placeholder="留空＝不知道，不算钱" style="width:100%">','可选。只在用量页算「约花费 / 换模型大约省多少」用，单位随你的账单；机器人不读它、行为不变')
+  +row('输出单价（每百万 token）','<input id="em_priceout" type="number" min="0" step="0.1" value="'+(e.priceout||'')+'" placeholder="留空＝不知道，不算钱" style="width:100%">','可选。同上；至少给一个模型填了单价，用量页才会出现花费估算列')
   +'<div class="dlg-btns"><button class="act ghost">取消</button><button class="act">'+(creating?'添加':'保存')+'</button></div></div>';
  document.body.appendChild(m);
  const close=()=>m.remove();
@@ -1533,9 +1569,12 @@ async function editModel(i){
   const ctx=parseInt(document.getElementById('em_ctx').value)||0;
   const th=document.getElementById('em_th').value;
   const mo=parseInt(document.getElementById('em_maxout').value)||0;
+  const pin=parseFloat(document.getElementById('em_pricein').value)||0;
+  const pout=parseFloat(document.getElementById('em_priceout').value)||0;
   if(!model){toast('模型名不能为空',false);return}
   close();
-  const ent={model,key,ctx:ctx?Math.max(4,Math.min(128,ctx)):'',think:th,maxout:mo?Math.max(256,Math.min(32768,mo)):''};
+  const ent={model,key,ctx:ctx?Math.max(4,Math.min(128,ctx)):'',think:th,maxout:mo?Math.max(256,Math.min(32768,mo)):'',
+   pricein:pin>0?pin:'',priceout:pout>0?pout:''};
   if(creating){(window._mEntries=window._mEntries||[]).push(ent)}
   else{window._mEntries[i]=ent}
   const think=Object.assign({},window._mThink||{});
@@ -2779,7 +2818,19 @@ function stEcon(rv){return `
    <label>时段 <input type="time" value="${esc(rv.econ_start||'14:00')}" onchange="saveEconTime('econ_start',this.value)"> – <input type="time" value="${esc(rv.econ_end||'18:00')}" onchange="saveEconTime('econ_end',this.value)"></label>
    <span style="display:inline-flex;gap:2px;align-items:center">${['一','二','三','四','五','六','日'].map((d,i)=>`<label style="margin:0"><input type="checkbox" class="ecday" data-d="${i}" ${(rv.econ_days||[]).includes(i)?'checked':''} onchange="saveEconDays()"> 周${d}</label>`).join('')}</span>
     <span class="k">（全不选=每天）</span>
+  </div>
+  <div style="margin-top:12px">
+   <div class="k" style="margin-bottom:4px">降耗只作用于：${(rv.purposes||[]).filter(x=>ECON_ROUTE_KEYS.includes(x[0])).map(x=>`<label style="margin:0 0 0 10px"><input type="checkbox" class="ecrt" data-r="${x[0]}" ${(!rv.econ_routes||(rv.econ_routes||[]).includes(x[0]))?'checked':''} onchange="saveEconRoutes()"> ${esc(x[1])}</label>`).join('')}</div>
+   <div class="k" style="margin-top:4px">全选＝全部照旧（和不设一样）；只勾一部分，生效时就只对这类调用关思考、跳链首首模型。关键词/闲聊插话的暂停不受这里影响，始终全局。</div>
   </div></div>`}
+const ECON_ROUTE_KEYS=['reply','gate','judge','memo','caption'];
+async function saveEconRoutes(){
+ const boxes=[...document.querySelectorAll('.ecrt')];
+ const sel=boxes.filter(x=>x.checked).map(x=>x.dataset.r);
+ const all=boxes.length>0&&sel.length===boxes.length;
+ const r=await api('/api/reply-config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({econ_routes:all?null:sel})}).catch(()=>null);
+ if(!r||r.ok===false){toast((r&&r.error)||'保存失败',false);return}
+ toast(all?'降耗作用于全部用途（与从前一致）':'降耗只作用于勾选的用途，其余照常');}
 function stTiming(rv){return `
  <div class="card"><label class="master"><input type="checkbox" ${rv.wait_gate_enabled!==false?'checked':''} onchange="saveKVLoad('/api/reply-config',{wait_gate_enabled:this.checked?1:0},'等说完协议已'+(this.checked?'开启':'关闭'))">
   <span><b>等说完协议（推荐开启）</b><div class="k" style="margin-top:3px">AI 回复前会判断对方这条消息是否是叙述的中间部分（语义没说完、刚开头就断、明显还有下文）。如果判断对方还在说，AI 会先安静等对方说完再回复——避免在别人一句话还没打完时就急着插嘴打断。对完整的问题和闲聊不影响（立刻回复），零额外消耗，仅增加一条判断规则</div></span></label>
@@ -2953,7 +3004,9 @@ function stUicors(c){return `
 // ---- 按用途选模型（model_routes.json）：回复/该不该接话/判定/记忆四类活
 // 各自可点名模型链里的一个条目，默认全部跟随主链；看图/识图不在这里——
 // 它就是上面的「识图模型」格。下拉选项只来自用户自己的模型链（不预置任何模型名）。
-const MR_NAMES={reply:'回复',gate:'该不该接话',judge:'判定',memo:'记忆'};
+// 路由中文名与后端词表同源（PP-2）：不再在这里写死，routesPaint 从
+// /api/model-routes 响应的 names（词表前四条）填充。
+let MR_NAMES={};
 function stRoutes(){return `
  <div class="card"><div class="k" style="margin-bottom:6px"><b>按用途选模型</b><span class="k" style="margin-left:6px">把某一类活固定交给模型链里的某个模型；默认全部跟随主链，一行都不改就是现在的做法</span></div>
   <div id="mr-rows" class="k" style="margin-top:8px">读取中…</div>
@@ -2971,6 +3024,7 @@ async function routesPaint(){
   api('/api/keys').catch(()=>({keys:[]}))
  ]);
  if(!r||!r.ok){el.textContent='读不到路由配置';return}
+ if(r.names)MR_NAMES=r.names;   // 路由中文名＝用途词表前四条（同一来源）
  const byRoute={};(u.by_route||[]).forEach(x=>{byRoute[x.route]=x});
  const entries=r.entries||[];
  window._mrEntries=entries;
@@ -5541,6 +5595,67 @@ def write_const(path, text):
 MODEL_ROUTE_NAMES = ("reply", "gate", "judge", "memo")
 MODEL_ROUTE_BUDGET_DEFAULTS = {"reply": 200, "gate": 30, "judge": 30, "memo": 200}
 
+# 用途词表（PP-2）：用量按用途聚合与页面显示共用这一份（顺序即按用途表的
+# 行序）。前四条的中文名与路由卡下拉同一来源（路由卡的 MR_NAMES 由本表经
+# /api/model-routes 注入，不另写一份）；caption=识图、task=任务、plugin=插件；
+# 空串与旧记录里不认识的值＝「未标注」（PURPOSE_UNSET，兜底放最后）。
+PURPOSE_CATALOG = (
+    ("reply", "回复"), ("gate", "该不该接话"), ("judge", "判定"),
+    ("memo", "记忆"), ("caption", "识图"), ("task", "任务"), ("plugin", "插件"))
+PURPOSE_UNSET = "未标注"
+PURPOSE_CODES = frozenset(code for code, _n in PURPOSE_CATALOG)
+PURPOSE_NAME = dict(PURPOSE_CATALOG)
+# 高峰降耗按路由（reply_config.econ_routes）：名单值域＝四条路由＋识图，
+# 判定本体在 qq_common.ECON_ROUTES / econ_route_allowed（daemon 与 agent 共用）。
+
+_PRICE_MAX = 100000.0   # 单价上限（每百万 token；防手滑多打几位数）
+
+
+def _model_prices():
+    """模型链条目上用户填的可选单价 {model: (price_in, price_out)}（每百万
+    token，单位随用户账单）。没填价的条目不入表；同名条目取第一个填了的。"""
+    prices = {}
+    try:
+        cfg = load_json_const(MODEL_CHAIN_PATH, {})
+        models = cfg.get("models") if isinstance(cfg, dict) else None
+        for m in models or []:
+            if not isinstance(m, dict):
+                continue
+            name = str(m.get("model", "")).strip()
+            if not name or name in prices:
+                continue
+            try:
+                pi = float(m.get("price_in", 0) or 0)
+                po = float(m.get("price_out", 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            if (pi > 0 or po > 0) and pi <= _PRICE_MAX and po <= _PRICE_MAX:
+                prices[name] = (max(0.0, pi), max(0.0, po))
+    except Exception:
+        return {}
+    return prices
+
+
+def _usage_cost(prices, model, p_tok, c_tok):
+    """一次聚合的约花费（没填价的模型返回 None＝算不出来）：
+    (输入 token×输入单价 + 输出 token×输出单价) / 1e6。"""
+    ent = prices.get(model)
+    if not ent:
+        return None
+    return round((p_tok * ent[0] + c_tok * ent[1]) / 1e6, 6)
+
+
+def _price_field(v):
+    """价目字段规范化：正数且在上限内返回 float，其余（留空/坏值/负数/0）
+    返回 0＝不落键（留空表示不知道这个模型的单价）。"""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return 0.0
+    if not (f > 0) or f > _PRICE_MAX or f != f:
+        return 0.0
+    return round(f, 6)
+
 
 def _model_routes_read():
     """读 model_routes.json 并规范化（与 agent 侧同一套回退规则）。"""
@@ -6704,6 +6819,11 @@ class UiHandler(BaseHTTPRequestHandler):
             hourly = {}
             by_model = {}
             by_route = {}
+            # 按用途聚合（PP-2）：code 维度全量桶 + 三档桶 + 路由×模型细分
+            # （估算「跟随主链按实际落到的模型算」用的就是这份细分）。
+            by_purpose = {}
+            purpose_rng = {"d30": {}, "d7": {}, "today": {}}
+            route_model = {}
             try:
                 for ln in usage_path.read_text(encoding="utf-8").splitlines():
                     try:
@@ -6717,17 +6837,20 @@ class UiHandler(BaseHTTPRequestHandler):
                     model = str(r.get("model", "?"))
                     totals["total_tokens"] += mt
                     totals["total_calls"] += 1
-                    if ts >= bounds["d30"]:
+                    in_d30 = ts >= bounds["d30"]
+                    in_d7 = ts >= bounds["d7"]
+                    in_today = ts >= today_start
+                    if in_d30:
                         totals["d30_tokens"] += mt
                         totals["d30_calls"] += 1
                         day = time.strftime("%Y-%m-%d", time.localtime(ts))
                         de = daily.setdefault(day, {"date": day, "tokens": 0, "calls": 0})
                         de["tokens"] += mt
                         de["calls"] += 1
-                    if ts >= bounds["d7"]:
+                    if in_d7:
                         totals["d7_tokens"] += mt
                         totals["d7_calls"] += 1
-                    if ts >= today_start:
+                    if in_today:
                         totals["today_tokens"] += mt
                         totals["today_calls"] += 1
                         hour = time.strftime("%H:00", time.localtime(ts))
@@ -6742,8 +6865,13 @@ class UiHandler(BaseHTTPRequestHandler):
                     e["completion"] += mc
                     e["total"] += mt
                     e["_last"] = max(e["_last"], ts)
-                    # 按用途聚合：route 缺字段或为空的旧记录归「未标注」
-                    rt = str(r.get("route") or "").strip() or "未标注"
+                    # 按用途归一：空串/缺字段/旧记录里不认识的值一律归
+                    # 「未标注」；认识的值（含新值 task/plugin）键保持路由名
+                    # 原样（by_route 的既有键就是路由名，路由卡按它索引）
+                    code = str(r.get("route") or "").strip()
+                    if code not in PURPOSE_CODES:
+                        code = ""
+                    rt = code if code else PURPOSE_UNSET
                     er = by_route.setdefault(rt, {"route": rt, "calls": 0,
                                                   "prompt": 0, "completion": 0,
                                                   "total": 0})
@@ -6751,19 +6879,92 @@ class UiHandler(BaseHTTPRequestHandler):
                     er["prompt"] += mp
                     er["completion"] += mc
                     er["total"] += mt
+                    pa = by_purpose.setdefault(code, [0, 0, 0, 0])
+                    pa[0] += 1
+                    pa[1] += mp
+                    pa[2] += mc
+                    pa[3] += mt
+                    for rng, hit in (("d30", in_d30), ("d7", in_d7),
+                                     ("today", in_today)):
+                        if hit:
+                            pe = purpose_rng[rng].setdefault(code, [0, 0, 0, 0])
+                            pe[0] += 1
+                            pe[1] += mp
+                            pe[2] += mc
+                            pe[3] += mt
+                    rm = route_model.setdefault((code, model), [0, 0, 0, 0])
+                    rm[0] += 1
+                    rm[1] += mp
+                    rm[2] += mc
+                    rm[3] += mt
             except OSError:
                 pass
+            prices = _model_prices()
             rows = []
             for e in sorted(by_model.values(), key=lambda x: -x["total"]):
-                rows.append({"model": e["model"], "calls": e["calls"],
-                             "prompt": e["prompt"], "completion": e["completion"],
-                             "total": e["total"],
-                             "last": time.strftime("%m-%d %H:%M",
-                                                   time.localtime(e["_last"])) if e["_last"] else "-"})
+                row = {"model": e["model"], "calls": e["calls"],
+                       "prompt": e["prompt"], "completion": e["completion"],
+                       "total": e["total"],
+                       "last": time.strftime("%m-%d %H:%M",
+                                             time.localtime(e["_last"])) if e["_last"] else "-"}
+                # 约花费（PP-2）：用户给该模型填了单价才有这一项（只显示）
+                if prices:
+                    cost = _usage_cost(prices, e["model"], e["prompt"],
+                                       e["completion"])
+                    if cost is not None:
+                        row["cost"] = cost
+                rows.append(row)
             route_rows = [{"route": e["route"], "calls": e["calls"],
                            "prompt": e["prompt"], "completion": e["completion"],
                            "total": e["total"]}
                           for e in sorted(by_route.values(), key=lambda x: -x["total"])]
+
+            def purpose_rows(agg, tot_calls, tot_tokens):
+                """按词表顺序输出按用途行（没数据的用途不给行）；
+                call/token 占比分母＝对应范围的合计；约花费与「换用别的模型
+                大约省多少」按该用途实际落到的模型算（只显示，不改任何设置）。
+                省多少＝当前花费 − 有价其它模型里假设花费最小者的差，为正才给。"""
+                out = []
+                for code, name in list(PURPOSE_CATALOG) + [("", PURPOSE_UNSET)]:
+                    a = agg.get(code)
+                    if not a:
+                        continue
+                    row = {"code": code, "name": name, "calls": a[0],
+                           "prompt": a[1], "completion": a[2], "total": a[3],
+                           "call_ratio": round(a[0] / tot_calls, 6) if tot_calls else 0.0,
+                           "token_ratio": round(a[3] / tot_tokens, 6) if tot_tokens else 0.0}
+                    if prices:
+                        used = {m for (cd, m) in route_model if cd == code}
+                        cost_cur = 0.0
+                        any_priced = False
+                        for (cd, m), rm in route_model.items():
+                            if cd != code:
+                                continue
+                            c = _usage_cost(prices, m, rm[1], rm[2])
+                            if c is not None:
+                                cost_cur += c
+                                any_priced = True
+                        if any_priced:
+                            row["cost"] = round(cost_cur, 6)
+                            alts = [(m, (a[1] * pi + a[2] * po) / 1e6)
+                                    for m, (pi, po) in prices.items()
+                                    if m not in used]
+                            if alts:
+                                m_best, alt = min(alts, key=lambda x: x[1])
+                                save = round(cost_cur - alt, 6)
+                                if save > 0:
+                                    row["save"] = save
+                                    row["save_model"] = m_best
+                    out.append(row)
+                return out
+
+            purpose_all = purpose_rows(by_purpose, totals["total_calls"],
+                                       totals["total_tokens"])
+            purpose_ranges = {
+                rng: purpose_rows(purpose_rng[rng],
+                                  totals["%s_calls" % rng],
+                                  totals["%s_tokens" % rng])
+                for rng in ("d30", "d7", "today")}
             # 近30天逐日序列（无数据日补零，供趋势曲线）
             daily_rows = []
             for i in range(29, -1, -1):
@@ -6776,9 +6977,17 @@ class UiHandler(BaseHTTPRequestHandler):
                 key = "%02d:00" % h
                 he = hourly.get(key, {"hour": key, "tokens": 0, "calls": 0})
                 hourly_rows.append({"label": key, "tokens": he["tokens"], "calls": he["calls"]})
-            return self._reply(200, {"ok": True, **totals, "by_model": rows,
-                                     "by_route": route_rows,
-                                     "daily": daily_rows, "hourly": hourly_rows})
+            body = {"ok": True, **totals, "by_model": rows,
+                    "by_route": route_rows,
+                    # 用途词表（后端与页面共用这一份）与按用途表（含三档）
+                    "purposes": [list(x) for x in PURPOSE_CATALOG]
+                                + [["", PURPOSE_UNSET]],
+                    "by_purpose": purpose_all,
+                    "by_purpose_ranges": purpose_ranges,
+                    "daily": daily_rows, "hourly": hourly_rows}
+            if prices:
+                body["prices"] = {m: list(v) for m, v in prices.items()}
+            return self._reply(200, body)
         if u.path == "/api/reply-config":
             data = load_json_const(REPLY_CONFIG_PATH, {})
             try:
@@ -6844,6 +7053,13 @@ class UiHandler(BaseHTTPRequestHandler):
                                      "econ_start": data.get("econ_start", "14:00"),
                                      "econ_end": data.get("econ_end", "18:00"),
                                      "econ_days": data.get("econ_days", [0, 1, 2, 3, 4]),
+                                     # 降耗按路由（PP-2）：缺键/坏值＝None＝全部
+                                     #（页面据此全选）；词表一并给出（复选框与
+                                     # 按用途表共用同一份 PURPOSE_CATALOG）
+                                     "econ_routes": (data.get("econ_routes")
+                                                     if isinstance(data.get("econ_routes"), list)
+                                                     else None),
+                                     "purposes": [list(x) for x in PURPOSE_CATALOG],
                                      "econ_active": C.econ_active(data),
                                      "proactive_groups_enabled": data.get("proactive_groups_enabled", False),
                                      "proactive_private_enabled": data.get("proactive_private_enabled", False),
@@ -7788,10 +8004,16 @@ class UiHandler(BaseHTTPRequestHandler):
                             mo = max(256, min(32768, int(m.get("max_out", 0))))
                         except (TypeError, ValueError):
                             mo = 0
+                        # 可选单价（PP-2）：每百万 token，单位随用户账单；留空/坏值
+                        # /非正数一律不落键（默认形态与从前逐字节一致）
+                        pi = _price_field(m.get("price_in"))
+                        po = _price_field(m.get("price_out"))
                         norm.append({"model": str(m["model"]).strip().lower(),
                                      **({"key": kid} if kid else {}),
                                      **({"ctx": ctx} if ctx else {}),
-                                     **({"max_out": mo} if mo else {})})
+                                     **({"max_out": mo} if mo else {}),
+                                     **({"price_in": pi} if pi else {}),
+                                     **({"price_out": po} if po else {})})
                     else:
                         norm.append(str(m).strip().lower())
                 cfg["models"] = norm
@@ -7824,7 +8046,10 @@ class UiHandler(BaseHTTPRequestHandler):
             if "routes" not in body and "budget" not in body:
                 cur = _model_routes_read()
                 return self._reply(200, {"ok": True, "routes": cur["routes"],
-                                         "budget": cur["budget"], "entries": entries})
+                                         "budget": cur["budget"], "entries": entries,
+                                         # 路由中文名＝用途词表前四条（同源，PP-2）
+                                         "names": {k: PURPOSE_NAME[k]
+                                                   for k in MODEL_ROUTE_NAMES}})
             routes_in = body.get("routes")
             budget_in = body.get("budget")
             if not isinstance(routes_in, dict):
@@ -8100,6 +8325,23 @@ class UiHandler(BaseHTTPRequestHandler):
                         not all(isinstance(d, int) and 0 <= d <= 6 for d in days):
                     return self._reply(400, {"ok": False, "error": "econ_days 应为 0-6 的星期数组"})
                 data["econ_days"] = sorted(set(days))
+            if "econ_routes" in body:
+                # 降耗按路由（PP-2）：null＝删键（缺键＝全部，与从前一致）；
+                # 列表＝只降名单内的路由（值域＝四条路由＋识图，去重保序）
+                er = body["econ_routes"]
+                if er is None:
+                    data.pop("econ_routes", None)
+                elif not isinstance(er, list) or \
+                        not all(isinstance(x, str) and x in C.ECON_ROUTES for x in er):
+                    return self._reply(400, {"ok": False, "error":
+                                             "econ_routes 应为路由名数组（%s）或 null（全部）"
+                                             % "/".join(C.ECON_ROUTES)})
+                else:
+                    seen = []
+                    for x in er:
+                        if x not in seen:
+                            seen.append(x)
+                    data["econ_routes"] = seen
             # 新模型落库时清掉旧三态/仅工作日字段
             for _old in ("econ_workdays_only", "econ_mode_override"):
                 data.pop(_old, None)

@@ -153,8 +153,9 @@ if not _usage_log.handlers:
 
 def log_usage(model, usage, kid="main", route=""):
     """记录一次成功调用的 token 用量（常量路径 JSONL 追加；key=所用 Key id，
-    route=模型路由名——模型链主调用带 reply/gate/judge/memo，识图带 caption，
-    其余通道留空；旧记录无此字段，统计里归「未标注」）。"""
+    route=模型路由名——模型链主调用带 reply/gate/judge/memo/plugin，识图带
+    caption（表情包识别也是识图），任务桥带 task；旧记录无此字段，统计里归
+    「未标注」）。"""
     rec = {"ts": int(time.time()), "model": str(model),
            "key": str(kid or "main"), "route": str(route or ""),
            "prompt_tokens": int(usage.get("prompt_tokens", 0) or 0),
@@ -1010,10 +1011,11 @@ def glm_chat(model, messages, timeout=40, extra_body=None, key=None):
         conn.close()
 
 
-def _order_candidates(cands):
+def _order_candidates(cands, route="reply"):
     """候选排序：先把「立即使用」锁定的候选挪到最前（手动意图优先于
-    econ 策略）；econ 再剔链首——但链首正是锁定条目时保留（用户点名要用）。
-    锁定候选在调用循环里另行无视冷却。"""
+    econ 策略）；econ 再剔链首——但链首正是锁定条目时保留（用户点名要用）；
+    且该路由须在 econ_routes 名单里（缺键＝全部，PP-2）才剔。锁定候选在
+    调用循环里另行无视冷却。"""
     pin = RT.pinned
     pin_head = None
     if pin:
@@ -1022,7 +1024,7 @@ def _order_candidates(cands):
                 pin_head = c
                 cands = [cands[i]] + cands[:i] + cands[i + 1:]
                 break
-    if econ_on() and len(cands) > 1 and cands[0] is not pin_head:
+    if econ_route_on(route) and len(cands) > 1 and cands[0] is not pin_head:
         cands = cands[1:]
     return cands
 
@@ -1087,12 +1089,13 @@ def _route_named(route, cands):
     return None
 
 
-def _order_candidates_routed(cands, named):
+def _order_candidates_routed(cands, named, route="reply"):
     """点名路由的候选排序：「立即使用」锁定的条目（若有）→ 点名条目 →
     其余主链。做法是先照现有排序（_order_candidates）排好——锁定与高峰降耗
-    的语义原样不变——再把点名条目插回去：锁定条目在就排它后面，否则排最前。
-    点名条目不参与高峰降耗剔链首（被现有排序剔掉了也照样放回）。"""
-    ordered = _order_candidates(cands)
+    （含 econ_routes 按路由名单，PP-2）的语义原样不变——再把点名条目插回去：
+    锁定条目在就排它后面，否则排最前。点名条目不参与高峰降耗剔链首（被现有
+    排序剔掉了也照样放回）。"""
+    ordered = _order_candidates(cands, route)
     rest = [c for c in ordered if c is not named]
     pos = 0
     if rest and RT.pinned \
@@ -1140,9 +1143,9 @@ def call_glm_with_fallback(messages, text_ctx="", budget_sec=None, route="reply"
     cands = _chain_candidates()
     named = _route_named(route, cands)
     if named is None:
-        cands = _order_candidates(cands)
+        cands = _order_candidates(cands, route)
     else:
-        cands = _order_candidates_routed(cands, named)
+        cands = _order_candidates_routed(cands, named, route)
     now = time.time()
     _t0 = now
     _hot_done = False   # 审核兜底：每条消息最多去一次热点段（去过之后所有候选都用去过的）
@@ -1157,7 +1160,7 @@ def call_glm_with_fallback(messages, text_ctx="", budget_sec=None, route="reply"
             tried.append("%s@%s(冷却)" % (model, kid))
             continue
         try:
-            th, mt = resolve_thinking(model, text_ctx)
+            th, mt = resolve_thinking(model, text_ctx, route=route)
             if _mo:
                 # 条目 max_out = 用户设的单次输出预算（tokens），直接生效，但保留
                 # 安全底线（常规 600 / 思考 1500）：旧逻辑 min(_mo, mt) 让 max_out=256
@@ -1540,6 +1543,17 @@ def econ_on():
     """高峰降耗此刻是否生效（关思考/跳过链首旗舰；判定在 qq_common.econ_active）。"""
     import qq_common as C
     return C.econ_active(load_json_const(REPLY_CONFIG_PATH, {}))
+
+
+def econ_route_on(route):
+    """高峰降耗对该路由是否动手：降耗生效（econ_active）且路由在
+    reply_config.econ_routes 名单里（缺键/坏值＝全部，与从前一致；判定在
+    qq_common.econ_route_allowed）。名单不含的路由两件事都不做——不关思考、
+    不剔链首，与降耗没开时相同。"""
+    if not econ_on():
+        return False
+    import qq_common as C
+    return C.econ_route_allowed(load_json_const(REPLY_CONFIG_PATH, {}), route)
 
 
 def wait_gate_enabled():
@@ -2513,16 +2527,17 @@ def load_thinking_config():
     return t if isinstance(t, dict) else {}
 
 
-def resolve_thinking(model, text=""):
+def resolve_thinking(model, text="", route="reply"):
     """决定一次调用的思考参数与 max_tokens。
 
     - 自动模式：启发式判难度（长文本/疑问/推理关键词→开思考·最高，简单寒暄→关闭）
     - 手动：按模型配置，未配置用默认（默认开·最高）
     返回 (thinking_dict, max_tokens)。思考开启时放大 max_tokens，
     防止思考消耗挤占回答导致空回复（实测 600 会被烧光）。
-    高峰降耗生效时无条件关闭思考（最直接的省 token 手段）。
+    高峰降耗生效时无条件关闭思考（最直接的省 token 手段）——但该路由须在
+    econ_routes 名单里（缺键＝全部，PP-2）；不在名单里的路由照常按配置思考。
     """
-    if econ_on():
+    if econ_route_on(route):
         return {"thinking": {"type": "disabled"}}, 600
     cfg = load_thinking_config()
     auto = bool(cfg.get("_auto", False))
@@ -2647,7 +2662,8 @@ def _vision_describe_file(path):
         if status == 200:
             try:
                 text = str(data["choices"][0]["message"]["content"] or "").strip()
-                log_usage(model, data.get("usage") or {}, "sticker-vision")
+                log_usage(model, data.get("usage") or {}, "sticker-vision",
+                          route="caption")
                 return text[:30].replace("\n", " ")
             except (KeyError, IndexError, TypeError):
                 continue
@@ -7229,8 +7245,8 @@ def _vision_candidates(pref):
         if "main" not in seen:
             cands.insert(0, ("main", None, pref, 0, 0))
     rest = [c for c in chain if c[2] != pref]
-    if econ_on() and len(rest) > 1:
-        rest = rest[1:]
+    if econ_route_on("caption") and len(rest) > 1:
+        rest = rest[1:]   # 识图候选的剔链首归 caption 这一条（econ_routes 名单管）
     return cands + rest
 
 
@@ -7551,7 +7567,8 @@ def call_vision(messages_text, image_urls, daemon=None, record=False):
             continue
         try:
             # 显式指定的识图模型沿用旧做法：按消息文字判断要不要开思考；链上兜底的关着
-            th, mt = resolve_thinking(m, _qt if (vm and m == vm) else "")
+            th, mt = resolve_thinking(m, _qt if (vm and m == vm) else "",
+                                      route="caption")
             status, data = _vision_attempt(m, kv, vmsgs, th, mt)
             if is_moderation_reject(status, data) and not _hot_done:
                 # 内容审核拒绝：原因多半是系统提示里热点插件注入的某条标题撞了

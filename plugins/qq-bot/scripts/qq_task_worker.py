@@ -246,7 +246,7 @@ def main():
                 status, str(data.get("error", {}).get("message", ""))[:120]))
             sys.exit(2)
         try:
-            A.log_usage(model, data.get("usage") or {}, "task")
+            A.log_usage(model, data.get("usage") or {}, "task", route="task")
         except Exception:
             pass  # 统计失败不影响任务
         reply = (data["choices"][0]["message"]["content"] or "").strip()

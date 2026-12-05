@@ -111,7 +111,7 @@ def _review(daemon):
             "只输出 JSON。\n\n" + "\n\n".join(sample))
         _m, text = A.call_glm_with_fallback(
             [{"role": "system", "content": "只输出符合要求的 JSON。"},
-             {"role": "user", "content": prompt}], "")
+             {"role": "user", "content": prompt}], "", route="plugin")
         mm = re.search(r"\{.*\}", text, re.S)
         if not mm:
             return
