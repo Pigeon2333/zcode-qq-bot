@@ -4924,6 +4924,33 @@ _VOICE_MARK_ANY_RE = re.compile(r"\[\s*语音\s*\]")   # 兜底：正文残留�
 # 只认开头；结尾要数配对括号（见 _strip_vcap_leak），一条正则做不到。
 _VCAP_OPEN_RE = re.compile(r"[(（]\s*图\s*[:：]")
 
+# 动作行兜底（2026-12-05 线上事故：复读重试的输出是一行 [TOOL] 工具调用，
+# 没走工具循环衔接点直接进了 parse_reply，整行当正文发出；daemon 最后一道
+# 网只剥掉行首的 [TOOL] 标签，剩下的「web_search {…}」进了聊天）。
+# 工具调用行、MCP / 群管 / 设备操控的动作行是给系统看的，标签后面跟着参数
+# ——走到 parse_reply 的都是前面没消费掉的残余，整行剥掉，任何路径都不许
+# 进聊天（只剥标签＝把参数当聊天发出去）。大小写都认；TOOL 后面可以跟间隔号
+# 或冒号；方括号里的关键词后面可以直接闭合。开闭括号的变体（半角、全角、
+# 方头【】、龟甲〔〕、小括号变体﹝﹞）都认，daemon 侧同一套（qq_daemon.
+# _ACT_LINE_RE），两边规则要一起改。
+_BR_OPEN = u"[\\[【［〔﹝]"
+_BR_CLOSE = u"[\\]】］〕﹞]"
+# [TOOL] / [MCP]：标签后只有空白到行尾（名字写在下一行的形态），或者紧跟
+# ASCII 工具名（可带 . - _）才算动作行。标签后面直接是别的文字——解释格式时
+# 写的「[TOOL] 是工具标记」、链接文字恰好是 [TOOL] 的 markdown 链接——不整行
+# 剥（daemon 只剥标签，与这层兜底加入之前一致）。
+_ACT_NAMED_RE = re.compile(
+    u"^[ \\t]*%s\\s*(?:TOOL\\s*[·:：]?|MCP)\\s*%s"
+    u"(?=[ \\t\\r]*(?:\\n|$)|[ \\t\\r]*[A-Za-z_][A-Za-z0-9_\\-.]*)[^\\n]*"
+    % (_BR_OPEN, _BR_CLOSE), re.I | re.M)
+# [GADMIN] / [CMD]：标签后是中文动作与键值参数，不看名字，整行剥。
+_ACT_TAGGED_RE = re.compile(
+    u"^[ \\t]*%s\\s*(?:GADMIN|CMD)\\s*%s[^\\n]*" % (_BR_OPEN, _BR_CLOSE),
+    re.I | re.M)
+# 不带标签的裸调用行：整行恰好是「工具名 {json}」
+_BARE_CALL_RE = re.compile(
+    r"^[ \t]*([a-z][a-z0-9_]{1,31})[ \t]*(\{[^\n]*\})[ \t]*$", re.M)
+
 
 def _strip_vcap_leak(text):
     """去掉混在回复里的「（图：…）」速写。
@@ -4960,6 +4987,24 @@ def _strip_vcap_leak(text):
             out.append(" ")
     out.append(text[pos:])
     return "".join(out)
+
+
+def _strip_action_lines(text):
+    """整行剥掉动作行（[TOOL] / [MCP] 见 _ACT_NAMED_RE，[GADMIN] / [CMD] 见
+    _ACT_TAGGED_RE）；不带标签的裸调用行（_BARE_CALL_RE，且工具名在登记表里）
+    同样整行剥——名字没登记的原样保留，不碰正常聊天。
+    按分段符切段处理：结构化输出把 say 拼成一行时，第二段起是
+    「[[SPLIT]][TOOL] …」的形态，^ 对不上行首，所以先切段、逐段剥、再拼回去
+    （单括号分隔符会被写成规范的双括号；落在 [画: …] 这类标记载荷里的分隔符
+    因此差一个括号，daemon 对两种写法都会剥）。剥完为空返回空串。"""
+    segs = []
+    for seg in SPLIT_RE.split(str(text or "")):
+        seg = _ACT_NAMED_RE.sub("", seg)
+        seg = _ACT_TAGGED_RE.sub("", seg)
+        seg = _BARE_CALL_RE.sub(
+            lambda m: "" if qq_tools.get_tool(m.group(1)) else m.group(0), seg)
+        segs.append(seg)
+    return "[[SPLIT]]".join(segs)
 
 
 # ---------------- 上下文注入日志（排查"她怎么想出这话的"） ----------------
@@ -5228,9 +5273,12 @@ _STRATEGY_LEAD_RE = re.compile(
     r"[^\n。！？]{0,26}?(?:。|！|？)[ \t\n]*(?=\S)")
 
 
-def parse_reply(text):
+def parse_reply(text, keep_actions=False):
     # 所有 return 必须同形（5 元组）：texts/stickers/memo/draw/sendgrp
     # memo：[(目标QQ|None, 内容), …] 多条（≤3，超出丢弃并记 MEMO_DROP）；没有则 None
+    # keep_actions：True 时不剥动作行。只给「探测有没有说话」的调用点用——
+    # 那里要把动作行算成有内容（与动作行兜底加入之前一致），否则「say 留空＋
+    # 表情＋动作」会被判成只挂表情、工具调用被丢掉。要发出去的文字一律走默认。
     # 思考块剥离：部分模型（thinking 档）会把 <think>…</think> 混进正文，
     # 原样发出去就是一段自言自语（模型退化成复读的根因之一）
     text = re.sub(r"(?is)<\s*think(?:ing)?\s*>.*?<\s*/\s*think(?:ing)?\s*>", "", text)
@@ -5241,6 +5289,8 @@ def parse_reply(text):
         return "WAIT", [], None, None, None
     text = _WAIT_LEAK_RE.sub("", text)  # 等说完关闭/漏写时兜底剥离，绝不泄漏给用户
     text = _SKIP_LEAK_RE.sub("", text)  # 中文 SKIP 变体（跳过/不说/不发/沉默）兜底剥离
+    if not keep_actions:
+        text = _strip_action_lines(text)    # 动作行兜底：整行剥，绝不泄漏
     # 句首「行动策略」句（2026-11-19 戳一戳实测：模型把思考写成正文开头
     # "被戳就回应，短句娇嗔。yinkui戳我。"）。daemon 出站还有一道同款兜底。
     for _ in range(2):
@@ -5835,12 +5885,15 @@ _PROACTIVE_LOOK_TASK_FALLBACK = (
 
 def _proactive_look_clean(text):
     """清洗看图改写的输出：剥 think 块（与 _parse_proactive_json 同一正则）、
-    剥 ``` 围栏、剥两端的引号、空白压成一个空格、截 120 字。"""
+    剥 ``` 围栏、剥动作行、剥两端的引号、空白压成一个空格、截 120 字。
+    动作行要趁还分行的时候剥（2026-12-05）：整段随后会被压成单行，压完
+    行首规则就对不上了，工具调用行会连标签带参数混进正文。"""
     t = re.sub(r"(?is)<\s*think(?:ing)?\s*>.*?<\s*/\s*think(?:ing)?\s*>",
                "", str(text or "")).strip()
     if t.startswith("```"):
         t = re.sub(r"^```[a-zA-Z]*\s*", "", t)
         t = re.sub(r"\s*```$", "", t)
+    t = _strip_action_lines(t)
     t = t.strip().strip("「」“”\"'").strip()
     return " ".join(t.split())[:120]
 
@@ -7024,7 +7077,9 @@ def _persona_say(instruction, fallback, route=None):
         _m, t = call_glm_with_fallback(
             [{"role": "system", "content": system},
              {"role": "user", "content": "说吧"}], "", route="reply")
-        t = str(t or "").strip()
+        # 动作行兜底（2026-12-05）：这段话术直发不过 parse_reply，模型顺手写的
+        # 工具 / 动作调用行整行剥掉；剥完为空就走下面的兜底文案
+        t = _strip_action_lines(str(t or "")).strip()
         if t and "[SKIP]" not in t and "[CMD]" not in t:
             return _apply_owner_name([t[:300]])[0]
     except Exception:
@@ -9179,6 +9234,113 @@ def _tool_actions_closing(actions):
     return "已经做了：%s。" % "；".join(items)
 
 
+def _tool_junction(daemon, msg, messages, reply):
+    """工具循环衔接点＋出站清洗（2026-12-05 从 _process_impl 原样搬出来，逻辑
+    不变）：开关开且是主人时，剥行之前的回复交给 qq_tools.tool_loop 真执行，
+    循环的最终回复替换 reply 返回，调用方照旧走后面的处理链（[QUIET] 及之后
+    全部不动）；其余情况维持从前——只剥行不执行（模型稀奇古怪输出了也不许
+    漏进聊天）。
+    搬成函数的原因：复读 / 语义去重重试与连贯性重试拿到的也是「这条消息的新
+    回复」，提示词里同样带着工具清单，模型重写时照样会写工具行——那两条路径
+    以前直接 parse_reply，一行工具调用就整行发进了聊天（2026-12-05 线上）。
+    messages＝这次回复所用的基础 messages（循环续调模型时拼在回喂历史前面；
+    重试时传带提示的那一份）。
+    副作用与搬之前一致：索码预检命中时置 msg["_tool_resumed"] 并挂授权类候选
+    （kind="auth"）；复述确认停下时挂 msg["_tool_confirm_candidate"]——都由
+    发送出口在文字真的发出之后落表。续跑的消息（msg["_tool_resumed"]）整段
+    跳过：循环的 final 里若再有工具行是循环内部已经处理过的事，不再收刮
+    第二遍。
+    首轮已经进过循环的消息（msg["_tool_loop_ran"]，见下）之后再进这里——
+    复读 / 连贯性重试的输出——带工具行只剥不执行：重试提示只说「换个说法」，
+    没告诉模型工具已经做过，再执行一遍就是重复动作（发群会发两次）。"""
+    owner = is_owner(msg)
+    if msg.get("_tool_loop_ran"):
+        try:
+            _c, reply = qq_tools.parse_calls(reply)
+        except Exception as _tool_err:
+            out("AGENT_TOOL_STRIP_ERR %r" % _tool_err)
+        else:
+            if _c:
+                out("AGENT_TOOL_RETRY_STRIP msg_id=%s n=%d" % (msg["id"], len(_c)))
+        return reply
+    if not msg.get("_tool_resumed"):
+        # B3：工具循环开且是主人时，模型旧习惯写的「[MCP] 服务.工具 {json}」
+        # 行在这里改写成 [TOOL] mcp_call 调用行，随后的 parse_calls 一并收进
+        # 循环（不进旧 _mcp_agent_loop）；解析不了的 [MCP] 行原样留在正文，
+        # 由后面旧 [MCP] 标记段照旧剥掉——任何情况下不漏进聊天（I3）。
+        if owner and _tool_loop_on() and _MCP_ACT_ANY_RE.search(reply):
+            reply = _mcp_lines_to_calls(reply)
+        # C7：工具循环开且主人且群管开关开时，模型旧习惯写的「[GADMIN] 动作|
+        # 键=值」行在这里改写成对应的 [TOOL] gadmin_* 调用行，随后的
+        # parse_calls 一并收进循环（复述确认/授权码全在统一闸上；循环出错
+        # 退回剥行文本时这些行已被剥掉，不执行也不漏出）。解析不了的行原样
+        # 留在正文，由后面旧 [GADMIN] 标记段照旧剥掉（循环开时只剥不执行）
+        # ——任何情况下不漏进聊天、不静默丢动作。
+        if owner and _tool_loop_on() and _gadmin_chat_enabled() \
+                and _GADMIN_LINE_ANY_RE.search(reply):
+            reply = _gadmin_lines_to_calls(reply)
+        try:
+            _tool_calls, _tool_rest = qq_tools.parse_calls(reply)
+        except Exception as _tool_err:
+            _tool_calls, _tool_rest = [], ""
+            out("AGENT_TOOL_STRIP_ERR %r" % _tool_err)
+        if _tool_calls and _tool_loop_on() and owner:
+            # B2b 索码预检（进循环之前）：这一轮的调用里有 danger 级工具
+            # （且可用）、授权没过 → 不进循环：置一次索码窗口（不发消息，
+            # I1——不预检的话主人之后发的 6 位数不会被认），reply 换成确定
+            # 性要码文本（不经模型，「需要授权码」一定传达到；write 不会被
+            # 循环截在复述上），这一轮全部调用记成授权类候选，主回复发送
+            # 成功后落表等授权码（或「取消」主动作废）。
+            if _devctrl_danger_precheck(_tool_calls):
+                _tool_hold_raw = reply    # 原始回复（带工具行，续跑时给模型当上下文）
+                msg["_tool_resumed"] = True   # 工具行已处理过：衔接点不再收刮、[TOOL] 不漏出去
+                reply = _tool_auth_hold_text(_tool_calls)
+                msg["_tool_confirm_candidate"] = {
+                    "kind": "auth",
+                    "calls": [dict(c) for c in _tool_calls],
+                    "first_reply": _tool_hold_raw,
+                    "done": [],
+                    "ttl": 300.0}
+                out("AGENT_TOOL_AUTH_HOLD tools=%s" % (
+                    ",".join(str(c.get("tool") or "") for c in _tool_calls)
+                    or "-"))
+            else:
+                try:
+                    # 进了循环就记一笔（循环出错时工具也可能已经执行过）：这条
+                    # 消息之后的输出（重试）再带工具行只剥不执行，见函数开头
+                    msg["_tool_loop_ran"] = True
+                    _tl = _tool_loop_run(daemon, msg, messages, reply)
+                    if _tl.get("stop") == "error":
+                        # call_model 抛了异常（循环内部接住转成 stop=error）：不发
+                        # 循环收尾，退回剥掉工具行之后的文本，不让整条消息丢掉
+                        out("AGENT_TOOL_LOOP_ERR msg_id=%s" % msg["id"])
+                        reply = _tool_rest
+                    else:
+                        _tool_first_raw = reply    # 进循环前的原始回复（带工具行）
+                        reply = _tl.get("final") or ""
+                        if _tl.get("stop") == "final":
+                            # 模型的纯文本最终回复：不听话回了 JSON 就取 say 里的文字
+                            reply = _tool_final_text(reply)
+                        if not reply.strip() and (_tl.get("actions") or []):
+                            reply = _tool_actions_closing(_tl["actions"])
+                        if _tl.get("stop") == "confirm" and reply.strip():
+                            # 复述确认（A2b-2）：候选挂在这条消息自己的字典上
+                            # （并行模式各消息互不干扰），复述真的发送成功之后
+                            # 才由发送出口落进待确认表（_tool_commit_pending）。
+                            # 只有复述文字真的成为这条消息的回复才挂——异常回退、
+                            # 收尾替换等路径不落表（主人没看到复述就不能被执行，I1）。
+                            msg["_tool_confirm_candidate"] = {
+                                "calls": list(_tl.get("pending") or []),
+                                "first_reply": _tool_first_raw,
+                                "done": list(_tl.get("actions") or [])}
+                except Exception as _tool_err:
+                    out("AGENT_TOOL_LOOP_ERR msg_id=%s err=%r" % (msg["id"], _tool_err))
+                    reply = _tool_rest
+        elif _tool_calls:
+            reply = _tool_rest
+    return reply
+
+
 def gate_v2_hist_lines():
     """判定调用瘦身时带的历史条数（默认 6，越界夹到 1–14）。"""
     try:
@@ -9620,6 +9782,22 @@ def _json_to_legacy(o):
     return "\n".join(lines) if lines else "[跳过]"
 
 
+def _json_shell_to_legacy(raw):
+    """重试拿到的模型输出若是结构化输出的 JSON 壳（{"say":[…],"actions":[…]}），
+    先还原成旧协议文本再往下走；不是壳就原样返回。结构化是默认的输出形态，
+    模型在重试里也会照着写——重试的输出不经过 _generate_reply_v2 里的还原
+    （那边的 _understand），以前整段 JSON 连同 actions 里的工具行会当正文发出、
+    工具也不执行（2026-12-05 事故路径上的兄弟形态）。
+    只认「整段就是那个对象」：主路径的 _understand 是从第一个 { 抽到最后一个 }，
+    这里比它严——重试输出多半是「一句话＋壳」，宽松抽取会把前后的话一起丢掉
+    （独立复核发现的误伤面），严一点没有副作用（认不出就当普通文字走）。"""
+    s = str(raw or "").strip()
+    if not (s.startswith("{") and s.endswith("}")):
+        return raw
+    ok, obj = _parse_reply_json(s)
+    return _json_to_legacy(obj) if ok else raw
+
+
 _MUST_REPLY_NOTE = ("（系统提示：对方这条是在直接跟你说话。用你的口吻回应 TA——"
                     "不知道说什么就简短应一声、或问问 TA 怎么了；不要不回应，"
                     "也不要只挂表情。）")
@@ -9744,7 +9922,10 @@ def _generate_reply_v2(daemon, msg, messages, gate="", *, vision=None):
         # 内容的，只挂表情也算回应
         t = str(msg.get("text") or "").strip()
         trivial = (not t) or t.startswith("[戳")
-        texts, _st, _mo, _dr, _sg = parse_reply(reply)
+        # 这四处探测的是「有没有说话」：动作行也算有内容（keep_actions=True，
+        # 与从前一致）——否则 say 留空＋表情＋actions 带工具调用会被判成只挂
+        # 表情，工具调用被重问的那句替换掉
+        texts, _st, _mo, _dr, _sg = parse_reply(reply, keep_actions=True)
         # Z-32：模型对被 @ / 被回复的完整问话也可能回 [WAIT]（当成「对方话没说完」）。
         # WAIT 分支只是 ack 后沉默、不置等待态——对直接对话等于这一条永久不回。
         # 把它算进「没回应」，与沉默、只挂表情一样带提示重问一次。
@@ -9761,7 +9942,7 @@ def _generate_reply_v2(daemon, msg, messages, gate="", *, vision=None):
                 reply3 = _understand(raw3)
                 if reply3 is None:
                     reply3 = raw3
-                t3, _s3, _mm3, _d3, _g3 = parse_reply(reply3)
+                t3, _s3, _mm3, _d3, _g3 = parse_reply(reply3, keep_actions=True)
                 if t3 and t3 != "WAIT":
                     model, reply = _m2, reply3
                 else:
@@ -9771,7 +9952,7 @@ def _generate_reply_v2(daemon, msg, messages, gate="", *, vision=None):
     # 「只挂表情不说话」没开（默认）：旁观回复只挂了表情 → 请它说一句。
     # 从前的机器人总是说话、表情只作点缀，这里保持一致；直接对话的情况上面已经处理过
     if not direct and not _gate_e_allowed() and gate != "E":
-        _t5, _s5, _m5, _d5, _g5 = parse_reply(reply)
+        _t5, _s5, _m5, _d5, _g5 = parse_reply(reply, keep_actions=True)
         if (not _t5) and (bool(_s5) or bool(_REACT_MARK_RE.search(reply))):
             out("AGENT_REACT_ONLY_RETRY msg_id=%s (未开启「只挂表情不说话」)" % msg["id"])
             _r6 = _retry(_with_note(
@@ -9782,7 +9963,7 @@ def _generate_reply_v2(daemon, msg, messages, gate="", *, vision=None):
                 reply6 = _understand(raw6)
                 if reply6 is None:
                     reply6 = raw6
-                if parse_reply(reply6)[0] and reply6 != "[WAIT]":
+                if parse_reply(reply6, keep_actions=True)[0] and reply6 != "[WAIT]":
                     model, reply = _m6, reply6
             # 看图模式重试失败：保留上一次成功的回复（model/reply 不动），不外抛
 
@@ -10578,84 +10759,9 @@ def _process_impl(daemon, msg):
         out("AGENT_ERROR msg_id=%s llm_failed=%r" % (msg["id"], last_err))
         daemon.ack([msg["id"]])
         return
-    # 工具循环衔接点＋出站清洗：开关开且是主人时，剥行之前的原回复交给
-    # qq_tools.tool_loop 真执行，循环的最终回复替换 reply 后照旧走下面的
-    # 处理链（[QUIET] 及之后全部不动）。其余情况维持从前——只剥行不执行
-    # （模型稀奇古怪输出了也不许漏进聊天）。旧标记执行段在后面，一字未动。
-    # 续跑的消息（msg["_tool_resumed"]）整段跳过：循环的 final 里若再有
-    # 工具行是循环内部已经处理过的事，不再收刮第二遍。
-    if not msg.get("_tool_resumed"):
-        # B3：工具循环开且是主人时，模型旧习惯写的「[MCP] 服务.工具 {json}」
-        # 行在这里改写成 [TOOL] mcp_call 调用行，随后的 parse_calls 一并收进
-        # 循环（不进旧 _mcp_agent_loop）；解析不了的 [MCP] 行原样留在正文，
-        # 由后面旧 [MCP] 标记段照旧剥掉——任何情况下不漏进聊天（I3）。
-        if owner and _tool_loop_on() and _MCP_ACT_ANY_RE.search(reply):
-            reply = _mcp_lines_to_calls(reply)
-        # C7：工具循环开且主人且群管开关开时，模型旧习惯写的「[GADMIN] 动作|
-        # 键=值」行在这里改写成对应的 [TOOL] gadmin_* 调用行，随后的
-        # parse_calls 一并收进循环（复述确认/授权码全在统一闸上；循环出错
-        # 退回剥行文本时这些行已被剥掉，不执行也不漏出）。解析不了的行原样
-        # 留在正文，由后面旧 [GADMIN] 标记段照旧剥掉（循环开时只剥不执行）
-        # ——任何情况下不漏进聊天、不静默丢动作。
-        if owner and _tool_loop_on() and _gadmin_chat_enabled() \
-                and _GADMIN_LINE_ANY_RE.search(reply):
-            reply = _gadmin_lines_to_calls(reply)
-        try:
-            _tool_calls, _tool_rest = qq_tools.parse_calls(reply)
-        except Exception as _tool_err:
-            _tool_calls, _tool_rest = [], ""
-            out("AGENT_TOOL_STRIP_ERR %r" % _tool_err)
-        if _tool_calls and _tool_loop_on() and owner:
-            # B2b 索码预检（进循环之前）：这一轮的调用里有 danger 级工具
-            # （且可用）、授权没过 → 不进循环：置一次索码窗口（不发消息，
-            # I1——不预检的话主人之后发的 6 位数不会被认），reply 换成确定
-            # 性要码文本（不经模型，「需要授权码」一定传达到；write 不会被
-            # 循环截在复述上），这一轮全部调用记成授权类候选，主回复发送
-            # 成功后落表等授权码（或「取消」主动作废）。
-            if _devctrl_danger_precheck(_tool_calls):
-                _tool_hold_raw = reply    # 原始回复（带工具行，续跑时给模型当上下文）
-                msg["_tool_resumed"] = True   # 工具行已处理过：衔接点不再收刮、[TOOL] 不漏出去
-                reply = _tool_auth_hold_text(_tool_calls)
-                msg["_tool_confirm_candidate"] = {
-                    "kind": "auth",
-                    "calls": [dict(c) for c in _tool_calls],
-                    "first_reply": _tool_hold_raw,
-                    "done": [],
-                    "ttl": 300.0}
-                out("AGENT_TOOL_AUTH_HOLD tools=%s" % (
-                    ",".join(str(c.get("tool") or "") for c in _tool_calls)
-                    or "-"))
-            else:
-                try:
-                    _tl = _tool_loop_run(daemon, msg, messages, reply)
-                    if _tl.get("stop") == "error":
-                        # call_model 抛了异常（循环内部接住转成 stop=error）：不发
-                        # 循环收尾，退回剥掉工具行之后的文本，不让整条消息丢掉
-                        out("AGENT_TOOL_LOOP_ERR msg_id=%s" % msg["id"])
-                        reply = _tool_rest
-                    else:
-                        _tool_first_raw = reply    # 进循环前的原始回复（带工具行）
-                        reply = _tl.get("final") or ""
-                        if _tl.get("stop") == "final":
-                            # 模型的纯文本最终回复：不听话回了 JSON 就取 say 里的文字
-                            reply = _tool_final_text(reply)
-                        if not reply.strip() and (_tl.get("actions") or []):
-                            reply = _tool_actions_closing(_tl["actions"])
-                        if _tl.get("stop") == "confirm" and reply.strip():
-                            # 复述确认（A2b-2）：候选挂在这条消息自己的字典上
-                            # （并行模式各消息互不干扰），复述真的发送成功之后
-                            # 才由发送出口落进待确认表（_tool_commit_pending）。
-                            # 只有复述文字真的成为这条消息的回复才挂——异常回退、
-                            # 收尾替换等路径不落表（主人没看到复述就不能被执行，I1）。
-                            msg["_tool_confirm_candidate"] = {
-                                "calls": list(_tl.get("pending") or []),
-                                "first_reply": _tool_first_raw,
-                                "done": list(_tl.get("actions") or [])}
-                except Exception as _tool_err:
-                    out("AGENT_TOOL_LOOP_ERR msg_id=%s err=%r" % (msg["id"], _tool_err))
-                    reply = _tool_rest
-        elif _tool_calls:
-            reply = _tool_rest
+    # 工具循环衔接点＋出站清洗：2026-12-05 抽成 _tool_junction（复读 / 语义
+    # 去重重试与连贯性重试的输出也走它）。旧标记执行段在后面，一字未动。
+    reply = _tool_junction(daemon, msg, messages, reply)
     # 模型自发安静：[QUIET] / [QUIET:15] —— 真实触发安静模式（@/回复不受影响）
     qm = re.search(r"\[QUIET(?::(\d{1,3}))?\]", reply)
     if qm:
@@ -10853,6 +10959,11 @@ def _process_impl(daemon, msg):
     if _bad:
         out("AGENT_COHERENCE_DROP msg_id=%s why=%.24s chat=%s/%s"
             % (msg["id"], _why, msg["chat_type"], msg["chat_id"]))
+        # 首轮若停在复述确认 / 授权索码：那份文案就是被判异常的这段，不会发出
+        # ——候选先摘掉，主人没看到复述就不能落表等「确认」（I1）。重试若又停在
+        # 复述确认，下面的衔接点会重新挂上。
+        if msg.pop("_tool_confirm_candidate", None) is not None:
+            out("AGENT_TOOL_CONFIRM_DROP msg_id=%s why=coherence" % msg["id"])
         try:
             retry_msgs = messages + [
                 {"role": "user", "content":
@@ -10860,6 +10971,12 @@ def _process_impl(daemon, msg):
                  "请完全抛开那段内容，用正常口语重新回应这条消息——像群里的真人那样说话，"
                  "不要任何说明文字、不要重复同样的短语。）" % _why}]
             _mc, reply_c = call_glm_with_fallback(retry_msgs, "", route="reply")
+            # 2026-12-05：重试的输出是这条消息的新回复，先过工具循环衔接点
+            # （带工具行就真执行，否则剥行）——以前直接 parse_reply，模型写的
+            # 工具行会整行发进聊天（线上事故出在下面复读重试的同一种写法上）。
+            # 结构化是默认输出形态：是 JSON 壳就先还原成旧协议文本。
+            reply_c = _tool_junction(daemon, msg, retry_msgs,
+                                     _json_shell_to_legacy(reply_c))
             tc, sc, mc, dc, gc = parse_reply(reply_c)
             if tc and tc != "WAIT" and not _coherence_issue(tc)[0]:
                 texts, stickers, memo, draw, sendgrp = tc, sc, mc, dc, gc
@@ -10966,15 +11083,37 @@ def _process_impl(daemon, msg):
                  "不要重复刚才表达过的意思）" % (" / ".join(recent_raw[-3:]) or "内容重复")}]
             try:
                 _m2, reply2 = call_glm_with_fallback(retry_msgs, "", route="reply")
+                # 2026-12-05 线上事故：重试的输出先过工具循环衔接点（带工具行
+                # 就真执行，否则剥行）。以前直接 parse_reply——模型重写时又写了
+                # 一行 [TOOL] 调用，整行当正文发了出去（daemon 只剥掉了标签）。
+                # 结构化是默认输出形态：是 JSON 壳就先还原成旧协议文本。
+                reply2 = _tool_junction(daemon, msg, retry_msgs,
+                                        _json_shell_to_legacy(reply2))
                 texts2, _st2, _memo2, _draw2, _sg2 = parse_reply(reply2)
-                if texts2:
-                    texts2, dropped2 = _dedup_reply(daemon, msg, texts2)
-                    if texts2:
+                # parse_reply 对 [WAIT] 返回的是字符串 "WAIT"（不是列表）：照旧
+                # 往下走会被 _dedup_reply 逐字符迭代、把 W / A / I / T 当四条消息
+                # 发出去。重试输出是「等」＝这轮不回，与连贯性重试同一判定
+                # （2026-12-05 独立复核发现；JSON 壳还原让这条路径更容易走到）。
+                if texts2 == "WAIT":
+                    out("AGENT_DUP_RETRY_WAIT msg_id=%s chat=%s/%s"
+                        % (msg["id"], msg["chat_type"], msg["chat_id"]))
+                elif texts2:
+                    if msg.get("_tool_confirm_candidate"):
+                        # 衔接点停在复述确认：复述是确定性代码文案，不过复读
+                        # 守卫（守卫会把它当复读丢掉，见上方 _cf_cand 说明）
                         texts = texts2
+                    else:
+                        texts2, dropped2 = _dedup_reply(daemon, msg, texts2)
+                        if texts2:
+                            texts = texts2
+                    if texts:
                         out("AGENT_DUP_RETRY_OK msg_id=%s chat=%s/%s"
                             % (msg["id"], msg["chat_type"], msg["chat_id"]))
             except Exception as e:
                 out("AGENT_DUP_RETRY_FAIL %r" % e)
+            # 衔接点可能刚挂上复述确认候选：下面四处判定（DUP_SKIP、跨会话
+            # 断路器、语音转换、发送带 bypass_dedupe）都要按最新的来
+            _cf_cand = bool(msg.get("_tool_confirm_candidate"))
         if not texts and not stickers:
             daemon.ack([msg["id"]])
             RT.count_processed()

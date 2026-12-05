@@ -22,7 +22,8 @@
       只在回喂里说明。
   C11 确认词边界：「确认。」「 好 」「OK」算；「确认一下 details」「不确认」不算。
   C12 续跑的消息不再次进衔接点的工具行收刮（_tool_resumed 标记）：tool_loop
-      只被调 1 次，final 原样往后走。
+      只被调 1 次；final 往后走时不二次进循环，里面残留的 [TOOL] 行由
+      parse_reply 的兜底剥掉、不进聊天（2026-12-05 以前是原样发出）。
   C13 没有待确认时拦截处零副作用：_TOOL_PENDING 不变、无 CONFIRM 日志。
   C14 两个会话各自复述各自落表互不覆盖；一条发送失败不影响另一条；同会话
       新复述覆盖旧的并打 AGENT_TOOL_CONFIRM_REPLACE（I2）。
@@ -550,8 +551,13 @@ chk("C12a 续跑调用带 resume/resume_done，且 tool_loop 只被调 1 次",
     and REC12[0]["resume_done"][0]["tool"] == "web_search"
     and REC12[0]["first_reply"] == "(原始回复)",
     [(r["resume"], r["resume_done"]) for r in REC12])
-chk("C12b 衔接点跳过：final 原样往后走（[TOOL] 行未被二次收刮、未二次进循环）",
-    len(REC12) == 1 and "[TOOL] react" in joined_of(dm12), joined_of(dm12)[:160])
+# C12b 2026-12-05 改断言：以前钉的是「final 里残留的 [TOOL] 行原样发出」，那正是
+# 工具调用行漏进聊天的形态（daemon 只剥标签）；现在钉「未二次进循环＋工具行剥掉
+# 不进聊天＋正文保留」。
+chk("C12b 衔接点跳过：未二次进循环；final 里残留的 [TOOL] 行剥掉不进聊天（正文保留）",
+    len(REC12) == 1 and "好了。" in joined_of(dm12)
+    and "[TOOL]" not in joined_of(dm12) and "react {" not in joined_of(dm12),
+    joined_of(dm12)[:160])
 chk("C12c 续跑的循环照打 AGENT_TOOL_LOOP 日志",
     any("AGENT_TOOL_LOOP" in l and "stop=final" in l for l in ALOG),
     alog_of("AGENT_TOOL_LOOP"))

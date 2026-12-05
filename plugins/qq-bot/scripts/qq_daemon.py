@@ -2905,11 +2905,47 @@ class Daemon:
         r"\[{1,2}\s*(?:SPLIT|QUIET(?::\d{1,3})?|SKIP|WAIT|CMD|MCP"
         r"|语音|连线|STICKER[:：]?\s*\d{0,4}|STICKER"
         r"|回应[:：]?\s*\d{0,4})\s*\]{1,2}"
+        r"|\[{1,2}\s*TOOL\s*\]{1,2}(?!\()"
         r"|\[\s*GADMIN\s*\][^\[\]\n]{0,300}"
         r"|\[\s*(?:画|DRAW)\s*[:：][^\]]{0,2000}\]"
         r"|\[\s*发到群\s*[:：][^\]\n]{0,300}\]"
         r"|\[\s*记忆(\s*@)?[^\]\n]{0,60}\]"
         r"|\[\s*忘\s*[:：][^\]\n]{0,60}\]", re.I)
+
+    # 动作行整行剥 / 行中调用片段（2026-12-05 线上事故：复读重试的输出是一行
+    # 「[TOOL] web_search {…}」，agent 侧没剥，到这里只被 _LEAD_BRACKET_RE 剥掉
+    # 行首的 [TOOL] 标签，剩下的「web_search {…}」当聊天发了出去）。
+    # [TOOL] / [MCP] / [CMD] 是「标签后面跟着给系统看的参数」的动作行，只剥
+    # 标签＝把参数当聊天发出去。四条规则，按下面的顺序跑：
+    #   ACT_NEXT  行首的 [TOOL] / [MCP] 标签行后紧跟一行以「名字 {…}」开头的裸调用行
+    #             （名字写在下一行的形态；行尾带附注也算）：两行一起剥
+    #   ACT_LINE  行首的 [TOOL] / [MCP]：标签后只有空白到行尾、或紧跟 ASCII 工具名
+    #             时整行剥（连换行）；[CMD]（ACT_CMD）不看名字、整行剥
+    #   ACT_FRAG  行中间夹带的调用片段（标签＋名字＋参数）整段拿掉、句子其余部分
+    #             保留；参数允许一层嵌套花括号、2000 字以内
+    # agent 侧 qq_bot_agent._ACT_NAMED_RE / _ACT_TAGGED_RE 是同一套行首规则，
+    # 两边要一起改。大小写都认；TOOL 后面可以跟间隔号或冒号；开闭括号的变体
+    # （半角、全角、方头【】、龟甲〔〕、小括号变体﹝﹞）都认。标签后面直接是别的
+    # 文字——解释格式时写的「[TOOL] 是工具标记」、链接文字恰好是 [TOOL] 的
+    # markdown 链接——不按动作行处理，裸标签由 _MARK_LEAK_RE 剥（与从前一致）。
+    # 剥完整条都没了返回 None，_send_one 照旧丢弃。日志的 head 只放方括号
+    # 标签、不放参数（工具参数可能带路径、查询词），取法见 _act_tag。
+    _BR_OPEN = u"[\\[【［〔﹝]"
+    _BR_CLOSE = u"[\\]】］〕﹞]"
+    _ACT_NEXT_RE = re.compile(
+        u"^[ \\t]*%s\\s*(?:TOOL\\s*[·:：]?|MCP)\\s*%s[ \\t\\r]*\\n"
+        u"[ \\t]*[A-Za-z_][A-Za-z0-9_\\-.]*[ \\t]*\\{[^\\n]*\\}[^\\n]*\\n?"
+        % (_BR_OPEN, _BR_CLOSE), re.I | re.M)
+    _ACT_LINE_RE = re.compile(
+        u"^[ \\t]*%s\\s*(?:TOOL\\s*[·:：]?|MCP)\\s*%s"
+        u"(?=[ \\t\\r]*(?:\\n|$)|[ \\t\\r]*[A-Za-z_][A-Za-z0-9_\\-.]*)[^\\n]*\\n?"
+        % (_BR_OPEN, _BR_CLOSE), re.I | re.M)
+    _ACT_CMD_RE = re.compile(
+        u"^[ \\t]*%s\\s*CMD\\s*%s[^\\n]*\\n?" % (_BR_OPEN, _BR_CLOSE), re.I | re.M)
+    _ACT_FRAG_RE = re.compile(
+        u"%s\\s*(?:TOOL\\s*[·:：]?|MCP)\\s*%s(?!\\()\\s*"
+        u"(?:[A-Za-z0-9_\\-.]{2,64}\\s*(?:\\{(?:[^{}\\n]|\\{[^{}\\n]*\\}){0,2000}\\})?)?"
+        % (_BR_OPEN, _BR_CLOSE), re.I)
 
     # 行首 [] 元数据前缀（用户指令 2026-11-12：拦截所有以 [] 开头的会话
     # 内容——正常口语不以 [ 开头，这是模型模仿历史行/系统标记格式的泄漏，
@@ -2941,16 +2977,51 @@ class Daemon:
         r"[^\n。！？]{0,26}?(?:。|！|？)[ \t\n]*(?=\S)")
 
     @classmethod
+    def _act_tag(cls, matched):
+        """日志用：从命中的动作行 / 调用片段里只取方括号里的协议词，规整成
+        「[TOOL]」「[MCP]」这样的写法——标签后面的参数一个字都不进日志。"""
+        m = re.search(u"%s\\s*([A-Za-z]+)" % cls._BR_OPEN, str(matched or ""))
+        return ("[%s]" % m.group(1).upper()) if m else ""
+
+    @classmethod
     def _strip_control_marks(cls, text):
         """剔除残留控制标记（剥完空了返回 None=跳过该条）。
         每条规则实际改动文本时记一行 SEND_MARK_STRIP 日志（只观察剥了什么，
-        不改行为：剥什么、剥多少、剥的顺序与从前完全一致）。"""
+        不改行为：剥什么、剥多少、剥的顺序与从前完全一致）。
+        2026-12-05 起最前面多四步（标签行＋裸调用行两行剥、动作行整行剥、
+        [CMD] 整行剥、行中调用片段整段剥，见 _ACT_NEXT_RE 上方说明）——只对
+        [TOOL] / [MCP] / [CMD] 生效，其余标记的处理与顺序不变。"""
         t0 = str(text or "")
-        t = cls._MARK_LEAK_RE.sub("", t0)
-        if t != t0:
-            _m = cls._MARK_LEAK_RE.search(t0)
+        tb = t0
+        t = cls._ACT_NEXT_RE.sub("", t0)
+        if t != tb:
+            _m = cls._ACT_NEXT_RE.search(tb)
+            out("SEND_MARK_STRIP rule=ACT_NEXT before=%d after=%d head=%s"
+                % (len(tb), len(t), cls._act_tag(_m.group(0) if _m else "")))
+        tb = t
+        t = cls._ACT_LINE_RE.sub("", t)
+        if t != tb:
+            _m = cls._ACT_LINE_RE.search(tb)
+            out("SEND_MARK_STRIP rule=ACT_LINE before=%d after=%d head=%s"
+                % (len(tb), len(t), cls._act_tag(_m.group(0) if _m else "")))
+        tb = t
+        t = cls._ACT_CMD_RE.sub("", t)
+        if t != tb:
+            _m = cls._ACT_CMD_RE.search(tb)
+            out("SEND_MARK_STRIP rule=ACT_CMD before=%d after=%d head=%s"
+                % (len(tb), len(t), cls._act_tag(_m.group(0) if _m else "")))
+        tb = t
+        t = cls._ACT_FRAG_RE.sub("", t)
+        if t != tb:
+            _m = cls._ACT_FRAG_RE.search(tb)
+            out("SEND_MARK_STRIP rule=ACT_FRAG before=%d after=%d head=%s"
+                % (len(tb), len(t), cls._act_tag(_m.group(0) if _m else "")))
+        tb = t
+        t = cls._MARK_LEAK_RE.sub("", t)
+        if t != tb:
+            _m = cls._MARK_LEAK_RE.search(tb)
             out("SEND_MARK_STRIP rule=MARK_LEAK before=%d after=%d head=%s"
-                % (len(t0), len(t), (_m.group(0) if _m else "")[:24]))
+                % (len(tb), len(t), (_m.group(0) if _m else "")[:24]))
         tb = t
         t = cls._PLACEHOLDER_RE.sub("", t)
         if t != tb:
