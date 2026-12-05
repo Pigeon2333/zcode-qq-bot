@@ -20,6 +20,7 @@ my_plugin/
   "title": "我的插件",
   "description": "一句话描述（市场卡片上显示的）",
   "default_enabled": false,
+  "permissions": ["context.inject", "network"],
   "category": "其他",
   "settings": [
     {"key": "city", "type": "text", "label": "城市", "default": ""},
@@ -32,6 +33,7 @@ my_plugin/
 
 - `name`：仅小写字母/数字/下划线，2-32 位（也是安装目录名）
 - `default_enabled`：建议 `false`（涉及隐私/打扰的功能必须默认关）
+- `permissions`：**强烈建议**声明（见下文「权限声明」一节）：插件用到的接口权限与仅告知行为；不写也能装，但弹窗会醒目警告
 - `settings`：声明式设置项，自动出现在插件的设置页里，可省略
 - `cost_estimate`：**可选**，消耗预估声明（见下文「消耗预估」一节；不会增加消耗的插件完全不写）
 - `page`：进阶项，仅随宿主内置的插件可用（管理页渲染函数与数据端点都住在宿主 UI 里，第三方插件带不进来）。第三方插件用声明式 settings 就够
@@ -167,17 +169,81 @@ def context(chat_type, chat_id):
     return "现在外面在下雪"   # 返回空串则不注入
 ```
 
-PluginAPI 提供：
+PluginAPI 提供（全部 17 个公开方法；「所需权限」列见下一节「权限声明」）：
 
-| 能力 | 写法 | 说明 |
-| --- | --- | --- |
-| 节流周期任务 | `api.every(30, fn)` | 每 30 分钟调一次 fn（首拍立即跑），注册时声明 |
-| 读自己的设置 | `api.setting("city", "")` | 用户在插件设置页改的值 |
-| 日志 | `api.log("...")` | 进运行日志页（AGENT_PLUGIN 前缀） |
-| 消息钩子 | `api.on_tick(fn)` | fn(daemon)，daemon 可发消息/查历史 |
-| 上下文注入 | `api.inject_context(fn)` | fn(chat_type, chat_id) → str |
+| 能力 | 写法 | 所需权限 | 说明 |
+| --- | --- | --- | --- |
+| 发文字消息 | `api.send(chat_type, chat_id, texts)` | `message.send` | 以机器人身份发消息（走 daemon 发送队列：限流+打字延迟+防重复） |
+| 发图片 | `api.send_image(chat_type, chat_id, file_path, caption=None)` | `message.send` | 文件须在数据目录约定子目录（cache/images、images、stickers） |
+| 发语音 | `api.send_voice(chat_type, chat_id, file_path, text="")` | `message.send` | 文件须在 cache/tts 之下；text 写进会话历史 |
+| 表情回应 | `api.set_msg_reaction(message_id, emoji_id, on=True)` | `message.react` | 给消息打/撤表情回应 |
+| 「正在输入」 | `api.set_typing(user_id, on=True)` | `presence.set` | 私聊聊天栏的输入状态 |
+| QQ 在线状态 | `api.set_qq_status(kind)` | `presence.set` | online/away/busy/dnd/qme/invisible + 12 种扩展状态 |
+| 取语音文件 | `api.get_voice_file(message_id)` | `voice.read` | 消息里的语音转 mp3 落数据目录，返回 {ok, path} |
+| 后台定时 | `api.on_tick(fn)` / `api.every(minutes, fn)` | `hooks.tick` | fn(daemon)，主循环每轮调用；every 自带窗口节流与首拍立即执行 |
+| 读消息 | `api.on_message(fn)` / `api.on_observe(fn)` | `hooks.message` | 只读观察（禁止回复）；on_observe 收**每一条**群/私聊消息（text≤120 字） |
+| 上下文注入 | `api.inject_context(fn)` | `context.inject` | fn(chat_type, chat_id) → str，注入聊天的感知块（空串=零成本） |
+| 管理台端点 | `api.route(method, fn)` | `http.route` | 注册自定义端点：page.js 可 POST /api/plugins/call 调用 |
+| 写私有存储 | `api.store(key, value)` | 无需声明 | 写插件自己的 plugins_data/<name>.json |
+| 读私有存储 | `api.load(key, default=None)` | 无需声明 | 读插件自己的私有存储 |
+| 读自己的设置 | `api.setting(key, default=None)` | 无需声明 | 用户在插件设置页改的值 |
+| 日志 | `api.log(msg)` | 无需声明 | 进运行日志页（PLUGIN[名] 前缀） |
 
 周期任务**必须**用 `api.every(minutes, fn)` 而不是在 tick 里自己算时间——它自带窗口节流与首拍立即执行。
+
+### 权限声明（manifest 的 `permissions` 字段）
+
+**先说清边界（如实）**：插件与宿主在**同一进程**里运行，权限声明**不是沙箱**。它做两件事：
+①装之前让用户看清这个插件要用什么；②插件调用受强制的接口时按声明拦截（未声明的调用抛
+`PluginPermissionError`）。插件代码里**不经过** PluginAPI 的行为——自己 import 宿主模块、
+自己联网、直接读写文件、直接调用模型——权限声明管不住，上架审核时人工把关。内置插件同样
+按实际能力如实声明（例：qq_status 会写应用的配置文件 app_config.json，已在清单里以仅告知的
+`files.write` 如实声明）。安装/更新弹窗里也会写明这一点。
+
+manifest 加可选字段 `permissions`（字符串列表，词表里的 ID）：
+
+```json
+{
+  "name": "my_plugin",
+  "permissions": ["context.inject", "network"]
+}
+```
+
+词表（固定；新接口发布前必须先归类进词表）：
+
+| ID | 对应的 PluginAPI 方法 | 给用户看的一句话 | 强制 |
+| --- | --- | --- | --- |
+| `message.send` | send / send_image / send_voice | 以机器人的身份发消息、图片、语音 | 是 |
+| `message.react` | set_msg_reaction | 给消息贴表情回应 | 是 |
+| `presence.set` | set_typing / set_qq_status | 改机器人的在线状态、「正在输入」 | 是 |
+| `voice.read` | get_voice_file | 取出聊天里的语音文件 | 是 |
+| `hooks.tick` | on_tick / every | 在后台定时运行 | 是 |
+| `hooks.message` | on_message / on_observe | 读取聊天消息（含没人 @ 机器人的消息） | 是 |
+| `context.inject` | inject_context | 往机器人的提示词里加内容 | 是 |
+| `http.route` | route | 在管理台里提供自己的页面和接口 | 是 |
+| `network` | —（自己联网） | 自己联网（如调用第三方服务） | 否，仅告知 |
+| `system.read` | —（读系统信息） | 读取系统信息（如电脑状态） | 否，仅告知 |
+| `model.call` | —（import 宿主调模型） | 直接调用模型 | 否，仅告知 |
+| `history.read` | —（读聊天记录） | 读取聊天记录 | 否，仅告知 |
+| `files.write` | —（直接写文件） | 写数据目录里的文件 | 否，仅告知 |
+
+规矩：
+
+- **受强制的 ID 没声明** → 调用该组接口抛 `PluginPermissionError`；注册钩子类的
+  （on_tick/every/inject_context/on_message/on_observe/route）在 `register(api)` 里就抛，
+  插件会加载失败（运行日志记一行 `PLUGIN_LOAD_FAIL`）。同一插件同一方法的拒绝只打一行
+  `PLUGIN_PERM_DENY` 日志，不刷屏。
+- **没写 `permissions` 字段**：全部接口可用（旧插件向后兼容），但安装/更新弹窗会醒目警告
+  「这个插件没有声明权限」，插件列表里显示「未声明权限」标记。建议所有插件如实声明。
+- **词表以外的 ID**（拼写错误或宿主版本较旧）：**安装/更新直接拒绝**（错误里列出未知的那几个）；
+  已安装的插件在加载时遇到未知 ID：打一行 `PLUGIN_PERM_UNKNOWN` 警告、忽略未知 ID、
+  已知的照常强制——不会因为一个拼写错误让插件变成全权，也不会让它加载失败。
+- **类型不对**（permissions 不是字符串列表）：同未知 ID 处理（安装拒绝；加载时警告并整段忽略）。
+- **仅告知的五种**写进清单后，安装/更新弹窗里单列并标注「未经强制」——用于如实告诉用户
+  插件会自己联网、读系统信息、直接调模型、读聊天记录、写文件这些宿主接口层拦不住的行为。
+  该声明是诚信声明：声明了宿主也不拦，但瞒着不写会在上架审核时被退回。
+- 安装/更新前管理台会先弹窗列出这个包声明的权限（与已装版本相比新增的排最前），
+  你确认了才安装；市场安装走「预览 → 确认 → 再装」两步，装进去的就是你预览确认过的那份包。
 
 ## 二、环境与安全红线
 
@@ -236,6 +302,7 @@ python -m zipfile -c my_plugin.zip my_plugin
 
 - [ ] manifest 的 name/title/description 完整，default_enabled 合理（隐私类必须 false）
 - [ ] 周期任务用 api.every；tick 里不做重活
+- [ ] `permissions` 如实声明：PluginAPI 用到的权限 ID 齐全，仅告知行为（自己联网/读系统信息/调模型/读聊天记录/写文件）如实列出、不瞒报
 - [ ] 无密钥、无内网地址、无数据目录之外的写入
 - [ ] 声明式 settings 都能即时生效（热加载）
 - [ ] 会注入上下文的插件声明了 cost_estimate（见「消耗预估」；非强制但建议）

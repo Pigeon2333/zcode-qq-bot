@@ -463,6 +463,15 @@ globalThis.__FIXFN = function(p, opts){
       settings: [{key: 'k', type: 'toggle', label: 'K', default: false}], values: {}}; }
     return {ok: true, plugins: [plug('uisec_off', false), plug('uisec_on', true)]};
   }
+  if (p === '/api/plugins/preview') return {ok: true, name: 'uisec_off', title: 'UISec Demo',
+    version: '2.0', declared: true, invalid: false,
+    enforced: [{id: 'message.send', desc: '以机器人的身份发消息、图片、语音'}],
+    advisory: [], unknown: [], new_perms: [], preview_file: 'uisec_off-123.zip',
+    installed_version: '1.0'};
+  if (p === '/api/plugins/preview-zip') return {ok: true, name: 'uisec_demo', title: 'UISec Zip',
+    version: '1.0', declared: true, invalid: false,
+    enforced: [{id: 'hooks.tick', desc: '在后台定时运行'}],
+    advisory: [], unknown: [], new_perms: [], zip: 'C:/picked/uisec_demo.zip'};
   if (p === '/api/plugins/install') return {ok: true, title: 'Demo', warning: '装好了，但有个提醒 WARNTXT'};
   return {};
 };
@@ -539,22 +548,24 @@ const out = {};
   // _sbEnabled 收敛后恒真：直接调，且不应再发任何请求
   calls.api.length = 0;
   out.sb = {value: await mod.sbEnabled(), apiCalls: calls.api.slice()};
-  // mktInstall：确认框拦截
-  confirmAnswer = false; calls.dlg.length = 0; calls.runTask.length = 0;
+  // mktInstall：确认框拦截（两步制：先 preview 拿权限清单，确认后带 preview_file 装）
+  confirmAnswer = false; calls.dlg.length = 0; calls.runTask.length = 0; calls.api.length = 0;
   await mod.mktInstall('uisec_off', false);
-  out.mktNo = {dlg: calls.dlg.slice(), run: calls.runTask.length};
+  out.mktNo = {dlg: calls.dlg.slice(), run: calls.runTask.length, api: calls.api.slice()};
   confirmAnswer = true; calls.dlg.length = 0; calls.runTask.length = 0;
   await mod.mktInstall('uisec_off', true);
-  out.mktUpd = {dlg: calls.dlg.slice(), run: calls.runTask.length};
-  // plInstall：确认框 + warning 双通道
-  confirmAnswer = false; calls.dlg.length = 0; calls.api.length = 0;
+  out.mktUpd = {dlg: calls.dlg.slice(), run: calls.runTask.length,
+    runBody: calls.runTask[0] ? calls.runTask[0][2] : null};
+  // plInstall：确认框 + warning 双通道（两步制：preview-zip 选包 → 确认 → 带 zip 装）
+  confirmAnswer = false; calls.dlg.length = 0; calls.api.length = 0; calls.apiFull.length = 0;
   await mod.plInstall();
-  out.plNo = {dlg: calls.dlg.slice(), api: calls.api.length};
-  confirmAnswer = true; calls.dlg.length = 0; calls.api.length = 0;
+  out.plNo = {dlg: calls.dlg.slice(), api: calls.api.slice()};
+  confirmAnswer = true; calls.dlg.length = 0; calls.api.length = 0; calls.apiFull.length = 0;
   els.plnote.textContent = ''; els.plnote.style.display = '';
   els.toast.textContent = ''; els.toast.style.borderColor = '';
   await mod.plInstall();
   out.plYes = {dlg: calls.dlg.length, api: calls.api.slice(),
+    installReq: calls.apiFull.filter(x => x.path === '/api/plugins/install')[0] || null,
     warn: els.plnote.textContent, shown: els.plnote.style.display,
     toastText: els.toast.textContent, toastErr: els.toast.style.borderColor};
   // 语音专属 Key 清除按钮：取消不发请求；确认后带 <键名>_clear
@@ -634,24 +645,34 @@ const out = {};
     mup = out.get("mktUpd") or {}
     d0 = (mno.get("dlg") or [{}])[0]
     d1 = (mup.get("dlg") or [{}])[0]
-    chk("4f mktInstall：先弹 danger 确认框（继续安装键），取消则不发起安装",
-        mno.get("run") == 0 and d0.get("danger") is True and d0.get("okText") == "继续安装"
+    chk("4f mktInstall（两步制）：先 preview 拿权限清单再弹 danger 确认框；取消则不发起安装",
+        mno.get("run") == 0 and (mno.get("api") or []) == ["/api/plugins/preview"]
+        and d0.get("danger") is True and d0.get("okText") == "继续安装"
         and "插件代码会在机器人进程里运行" in (d0.get("body") or "")
-        and "只安装你信任的来源" in (d0.get("body") or ""), d0)
-    chk("4g mktInstall 更新：同样确认且文案多一句「这是更新」，确认后发起 market-install",
-        mup.get("run") == 1 and d1.get("danger") is True and "这是更新" in (d1.get("body") or ""),
-        (d1, mup.get("run")))
+        and "只安装你信任的来源" in (d0.get("body") or "")
+        and "它要用的能力" in (d0.get("body") or ""), d0)
+    chk("4g mktInstall 更新：同样确认、文案含「这是更新」与权限条目，确认后带 preview_file 发起两步制安装",
+        mup.get("run") == 1 and d1.get("danger") is True and "这是更新" in (d1.get("body") or "")
+        and "message.send" in (d1.get("body") or "")
+        and (mup.get("runBody") or {}).get("preview_file") == "uisec_off-123.zip"
+        and (mup.get("runBody") or {}).get("name") == "uisec_off",
+        (d1, mup.get("run"), mup.get("runBody")))
 
     pno = out.get("plNo") or {}
     pyes = out.get("plYes") or {}
     pd0 = (pno.get("dlg") or [{}])[0]
-    chk("4h plInstall（zip 安装）：先弹 danger 确认框，取消则不请求",
-        pno.get("api") == 0 and pd0.get("danger") is True and pd0.get("okText") == "继续安装"
-        and "插件代码会在机器人进程里运行" in (pd0.get("body") or ""), pd0)
-    chk("4i plInstall warning：toast 与 plnote 元素都显示（元素此前根本不存在）",
-        pyes.get("warn") == "装好了，但有个提醒 WARNTXT" and pyes.get("shown") == "block"
+    chk("4h plInstall（zip 安装，两步制）：先 preview-zip 选包再弹 danger 确认框；取消则不发安装请求",
+        (pno.get("api") or []) == ["/api/plugins/preview-zip"]
+        and pd0.get("danger") is True and pd0.get("okText") == "继续安装"
+        and "插件代码会在机器人进程里运行" in (pd0.get("body") or "")
+        and "hooks.tick" in (pd0.get("body") or ""), pd0)
+    ireq = pyes.get("installReq") or {}
+    chk("4i plInstall warning：确认后带预览选中的 zip 路径发安装请求；toast 与 plnote 元素都显示",
+        ireq.get("path") == "/api/plugins/install"
+        and "uisec_demo.zip" in str(ireq.get("opts") or {})
+        and pyes.get("warn") == "装好了，但有个提醒 WARNTXT" and pyes.get("shown") == "block"
         and "WARNTXT" in str(pyes.get("toastText")) and pyes.get("toastErr") == "var(--err)",
-        (pyes.get("warn"), pyes.get("toastText"), pyes.get("toastErr")))
+        (ireq, pyes.get("warn"), pyes.get("toastText"), pyes.get("toastErr")))
 
     cno = out.get("clrNo") or {}
     cy = out.get("clrYes") or {}

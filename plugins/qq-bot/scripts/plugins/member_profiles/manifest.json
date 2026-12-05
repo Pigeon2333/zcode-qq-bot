@@ -1,6 +1,7 @@
 {
   "name": "member_profiles",
   "title": "群成员画像",
+  "permissions": ["hooks.tick", "context.inject", "model.call", "history.read", "files.write"],
   "description": "机器人对常聊群友的长期了解（身份、兴趣、相处注意事项），聊天时带上「记得你」的感觉。涉及对第三方的信息收集，默认关闭。开启后的实际行为：会定期把群成员的 QQ 号、昵称和部分发言发送给你所配置的大模型服务商，由它生成画像；画像保存在本机、并随每日备份保留副本，可在记忆页「群成员画像」卡查看、编辑和删除。",
   "default_enabled": false,
   "settings": [

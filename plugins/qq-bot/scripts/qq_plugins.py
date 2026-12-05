@@ -36,20 +36,119 @@ DATA_DIR = os.environ.get("QQBOT_DATA_DIR") or os.path.join(
 STATE_PATH = os.path.join(DATA_DIR, "plugins_state.json")
 BUILTIN_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "plugins")
 USER_DIR = os.path.join(DATA_DIR, "plugins")
+# 市场安装「预览 → 确认 → 再装」两步制的落包目录：预览时把下载到的 zip 落这里
+# （带 sha256 边车记录），用户确认后安装的就是这份字节；过期的预览包自动清理
+INCOMING_DIR = os.path.join(DATA_DIR, "plugins_incoming")
+_INCOMING_TTL = 6 * 3600
+
+
+class PluginPermissionError(PermissionError):
+    """插件调用了清单里未声明的受强制接口。"""
+
+
+# ---------------- 权限词表（固定；新方法必须先归类再发布） ----------------
+# 受强制的八种：没声明就调用 → PluginPermissionError（接口层拦截）。
+# 仅告知的五种：接口层无法拦（插件可自己 import 宿主模块/联网/读写文件），
+#   装前在弹窗里单列提示「未经强制」。隐含允许：log/store/load/setting 不用声明。
+PERM_TABLE = {
+    "message.send":   {"methods": ("send", "send_image", "send_voice"),
+                       "desc": "以机器人的身份发消息、图片、语音", "enforced": True},
+    "message.react":  {"methods": ("set_msg_reaction",),
+                       "desc": "给消息贴表情回应", "enforced": True},
+    "presence.set":   {"methods": ("set_typing", "set_qq_status"),
+                       "desc": "改机器人的在线状态、「正在输入」", "enforced": True},
+    "voice.read":     {"methods": ("get_voice_file",),
+                       "desc": "取出聊天里的语音文件", "enforced": True},
+    "hooks.tick":     {"methods": ("on_tick", "every"),
+                       "desc": "在后台定时运行", "enforced": True},
+    "hooks.message":  {"methods": ("on_message", "on_observe"),
+                       "desc": "读取聊天消息（含没人 @ 机器人的消息）", "enforced": True},
+    "context.inject": {"methods": ("inject_context",),
+                       "desc": "往机器人的提示词里加内容", "enforced": True},
+    "http.route":     {"methods": ("route",),
+                       "desc": "在管理台里提供自己的页面和接口", "enforced": True},
+    "network":        {"methods": (), "desc": "自己联网（如调用第三方服务）",
+                       "enforced": False},
+    "system.read":    {"methods": (), "desc": "读取系统信息（如电脑状态）",
+                       "enforced": False},
+    "model.call":     {"methods": (), "desc": "直接调用模型", "enforced": False},
+    "history.read":   {"methods": (), "desc": "读取聊天记录", "enforced": False},
+    "files.write":    {"methods": (), "desc": "写数据目录里的文件", "enforced": False},
+}
+IMPLIED_METHODS = ("log", "store", "load", "setting")   # 只碰插件自己的存储与设置
+_METHOD_PERM = {m: pid for pid, e in PERM_TABLE.items() if e["enforced"]
+                for m in e["methods"]}
+_PERM_DENY_LOGGED = set()   # {(插件名, 方法名)}：同一插件同一方法只打一行 DENY 日志
+
+
+def parse_permissions(manifest):
+    """解析 manifest 的 permissions 字段（字符串列表）。
+    返回 {"declared", "enforced", "advisory", "unknown", "invalid"}：
+    - 字段缺失 → declared=False、全空（旧插件向后兼容：全部放行）；
+    - 字段不是字符串列表 → invalid=True、全空（安装/更新拒绝；加载时警告并忽略）；
+    - 词表以外的 ID 进 unknown（安装/更新拒绝；加载时警告、忽略未知、已知照常强制——
+      不因一个拼写错误把插件变成全权）。enforced/advisory 保持声明序并去重。"""
+    raw = manifest.get("permissions") if isinstance(manifest, dict) else None
+    empty = {"declared": False, "enforced": (), "advisory": (), "unknown": (),
+             "invalid": False}
+    if raw is None:
+        return empty
+    if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
+        return {"declared": True, "enforced": (), "advisory": (), "unknown": (),
+                "invalid": True}
+    enforced, advisory, unknown = [], [], []
+    for item in raw:
+        pid = str(item).strip()
+        e = PERM_TABLE.get(pid)
+        if e is None:
+            if pid not in unknown:
+                unknown.append(pid)
+        elif e["enforced"]:
+            if pid not in enforced:
+                enforced.append(pid)
+        else:
+            if pid not in advisory:
+                advisory.append(pid)
+    return {"declared": True, "enforced": tuple(enforced),
+            "advisory": tuple(advisory), "unknown": tuple(unknown),
+            "invalid": False}
+
+
+def _perm_desc(pid):
+    return str(PERM_TABLE.get(pid, {}).get("desc") or pid)
 
 
 class PluginAPI:
     """发给每个插件 register(api) 的注册句柄。"""
 
-    def __init__(self, host, name):
+    def __init__(self, host, name, perms=None):
         self._host = host
         self.name = name
+        self._perms = perms or None   # parse_permissions 的结果；None=旧调用形态全放行
         self._windows = {}
+
+    def _guard(self, method):
+        """按清单声明拦受强制接口：声明了才放行。隐含允许（log/store/load/
+        setting）与清单没声明 permissions 的插件（向后兼容）一律放行。"""
+        pp = self._perms
+        if not isinstance(pp, dict) or not pp.get("declared"):
+            return
+        pid = _METHOD_PERM.get(method)
+        if pid is None or pid in pp.get("enforced", ()):
+            return
+        if (self.name, method) not in _PERM_DENY_LOGGED:
+            _PERM_DENY_LOGGED.add((self.name, method))
+            self._host.log("PLUGIN_PERM_DENY name=%s method=%s perm=%s"
+                           % (self.name, method, pid))
+        raise PluginPermissionError(
+            "插件 %s 未声明权限 %s（manifest permissions），禁止调用 api.%s()"
+            % (self.name, pid, method))
 
     def route(self, method, fn):
         """注册自定义端点：插件的 page.js 可 POST /api/plugins/call
         {name, method, args} 调到这里（经 UI → agent 转发，JSON in/out）。
         第三方插件的完整能力闭环：数据/接口全在插件包里，不依赖宿主改版。"""
+        self._guard("route")
         self._host.routes.setdefault(self.name, {})[str(method)[:40]] = fn
 
     def store(self, key, value):
@@ -64,6 +163,7 @@ class PluginAPI:
     def send(self, chat_type, chat_id, texts):
         """以机器人身份发文字消息（走 daemon 发送队列：限流+打字延迟+防重复）。
         chat_type: "group"/"private"；texts: str 或 [str]。"""
+        self._guard("send")
         daemon = self._host.daemon
         if daemon is None:
             raise RuntimeError("发送通道未就绪（agent 尚未连接 daemon）")
@@ -81,6 +181,7 @@ class PluginAPI:
     def send_image(self, chat_type, chat_id, file_path, caption=None):
         """以机器人身份发图片（文件须在数据目录约定子目录：cache/images、
         images、stickers）。"""
+        self._guard("send_image")
         daemon = self._host.daemon
         if daemon is None:
             raise RuntimeError("发送通道未就绪")
@@ -91,6 +192,7 @@ class PluginAPI:
     def send_voice(self, chat_type, chat_id, file_path, text=""):
         """以机器人身份发语音（文件须在数据目录 cache/tts 之下）。
         text = 这条语音说的话（可选，写进会话历史，模型才知道自己说了什么）。"""
+        self._guard("send_voice")
         daemon = self._host.daemon
         if daemon is None:
             raise RuntimeError("发送通道未就绪")
@@ -103,6 +205,7 @@ class PluginAPI:
         """给一条消息打/撤表情回应（0.5.14+ 宿主）。
         message_id=OneBot 消息 id；emoji_id=QQ 系统表情编号字符串
         （129=赞 4=得意 2=可爱 5=流泪 8=睡 63=吃瓜 74=狗头…）。"""
+        self._guard("set_msg_reaction")
         daemon = self._host.daemon
         fn = getattr(daemon, "set_msg_reaction", None) if daemon else None
         if fn is None:
@@ -114,6 +217,7 @@ class PluginAPI:
         """把一条消息里的语音转成 mp3 落到数据目录，返回 {ok, path}。
         需要 0.5.14+ 宿主（旧版返回可读错误）。翻唱/语音理解类插件的数据入口。
         转码由 NapCat 完成，插件无需自己解 silk/amr。"""
+        self._guard("get_voice_file")
         daemon = self._host.daemon
         fn = getattr(daemon, "get_voice_file", None) if daemon else None
         if fn is None:
@@ -126,6 +230,7 @@ class PluginAPI:
         invisible 隐身；扩展状态 sleep 睡觉中 / study 学习中 / work 搬砖中 /
         fish 摸鱼中 / song 听歌中 / drama 追剧中 / stayup 熬夜中 / emo emo中 /
         love 恋爱中 / boring 无聊中 / energy 元气满满 / lucky 好运锦鲤。"""
+        self._guard("set_qq_status")
         daemon = self._host.daemon
         fn = getattr(daemon, "set_qq_status", None) if daemon else None
         if fn is None:
@@ -135,6 +240,7 @@ class PluginAPI:
 
     def set_typing(self, user_id, on=True):
         """在对方（私聊）聊天栏显示/取消「正在输入…」（0.5.11+ 宿主）。"""
+        self._guard("set_typing")
         daemon = self._host.daemon
         fn = getattr(daemon, "set_typing", None) if daemon else None
         if fn is None:
@@ -143,15 +249,18 @@ class PluginAPI:
         return {"ok": bool(r.get("ok")), "error": str(r.get("detail") or "")[:120]}
 
     def on_tick(self, fn):
+        self._guard("on_tick")
         self._host.hooks.setdefault(self.name, {})["tick"] = fn
 
     def inject_context(self, fn):
+        self._guard("inject_context")
         self._host.hooks.setdefault(self.name, {})["inject"] = fn
 
     def on_message(self, fn):
         """注册消息观察器：fn(msg) 收到即将处理的消息 dict
         （chat_type/chat_id/sender_id/sender_name/text 等字段）。
         只读观察——不要在里面对该消息发回复；耗时拉取自行开线程。"""
+        self._guard("on_message")
         self._host.hooks.setdefault(self.name, {})["on_message"] = fn
 
     def on_observe(self, fn):
@@ -159,6 +268,7 @@ class PluginAPI:
         非白名单群的）——旁观类插件（如语气风格学习）的数据源。
         msg 为精简 dict（seq/ts/chat_type/chat_id/chat_name/sender_id/
         sender_name/text≤120 字/triggered）。只读，禁止回复。"""
+        self._guard("on_observe")
         self._host.hooks.setdefault(self.name, {})["observe"] = fn
 
     def setting(self, key, default=None):
@@ -171,6 +281,7 @@ class PluginAPI:
         """窗口节流的 tick：minutes 分钟最多跑一次（挂到宿主的统一节拍上）。
         用法：api.every(180, my_round) —— my_round(daemon) 每 3 小时至多执行一次。
         agent 重启后首个 tick 立即执行一次（冷启动即跑），之后按窗口。"""
+        self._guard("every")
         state = {"last": 0.0}
 
         def _wrapped(daemon):
@@ -312,6 +423,16 @@ class PluginHost:
             mf.setdefault("default_enabled", False)
             mf.setdefault("settings", [])
             mf["builtin"] = builtin
+            # 权限声明解析：未知 ID / 类型不对 → 一行警告，不炸加载；
+            # 已知的照常强制（不因一个拼写错误把插件变成全权）
+            pp = parse_permissions(mf)
+            mf["_perm"] = pp
+            if pp["unknown"]:
+                self.log("PLUGIN_PERM_UNKNOWN name=%s ids=%s（已忽略未知项，已知的照常强制）"
+                         % (name, ",".join(pp["unknown"])))
+            elif pp["invalid"]:
+                self.log("PLUGIN_PERM_UNKNOWN name=%s ids=<permissions 字段类型不对，"
+                         "已整段忽略>" % name)
             self.manifests[name] = mf
             if not self.enabled(name, mf["default_enabled"]):
                 skipped.append(name)
@@ -327,7 +448,7 @@ class PluginHost:
                 spec.loader.exec_module(mod)
                 reg = getattr(mod, "register", None)
                 if callable(reg):
-                    reg(PluginAPI(self, name))
+                    reg(PluginAPI(self, name, perms=pp))
                 loaded.append(name)
             except Exception as e:
                 self.log("PLUGIN_LOAD_FAIL %s %r" % (name, e))
@@ -473,45 +594,62 @@ def _safe_name(name):
     return bool(_re.fullmatch(r"[a-z0-9_]{2,32}", str(name)))
 
 
-# ---------------- 安装 / 卸载 ----------------
+# ---------------- 安装 / 卸载 / 预览 ----------------
+
+def _unzip_to_temp(zip_path, tmp):
+    """zip 安全解包（zip 内路径逐条校验：禁绝对路径/../盘符、只允许安全字符集）
+    + 定位 manifest（根或单层子目录）。安装与预览共用；错误串是对外文案，别改。
+    返回 (错误串或 None, manifest 所在目录)。"""
+    import re as _re
+    import zipfile
+    with zipfile.ZipFile(zip_path) as zf:
+        for info in zf.infolist():
+            n = info.filename.replace("\\", "/")
+            if not n or n.startswith("/") or ".." in n.split("/") \
+                    or ":" in n or not _re.fullmatch(
+                        r"[A-Za-z0-9_][A-Za-z0-9._\- /]*", n):
+                return ("包内路径非法: %s" % n[:60], None)
+            target = (tmp / n).resolve()
+            if not str(target).startswith(str(tmp.resolve())):
+                return ("路径越界", None)
+            zf.extract(info, tmp)
+    base = tmp
+    if not (base / "manifest.json").is_file():
+        subs = [d for d in base.iterdir() if d.is_dir()]
+        if len(subs) == 1 and (subs[0] / "manifest.json").is_file():
+            base = subs[0]
+        else:
+            return ("包里找不到 manifest.json（应为一个插件文件夹打包）", None)
+    return (None, base)
+
 
 def install_from_zip(zip_path):
     """从 zip 安装/更新一个用户插件。返回 {"ok":bool,...}。
     安全约束：zip 内路径逐条校验（禁绝对路径/../、只允许安全文件名字符集），
-    必须恰好含一个 manifest.json（在根或单层子目录），name 合法且与目标目录一致。"""
+    必须恰好含一个 manifest.json（在根或单层子目录），name 合法且与目标目录一致；
+    manifest.permissions 有未知 ID 或类型不对 → 拒绝安装（装之前弹窗预览也会先告诉用户）。"""
     zp = pathlib.Path(str(zip_path))
     if not zp.is_file() or zp.suffix.lower() != ".zip":
         return {"ok": False, "error": "不是 zip 文件"}
-    import re as _re
     import shutil as _sh
     import tempfile
     import zipfile
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="plugin-ins-"))
     try:
-        with zipfile.ZipFile(zp) as zf:
-            for info in zf.infolist():
-                n = info.filename.replace("\\", "/")
-                if not n or n.startswith("/") or ".." in n.split("/") \
-                        or ":" in n or not _re.fullmatch(
-                            r"[A-Za-z0-9_][A-Za-z0-9._\- /]*", n):
-                    return {"ok": False, "error": "包内路径非法: %s" % n[:60]}
-                target = (tmp / n).resolve()
-                if not str(target).startswith(str(tmp.resolve())):
-                    return {"ok": False, "error": "路径越界"}
-                zf.extract(info, tmp)
-        # 定位 manifest：根或单层子目录
-        base = tmp
-        mf_path = base / "manifest.json"
-        if not mf_path.is_file():
-            subs = [d for d in base.iterdir() if d.is_dir()]
-            if len(subs) == 1 and (subs[0] / "manifest.json").is_file():
-                base = subs[0]
-                mf_path = subs[0] / "manifest.json"
-            else:
-                return {"ok": False, "error": "包里找不到 manifest.json（应为一个插件文件夹打包）"}
-        mf = _read_json(mf_path)
+        err, base = _unzip_to_temp(zp, tmp)
+        if err:
+            return {"ok": False, "error": err}
+        mf = _read_json(base / "manifest.json")
         if not isinstance(mf, dict) or not mf.get("name") or not _safe_name(mf["name"]):
             return {"ok": False, "error": "manifest.name 非法（小写字母/数字/下划线，2-32 位）"}
+        # 权限声明：未知 ID / 类型不对 → 安装拒绝（错误里列出未知的那几个）
+        pp = parse_permissions(mf)
+        if pp["invalid"]:
+            return {"ok": False, "error": "manifest.permissions 字段类型不对"
+                    "（应为字符串列表），已拒绝安装"}
+        if pp["unknown"]:
+            return {"ok": False, "error": "manifest.permissions 含未知权限: %s，"
+                    "已拒绝安装" % ", ".join(pp["unknown"])}
         # 与内置同名 = 插件级更新：装到用户目录覆盖内置（内置文件本体不动，
         # 随应用发版仍是基线；用户目录优先级更高，卸载用户目录即回到内置版本）
         builtin_same = os.path.isdir(os.path.join(BUILTIN_DIR, str(mf["name"])))
@@ -536,6 +674,153 @@ def install_from_zip(zip_path):
         return {"ok": False, "error": repr(e)}
     finally:
         _sh.rmtree(tmp, ignore_errors=True)
+
+
+# ---------------- 安装前预览（只解包读清单，不安装） ----------------
+
+def preview_from_zip(zip_path):
+    """安装/更新前的「先看清楚」：只解包读清单，不安装、不写用户插件目录。
+    返回 {ok, name, title, version, description, declared, invalid, unknown,
+    enforced:[{id,desc}], advisory:[{id,desc}], new_perms:[id], installed_version,
+    would_reject}；would_reject 非空 = 按安装规则这个包会被拒（此时也如实告诉用户）。"""
+    zp = pathlib.Path(str(zip_path))
+    if not zp.is_file() or zp.suffix.lower() != ".zip":
+        return {"ok": False, "error": "不是 zip 文件"}
+    import tempfile
+    import zipfile
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="plugin-pv-"))
+    try:
+        err, base = _unzip_to_temp(zp, tmp)
+        if err:
+            return {"ok": False, "error": err}
+        mf = _read_json(base / "manifest.json")
+        if not isinstance(mf, dict) or not mf.get("name") or not _safe_name(mf["name"]):
+            return {"ok": False, "error": "manifest.name 非法（小写字母/数字/下划线，2-32 位）"}
+        pp = parse_permissions(mf)
+        would = ""
+        if pp["invalid"]:
+            would = "manifest.permissions 字段类型不对（应为字符串列表）"
+        elif pp["unknown"]:
+            would = "manifest.permissions 含未知权限: %s" % ", ".join(pp["unknown"])
+        # 与当前已安装的同名插件对比：受强制的权限里多了哪些（更新时最该看的）
+        cur = _read_json(pathlib.Path(USER_DIR) / str(mf["name"]) / "manifest.json")
+        installed_version = ""
+        new_perms = []
+        if isinstance(cur, dict) and cur.get("name"):
+            cur_pp = parse_permissions(cur)
+            installed_version = str(cur.get("version") or "")
+            old = set(cur_pp["enforced"])
+            new_perms = [pid for pid in pp["enforced"] if pid not in old]
+        return {"ok": True, "name": str(mf["name"]),
+                "title": str(mf.get("title") or mf["name"]),
+                "version": str(mf.get("version") or ""),
+                "description": str(mf.get("description") or ""),
+                "declared": pp["declared"], "invalid": pp["invalid"],
+                "unknown": list(pp["unknown"]),
+                "enforced": [{"id": pid, "desc": _perm_desc(pid)}
+                             for pid in pp["enforced"]],
+                "advisory": [{"id": pid, "desc": _perm_desc(pid)}
+                             for pid in pp["advisory"]],
+                "new_perms": new_perms,
+                "installed_version": installed_version,
+                "would_reject": would}
+    except zipfile.BadZipFile:
+        return {"ok": False, "error": "zip 包损坏"}
+    except OSError as e:
+        return {"ok": False, "error": repr(e)}
+    finally:
+        import shutil as _sh
+        _sh.rmtree(tmp, ignore_errors=True)
+
+
+def _prune_incoming():
+    """清掉 plugins_incoming 里过期的预览包与边车（只动这个目录里超时的
+    .zip/.json，别的不碰）。"""
+    try:
+        now = time.time()
+        d = pathlib.Path(INCOMING_DIR)
+        if not d.is_dir():
+            return
+        for p in sorted(d.iterdir()):
+            if not p.is_file() or p.suffix.lower() not in (".zip", ".json"):
+                continue
+            try:
+                if now - p.stat().st_mtime > _INCOMING_TTL:
+                    p.unlink(missing_ok=True)
+            except OSError:
+                continue
+    except OSError:
+        pass
+
+
+def market_preview(name, url=None):
+    """市场包预览两步制的第一步：下载 zip 落到 plugins_incoming（不安装），
+    只解包读清单。条目带 sha256 时下载即校验；落盘后记 sha256 边车，安装阶段
+    用同一份文件并复核。返回 preview dict + preview_file（纯文件名）。"""
+    name = str(name or "").strip()
+    if not _safe_name(name):
+        return {"ok": False, "error": "插件名非法"}
+    ml = market_list(url)
+    if not ml.get("ok"):
+        return ml
+    item = next((p for p in ml["plugins"] if p["name"] == name), None)
+    if not item:
+        return {"ok": False, "error": "市场里没有这个插件"}
+    last_err = None
+    for cand in (item["zip"],) + tuple(m + item["zip"] for m in _ZIP_PROXY_PREFIXES):
+        try:
+            data = _http_get(cand, timeout=60)
+            import hashlib as _h
+            got = _h.sha256(data).hexdigest()
+            want = str(item.get("sha256") or "")
+            if want and got != want:
+                return {"ok": False, "error": "插件包校验失败：sha256 与市场清单不一致，"
+                        "已放弃预览"}
+            _prune_incoming()
+            pathlib.Path(INCOMING_DIR).mkdir(parents=True, exist_ok=True)
+            fname = "%s-%d.zip" % (name, int(time.time()))
+            fpath = pathlib.Path(INCOMING_DIR) / fname
+            fpath.write_bytes(data)
+            (pathlib.Path(INCOMING_DIR) / (fname + ".json")).write_text(
+                json.dumps({"name": name, "sha256": got, "ts": time.time()},
+                           ensure_ascii=False), encoding="utf-8")
+            pv = preview_from_zip(str(fpath))
+            if not pv.get("ok"):
+                fpath.unlink(missing_ok=True)   # 预览失败不留下解不开的包
+                (pathlib.Path(INCOMING_DIR) / (fname + ".json")).unlink(missing_ok=True)
+                return pv
+            pv["preview_file"] = fname
+            pv["market_version"] = item["version"]
+            return pv
+        except Exception as e:
+            last_err = e
+    return {"ok": False, "error": "下载失败：%s" % last_err}
+
+
+def install_previewed(preview_file):
+    """市场安装两步制的第二步：安装此前预览落盘的那一份包。先复核文件字节
+    与预览记录一致（sha256 对照边车），再走 install_from_zip（权限/路径/name
+    全套校验再来一遍）；成功后清掉这份预览包与边车。保证「预览的包 = 装进去的包」。"""
+    fname = pathlib.Path(str(preview_file or "")).name   # 剥掉任何路径成分
+    if not fname.endswith(".zip") or fname.startswith("."):
+        return {"ok": False, "error": "预览包名非法"}
+    fpath = pathlib.Path(INCOMING_DIR) / fname
+    meta_p = pathlib.Path(INCOMING_DIR) / (fname + ".json")
+    meta = _read_json(str(meta_p)) if meta_p.is_file() else None
+    if not fpath.is_file() or not isinstance(meta, dict):
+        return {"ok": False, "error": "预览包不存在或已过期，请重新预览"}
+    import hashlib as _h
+    try:
+        got = _h.sha256(fpath.read_bytes()).hexdigest()
+    except OSError as e:
+        return {"ok": False, "error": repr(e)}
+    if got != str(meta.get("sha256") or ""):
+        return {"ok": False, "error": "预览包与预览记录不一致，已放弃安装"}
+    res = install_from_zip(str(fpath))
+    if res.get("ok"):
+        fpath.unlink(missing_ok=True)
+        meta_p.unlink(missing_ok=True)
+    return res
 
 
 def uninstall(name):

@@ -3669,7 +3669,13 @@ async function vPlugins(){
   const setBtn=(p.page||p.settings&&p.settings.length)?'<button class="act" style="margin:0;padding:5px 16px;font-size:12.5px" onclick="plPage(\''+esc(p.name)+'\')">⚙ 设置</button>':'';
   const uninstall=p.builtin?'':'<button class="act ghost danger" style="margin:0;padding:5px 12px;font-size:12px" onclick="plUninstall(\''+esc(p.name)+'\')">卸载</button>';
   const updbtn=hasUpd?'<button class="act" style="margin:0;padding:5px 12px;font-size:12px" onclick="mktInstall(\''+esc(p.name)+'\',true)">⬆ 更新到 v'+esc(m.version)+'</button>':'';
-  return '<div class="card" style="margin-bottom:12px;cursor:pointer" onclick="if(!event.target.closest(\'button,label,input\'))plPage(\''+esc(p.name)+'\')"><div class="k" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b style="font-size:14px">'+esc(p.title||p.name)+'</b>'+(p.version?'<span class="badge" style="background:var(--tint);color:var(--dim)">v'+esc(p.version)+'</span>':'')+'<span class="badge" style="background:var(--tint);color:var(--dim)">'+esc(p.category||'其他')+'</span>'+(p.builtin?'<span class="badge" style="background:var(--tint);color:var(--dim)">内置</span>':'<span class="badge" style="background:var(--tint);color:var(--dim)">已安装</span>')+(costByName[p.name]?plCostBadge(costByName[p.name]):'')+'<span style="margin-left:auto;display:flex;gap:8px;align-items:center">'+updbtn+setBtn+uninstall+st+'</span></div>'+
+  // 权限小标签（PP-1）：受强制的照常显示、仅告知的半透明、未知/未声明给警示色
+  const pl=p.permissions||null;
+  const permTags=pl?((pl.enforced||[]).map(it=>'<span class="badge" style="background:var(--tint);color:var(--dim)" title="'+esc(it.desc||'')+'">'+esc(it.id)+'</span>').join('')
+   +(pl.advisory||[]).map(it=>'<span class="badge" style="background:var(--tint);color:var(--dim);opacity:.65" title="'+esc(it.desc||'')+'（仅告知，宿主不强制）">'+esc(it.id)+'</span>').join('')
+   +((pl.unknown||[]).length?'<span class="badge" style="background:#ffe9e9;color:#b03030" title="清单里有宿主不认识的权限名：'+esc(pl.unknown.join('、'))+'">未知权限</span>':'')
+   +(!pl.declared?'<span class="badge" style="background:#fff4e0;color:#b25e09" title="清单没有 permissions 字段：宿主不拦它的任何插件接口">未声明权限</span>':'')):'';
+  return '<div class="card" style="margin-bottom:12px;cursor:pointer" onclick="if(!event.target.closest(\'button,label,input\'))plPage(\''+esc(p.name)+'\')"><div class="k" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b style="font-size:14px">'+esc(p.title||p.name)+'</b>'+(p.version?'<span class="badge" style="background:var(--tint);color:var(--dim)">v'+esc(p.version)+'</span>':'')+'<span class="badge" style="background:var(--tint);color:var(--dim)">'+esc(p.category||'其他')+'</span>'+(p.builtin?'<span class="badge" style="background:var(--tint);color:var(--dim)">内置</span>':'<span class="badge" style="background:var(--tint);color:var(--dim)">已安装</span>')+permTags+(costByName[p.name]?plCostBadge(costByName[p.name]):'')+'<span style="margin-left:auto;display:flex;gap:8px;align-items:center">'+updbtn+setBtn+uninstall+st+'</span></div>'+
    '<div class="k" style="margin-top:6px">'+esc(p.description||'')+'</div>'+
    '<div class="k" style="margin-top:6px;opacity:.7">点「⚙ 设置」或本卡片进入该插件的专属设置页 →</div></div>';
  }).join('');
@@ -3679,7 +3685,7 @@ async function vPlugins(){
  +'<div class="k" style="margin-top:4px">已装过该插件的会在升级时自动停用（配置共用，「语音消息」页里所有设置原样生效），可在下方直接卸载残留文件。</div></div>')+
  '<div style="display:flex;gap:8px;margin-bottom:14px"><button class="act" style="margin:0" onclick="plTab(\'mine\')">我的插件</button><button class="act ghost" style="margin:0" onclick="plTab(\'market\')">🌐 插件市场</button><span style="flex:1"></span><button class="act ghost" style="margin:0" onclick="plInstall()">从 zip 安装…</button></div>'+
  '<div id="plnote" class="k" style="display:none;margin:-6px 0 12px;color:#b25e09"></div>'+
- '<div class="card" style="margin-bottom:12px"><div class="k"><b>插件页面在隔离环境里运行</b><div class="k" style="margin-top:2px">插件的页面脚本拿不到管理台的令牌和其它全局变量</div></div></div>'+
+ '<div class="card" style="margin-bottom:12px"><div class="k"><b>插件页面在隔离环境里运行</b><div class="k" style="margin-top:2px">插件的页面脚本拿不到管理台的令牌和其它全局变量</div><div class="k" style="margin-top:4px">权限声明只约束插件接口；插件代码与主程序在同一进程里运行。</div></div></div>'+
  (cats.length>1?plCatBar(cats,_plCat,'plCatSel'):'')+
  (totalPct>0?'<div class="card" style="margin-bottom:12px"><div class="k" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b>消耗总览</b>'+plCostBadge(totalPct)+'<span class="k">按启用插件各自声明的估算口径汇总；点开插件卡片可看单项明细与口径说明</span></div></div>':'')+
  (shown.length?'<div style="margin-top:4px">'+rows+'</div>':'<div class="card">该分类暂无插件</div>');
@@ -3730,9 +3736,30 @@ async function vMarket(){
 }
 function mktCatSel(c){_mktCat=c;load()}
 const _PL_INSTALL_WARN='插件代码会在机器人进程里运行，能读到机器人的配置和密钥。只安装你信任的来源。';
+const _PL_PERM_BOUNDARY='权限声明只约束插件接口；插件代码与主程序在同一进程里运行。';
+/* 安装/更新确认弹窗正文（PP-1）：名称版本 + 受强制权限逐条（更新新增的排最前、
+   标「比当前版本多要的」）+ 仅告知行为单列 + 未声明醒目警告 + 如实边界句。
+   would_reject（未知权限/类型不对）不进弹窗——入口处直接拒绝，装不了不给确认键。 */
+function plPermBody(pv,updating){
+ const row=(it,isNew)=>'<li style="margin:2px 0"><code>'+esc(it.id)+'</code> — '+esc(it.desc||'')+(isNew?' <b style="color:#b25e09">（比当前版本多要的）</b>':'')+'</li>';
+ const en=(pv.enforced||[]),ad=(pv.advisory||[]),news=pv.new_perms||[];
+ const isNew=id=>news.indexOf(id)>=0;
+ const enSorted=en.slice().sort((a,b)=>(isNew(b.id)?1:0)-(isNew(a.id)?1:0));
+ let h='<div class="k"><b>'+esc(pv.title||pv.name||'')+'</b>'+(pv.version?' <span class="badge" style="background:var(--tint);color:var(--dim)">v'+esc(pv.version)+'</span>':'')+(updating&&pv.installed_version?' <span class="k">当前已装 v'+esc(pv.installed_version)+'</span>':'')+'</div>';
+ h+='<div style="margin-top:10px"><b>它要用的能力</b>（宿主按声明拦截）：'+(en.length?'<ul style="margin:6px 0 0 18px">'+enSorted.map(it=>row(it,isNew(it.id))).join('')+'</ul>':'<span class="k">没有声明受强制的接口权限</span>')+'</div>';
+ if(ad.length)h+='<div style="margin-top:10px"><b>它自己声明的行为</b>（仅告知，宿主不强制）：<ul style="margin:6px 0 0 18px">'+ad.map(it=>row(it,false)).join('')+'</ul></div>';
+ if(pv.declared===false)h+='<div class="card" style="border-color:#f0c36d;background:#fffcf0;margin-top:10px"><div class="k"><b>这个插件没有声明权限：安装后它能使用全部插件接口。</b></div></div>';
+ if(updating)h+='<div class="k" style="margin-top:10px">这是更新：将用市场版本覆盖本机已装的这一份。</div>';
+ h+='<div class="k" style="margin-top:12px">'+esc(_PL_PERM_BOUNDARY)+'</div>';
+ h+='<div class="k" style="margin-top:6px">'+esc(_PL_INSTALL_WARN)+'</div>';
+ return h;
+}
 async function mktInstall(name,updating){
- if(!await dlgConfirm({title:(updating?'更新':'安装')+'插件「'+name+'」',body:_PL_INSTALL_WARN+(updating?'<br><br><b>这是更新</b>：将用市场版本覆盖本机已装的这一份。':''),okText:'继续安装',danger:true}))return;
- const r=await runTask((updating?'更新':'安装')+'插件 '+name,'/api/plugins/market-install',{name:name});
+ const pv=await api('/api/plugins/preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:name})}).catch(e=>({ok:false,error:'请求失败'}));
+ if(pv.ok===false){toast('获取插件信息失败：'+(pv.error||''),false);return}
+ if(pv.would_reject){toast('不能安装：'+pv.would_reject,false);return}
+ if(!await dlgConfirm({title:(updating?'更新':'安装')+'插件「'+(pv.title||name)+'」',body:plPermBody(pv,updating),okText:'继续安装',danger:true}))return;
+ const r=await runTask((updating?'更新':'安装')+'插件 '+name,'/api/plugins/market-install',{name:name,preview_file:pv.preview_file});
  if(r.ok===false){toast('失败：'+(r.error||''),false);return}
  toast((r.updated?'已更新':(updating?'已更新':'已安装'))+'「'+(r.title||name)+'」'+(r.updated?'':'（默认停用，可在我的插件里启用）'));
  load();
@@ -4005,8 +4032,13 @@ async function plPage(name){
  if(typeof fn==='function'&&typeof window[p.page.js+'Init']==='function'){try{window[p.page.js+'Init'](data,p)}catch(e){}}
 }
 async function plInstall(){
- if(!await dlgConfirm({title:'从 zip 安装插件',body:_PL_INSTALL_WARN+'<br><br>将安装 plugins/incoming 里的 zip 包（同名插件会被更新覆盖）。',okText:'继续安装',danger:true}))return;
- const r=await api('/api/plugins/install',{method:'POST'}).catch(e=>({ok:false,error:'请求失败'}));
+ // 两步制（PP-1）：先让服务端开文件对话框并只解包读清单（不安装）→ 弹窗列权限
+ // → 确认后再装选中的那份 zip（安装端点对未知权限/类型不对仍会再拒一次）
+ const pv=await api('/api/plugins/preview-zip',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({})}).catch(e=>({ok:false,error:'请求失败'}));
+ if(pv.ok===false){toast(pv.error||'未选择文件',false);return}
+ if(pv.would_reject){toast('不能安装：'+pv.would_reject,false);return}
+ if(!await dlgConfirm({title:'从 zip 安装插件「'+(pv.title||pv.name)+'」',body:plPermBody(pv,false),okText:'继续安装',danger:true}))return;
+ const r=await api('/api/plugins/install',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({zip:pv.zip})}).catch(e=>({ok:false,error:'请求失败'}));
  if(r.ok===false){toast(r.error||'安装失败',false);return}
  toast('已安装/更新「'+(r.title||r.name||'')+'」，请在列表中启用');load();
  // 安装返回的 warning 之前被静默丢弃（页面根本没有 plnote 元素）：toast + 插件页里的 plnote 元素双通道显示
@@ -6437,6 +6469,9 @@ class UiHandler(BaseHTTPRequestHandler):
                 values = dict(defaults)
                 if isinstance(set_map, dict):
                     values.update(set_map)
+                # 权限声明（PP-1）：解析后的强制/仅告知/未知随端点下发（desc 一并
+                # 下发，前端不维护第二份词表）；没声明的 declared=False
+                pp = _qp.parse_permissions(mf)
                 out.append({"name": name, "title": str(mf.get("title") or name),
                             "category": str(mf.get("category") or "其他"),
                             "description": str(mf.get("description") or ""),
@@ -6450,7 +6485,14 @@ class UiHandler(BaseHTTPRequestHandler):
                             "page_js": os.path.isfile(os.path.join(str(pdir), "page.js")),
                             # 消耗预估（可选）：manifest 声明 cost_estimate.route
                             # → 前端对启用插件调该 route 取 {"pct": 数字}
-                            "cost_route": (mf.get("cost_estimate") or {}).get("route") or ""})
+                            "cost_route": (mf.get("cost_estimate") or {}).get("route") or "",
+                            "permissions": {
+                                "declared": pp["declared"],
+                                "enforced": [{"id": i, "desc": _qp.PERM_TABLE[i]["desc"]}
+                                             for i in pp["enforced"]],
+                                "advisory": [{"id": i, "desc": _qp.PERM_TABLE[i]["desc"]}
+                                             for i in pp["advisory"]],
+                                "unknown": list(pp["unknown"])}})
             return self._reply(200, {"ok": True, "plugins": out})
         if u.path == "/api/daily-summaries":
             # 分天存储的日报+热点历史（daily_summaries/<date>.json）
@@ -9530,44 +9572,59 @@ class UiHandler(BaseHTTPRequestHandler):
             # 清空也走 qq_memory（WP-11）：与 agent 写入同一把模块锁 + 原子重写
             qq_memory.rewrite(MEMORY_STREAM_PATH, [])
             return self._reply(200, {"ok": True})
-        if u.path == "/api/plugins/market-install":
+        if u.path == "/api/plugins/preview":
+            # 两步制第一步（PP-1）：下载市场包到 plugins_incoming（不安装），
+            # 只解包读清单——返回名称/版本/权限声明/与已装版本相比新增的权限。
+            # 下载同步进行（UI 是多线程服务，只占这一个请求线程）
             name = str(body.get("name", "")).strip()
             if not name:
-                return self._reply(400, {"ok": False, "error": "缺少插件名"})
+                return self._reply(200, {"ok": False, "error": "缺少插件名"})
+            try:
+                import qq_plugins as _qp
+                return self._reply(200, _qp.market_preview(name))
+            except Exception as e:
+                return self._reply(500, {"ok": False, "error": repr(e)})
+        if u.path == "/api/plugins/preview-zip":
+            # 本地 zip 预览（PP-1）：tkinter 选文件（或请求体直接带 zip 路径）
+            # → 只解包读清单不安装；返回预览 + 所选路径，确认后安装走
+            # /api/plugins/install（安装时权限校验会原样再来一遍）
+            zipf = body.get("zip") if isinstance(body, dict) else None
+            if not zipf:
+                zipf = _pick_zip_file()
+                if not zipf:
+                    return self._reply(200, {"ok": False, "error": "未选择文件"})
+            try:
+                import qq_plugins as _qp
+                res = _qp.preview_from_zip(zipf)
+                if res.get("ok"):
+                    res["zip"] = str(zipf)
+                return self._reply(200, res)
+            except Exception as e:
+                return self._reply(500, {"ok": False, "error": repr(e)})
+        if u.path == "/api/plugins/market-install":
+            # 两步制第二步（PP-1）：只装「预览确认过的那份包」——preview_file
+            # 指向预览端点落盘的 zip（附 sha256 边车，安装前复核字节一致）。
+            # 缺预览直接拒：预览的包和装进去的包必须是同一份
+            name = str(body.get("name", "")).strip()
+            preview_file = str(body.get("preview_file") or "").strip()
+            if not name or not preview_file:
+                return self._reply(200, {"ok": False,
+                                         "error": "缺少预览包（请先预览确认再安装）"})
 
             def _job(tid):
                 import qq_plugins as _qp
 
                 def _prog(phase, pct, msg):
                     task_update(tid, phase=phase, pct=pct, msg=msg)
-                return _qp.market_install(name, progress=_prog)
+                return _qp.install_previewed(preview_file)
             return self._reply(200, {"ok": True,
                                      "task": task_start("安装插件", _job)})
         if u.path == "/api/plugins/install":
-            # 文件对话框选 zip → 安全解压校验 → 装到用户插件目录（同名=更新覆盖）
+            # 文件对话框选 zip → 安全解压校验 → 装到用户插件目录（同名=更新覆盖；
+            # 未知权限/类型不对在这里仍会再拒一次，与预览同一套规则）
             zipf = body.get("zip") if isinstance(body, dict) else None
             if not zipf:
-                import threading as _th
-                boxz = {}
-
-                def _pick():
-                    try:
-                        import tkinter as tk
-                        from tkinter import filedialog
-                        root = tk.Tk()
-                        root.withdraw()
-                        root.attributes("-topmost", True)
-                        f = filedialog.askopenfilename(
-                            title="选择插件 zip 包",
-                            filetypes=[("zip 压缩包", "*.zip")])
-                        root.destroy()
-                        boxz["f"] = f or ""
-                    except Exception:
-                        boxz["f"] = ""
-                _t0 = _th.Thread(target=_pick, daemon=True)
-                _t0.start()
-                _t0.join(timeout=180)
-                zipf = boxz.get("f", "")
+                zipf = _pick_zip_file()
                 if not zipf:
                     return self._reply(200, {"ok": False, "error": "未选择文件"})
             try:
@@ -9906,6 +9963,32 @@ def task_update(tid, phase=None, pct=None, msg=None):
             t["pct"] = max(0, min(100, int(pct)))
         if msg is not None:
             t["msg"] = str(msg)[:160]
+
+
+def _pick_zip_file():
+    """tkinter 文件对话框选插件 zip（后台线程跑，最长等 180 秒，主线程阻塞等
+    用户选择——zip 安装/预览两个入口共用）。返回所选路径或空串。"""
+    import threading as _th
+    boxz = {}
+
+    def _pick():
+        try:
+            import tkinter as tk
+            from tkinter import filedialog
+            root = tk.Tk()
+            root.withdraw()
+            root.attributes("-topmost", True)
+            f = filedialog.askopenfilename(
+                title="选择插件 zip 包",
+                filetypes=[("zip 压缩包", "*.zip")])
+            root.destroy()
+            boxz["f"] = f or ""
+        except Exception:
+            boxz["f"] = ""
+    _t0 = _th.Thread(target=_pick, daemon=True)
+    _t0.start()
+    _t0.join(timeout=180)
+    return boxz.get("f", "")
 
 
 def main():

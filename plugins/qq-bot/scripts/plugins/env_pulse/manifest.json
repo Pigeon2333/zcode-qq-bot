@@ -1,6 +1,7 @@
 {
   "name": "env_pulse",
   "title": "电脑状态感知",
+  "permissions": ["context.inject", "system.read"],
   "description": "在主人的私聊里，机器人知道这台电脑的实况（可逐项选择：开机时长/CPU/内存/磁盘/电池/网络/前台窗口），聊到电脑状态时能自然应答。数据只在本机读取、只出现在主人私聊，不进群聊。默认关闭。",
   "default_enabled": false,
   "category": "感知",
