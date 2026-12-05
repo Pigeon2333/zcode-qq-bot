@@ -48,6 +48,7 @@ import qq_memory
 import qq_scheduler
 import qq_tools
 import qq_tools_builtin
+import qq_zcode_ctx
 
 CREATE_NO_WINDOW = 0x08000000  # Windows 子进程不弹黑窗
 
@@ -1958,6 +1959,533 @@ def _zcode_context_line(chat_type=None, chat_id=None):
             % "、".join(n for n, _t in projs))
 
 
+# ---------------------------------------------------------------- 读 ZCode 项目上下文（PP-3b）
+# 三种能力（读项目记忆 / 读会话历史 / 往记忆追加）各自独立开关、默认关；能力
+# 边界由底层模块 qq_zcode_ctx 强制，这里不绕开模块读 ZCode 目录。工具只主人
+# 私聊可用（scope="owner" + 清单过滤 + 运行函数再核一遍）；模型看到的项目名
+# 是「句柄」（记忆目录名 <slug>-<hash16>，模块规则），不是路径。这一轮只要
+# 调过 zcode_* 工具，整轮不写长期记忆、不登记自进化（内容隔离，见
+# _tool_loop_run 的 _zc_ctx_used 标记与回复后处理的三处消费点）。日志只记
+# 动作/句柄/条数/字符数/截断/拒绝类别（AGENT_ZCODE_CTX），内容不进日志。
+
+
+def _zcode_ctx_cfg():
+    """zcode_ctx 模块的配置来源：与管理台同一份 app_config（C.load_app_config，
+    每次现读，关掉立即生效）。联动总开关关着时把三个能力开关视同关（该页的
+    总开关约定：新卡也归它管），其余键原样透传——模块自己再做规范化。"""
+    cfg = C.load_app_config()
+    if not isinstance(cfg, dict):
+        return cfg
+    if not cfg.get("zcode_bridge_enabled"):
+        cfg = dict(cfg)
+        cfg[qq_zcode_ctx.CFG_MEMORY] = False
+        cfg[qq_zcode_ctx.CFG_SESSIONS] = False
+        cfg[qq_zcode_ctx.CFG_WRITE] = False
+    return cfg
+
+
+def _zc_log(line):
+    """模块 log_fn 的唯一出口：AGENT_ZCODE_CTX 前缀。行内容只含动作/slug/
+    条数/字符数/截断/拒绝类别（模块保证），不带任何读到的内容。"""
+    out("AGENT_ZCODE_CTX %s" % line)
+
+
+# E2（第 1 轮修补）：zcode 轮之后的会话级隔离窗——读过项目内容的私聊，紧接
+# 着的 10 分钟内同一会话即使不再调 zcode 工具，也不写长期记忆、不登记自进化
+# （模型的下一轮回复可能把上一轮读到的内容转写进记忆）。进程内时间戳，重启
+# 即清；表有清理（过期键弹出），不会无限增长。
+_ZC_ISOLATE_WINDOW = 600.0
+_ZC_ISOLATE_LOCK = threading.Lock()
+_ZC_ISOLATE_UNTIL = {}       # (chat_type, chat_id) -> monotonic 到期时刻
+
+
+def _zc_isolate_mark(msg):
+    """zcode 轮真执行过工具后调用：开（续）本会话的 10 分钟隔离窗。"""
+    try:
+        key = (str((msg or {}).get("chat_type") or ""),
+               str((msg or {}).get("chat_id") or ""))
+        if key[0] or key[1]:
+            now = time.monotonic()
+            with _ZC_ISOLATE_LOCK:
+                for k in [k for k, v in _ZC_ISOLATE_UNTIL.items() if v <= now]:
+                    _ZC_ISOLATE_UNTIL.pop(k, None)
+                _ZC_ISOLATE_UNTIL[key] = now + _ZC_ISOLATE_WINDOW
+            out("AGENT_ZCODE_CTX isolate_window=%ds chat=%s"
+                % (int(_ZC_ISOLATE_WINDOW), _tool_confirm_chat_disp(
+                    key[0] + ":" + key[1])))
+    except Exception:
+        pass
+
+
+def _zc_isolate_on(msg):
+    """隔离消费端的统一判定：这一轮真执行过 zcode 工具，或本会话还在 10
+    分钟隔离窗内。长期记忆/自进化/接续观察的 gate 与工具循环的
+    force_confirm_write 可调用都走这一个函数。"""
+    if isinstance(msg, dict) and msg.get("_zc_ctx_used"):
+        return True
+    try:
+        key = (str((msg or {}).get("chat_type") or ""),
+               str((msg or {}).get("chat_id") or ""))
+        with _ZC_ISOLATE_LOCK:
+            until = _ZC_ISOLATE_UNTIL.get(key)
+        return bool(until and time.monotonic() < until)
+    except Exception:
+        return False
+
+
+def _zc_mark_round(msg):
+    """E4b：zcode 工具一进门（过了主人私聊闸）就挂本轮标记并开窗——同轮
+    「先读 zcode、后 write」时，轮到 write 工具的闸要能立刻看到窗已开
+    （force_confirm_write 的可调用现算读的就是这里挂的标记/窗）。"""
+    try:
+        if isinstance(msg, dict):
+            msg["_zc_ctx_used"] = True
+        _zc_isolate_mark(msg)
+    except Exception:
+        pass
+
+
+def _zc_owner_private(msg):
+    """主人且私聊（is_owner 只看 QQ 号不看场景，工具与自动索引都要私聊）。"""
+    return isinstance(msg, dict) and msg.get("chat_type") == "private" \
+        and is_owner(msg)
+
+
+def _zc_handle_map():
+    """句柄（<slug>-<hash16>，模块的规则从项目键算出）→ 项目键；只含当前
+    允许清单里的项目。模型侧永远只见句柄不见路径。"""
+    try:
+        pol = qq_zcode_ctx.resolve_policy(_zcode_ctx_cfg())
+        return {qq_zcode_ctx._mem_dir_name(k): k for k in pol["projects"]}
+    except Exception:
+        return {}
+
+
+def _zc_resolve_project_arg(args, allow_default=False):
+    """工具参数里的项目句柄 → 项目键。只接受允许清单里的句柄（模型自己拼
+    路径一律不认）。allow_default=True 时省略 project ＝ 默认项目（默认项目
+    不在允许范围同样不放行）。返回 (键, "") 或 (None, 拒绝文案)。"""
+    handles = _zc_handle_map()
+    arg = str((args or {}).get("project") or "").strip()
+    if not arg:
+        if not allow_default:
+            return None, ("缺 project 参数：请带项目句柄（形如 "
+                          "name-<16位十六进制>，照工具结果或索引里给的抄）")
+        cfg = _zcode_ctx_cfg()
+        dkey = qq_zcode_ctx._norm_win_path(
+            str(cfg.get("zcode_ctx_default_project") or ""))
+        if dkey and dkey in set(handles.values()):
+            return dkey, ""
+        return None, "没有可用的默认项目（没设，或它不在允许范围）：请带上 project 参数"
+    key = handles.get(arg)
+    if key is None:
+        return None, ("这个项目句柄不认识（或不在允许范围）：只接受允许清单里"
+                      "的句柄，不要自己拼路径")
+    return key, ""
+
+
+_ZC_DENY_TEXT = {
+    qq_zcode_ctx.DENY_OFF: "这个能力没开（管理台 → ZCode 联动 → 读 ZCode 项目"
+                           "上下文 里打开对应开关）",
+    qq_zcode_ctx.DENY_PROJECT: "这个项目不在允许范围：只接受允许清单里的项目句柄",
+    qq_zcode_ctx.DENY_SESSION: "这个会话不在可读范围（先用 zcode_sess_list 列，"
+                                "id 原样抄）",
+    qq_zcode_ctx.DENY_ARG: "参数不对（句柄/条目文件名/取值范围），照工具说明重填",
+    qq_zcode_ctx.DENY_TOO_LONG: "内容超长：把标题/描述/正文压到上限以内再试",
+    qq_zcode_ctx.DENY_SECRET: "这段内容疑似包含密钥或凭据，拒收——请去掉敏感串再说",
+    qq_zcode_ctx.DENY_NO_MEMDIR: "这个项目还没有记忆目录（ZCode 没为它建过），"
+                                  "机器人不会自动新建",
+    qq_zcode_ctx.DENY_DAILY: "今天往记忆里写的条数已达上限，明天再试",
+    qq_zcode_ctx.DENY_ROOT: "ZCode 的数据目录现在读不了",
+    qq_zcode_ctx.DENY_NOT_OWNER: "只有在主人私聊里才能用这个工具",
+}
+
+
+def _zc_deny_text(exc):
+    """CtxDenied → 一句如实的拒绝说明（按模块的拒绝类别映射），不重试不编造。"""
+    return _ZC_DENY_TEXT.get(str(exc), "没有做成：%s" % exc)
+
+
+def _zc_tool_budget():
+    """工具读调用的预算：配置的 zcode_ctx_read_budget 与 zcode 读工具在
+    qq_tools 登记的 feed_max（3400，第 1 轮修补 A）取小——模块按配置给的
+    正文还要在工具侧附一句截断说明（≤75 字），所以实际取 3300＝3400 减去
+    说明余量，让模块的诚实截断说明单方面生效、不被通道二次截断。配置本身
+    由模块 resolve_policy 校验（正整数、垃圾回默认），这里不另设下限——
+    主人把预算调小就照小给。自动带索引走系统提示、不受通道限制，用足配置
+    预算。"""
+    try:
+        cfg = _zcode_ctx_cfg()
+        budget = int(cfg.get("zcode_ctx_read_budget"))
+    except (TypeError, ValueError):
+        budget = qq_zcode_ctx.DEFAULT_READ_BUDGET
+    return min(int(budget), 3300)
+
+
+def _zc_split_names(v):
+    """names 参数（str）→ 文件名列表：逗号/空白分隔，各剥空白。"""
+    if isinstance(v, list):
+        return [str(x).strip() for x in v if str(x).strip()]
+    return [x.strip() for x in re.split(r"[,\s]+", str(v or "")) if x.strip()]
+
+
+def _zc_date_str(ts):
+    """13 位毫秒时间戳 → 「月-日」（展示用）。"""
+    try:
+        return time.strftime("%m-%d", time.localtime(int(ts) / 1000.0))
+    except (TypeError, ValueError, OSError):
+        return "??"
+
+
+def _zc_mem_find_tool(daemon, msg, args):
+    """zcode_mem_find：在项目记忆里按关键词找（模块 memory_lookup，只回标题
+    与描述）。三层主人私聊校验的第一层在清单、第二层在这里（不调用模块）。"""
+    if not _zc_owner_private(msg):
+        return qq_tools.make_result(False, "这个工具只在主人私聊里可用")
+    _zc_mark_round(msg)   # E4b：进门即挂标记/开窗——同轮后续 write 的闸立刻可见
+    key, err = _zc_resolve_project_arg(args, allow_default=True)
+    if key is None:
+        return qq_tools.make_result(False, err)
+    q = str((args or {}).get("query") or "").strip()
+    if not q:
+        return qq_tools.make_result(False, "要找的关键词不能是空的：告诉我找什么"
+                                           "（多个词用空格隔开，每个词都命中才算）")
+    try:
+        hits = qq_zcode_ctx.memory_lookup(_zcode_ctx_cfg, key, q, log_fn=_zc_log)
+    except qq_zcode_ctx.CtxDenied as e:
+        return qq_tools.make_result(False, _zc_deny_text(e))
+    except Exception:
+        return qq_tools.make_result(False, "记忆暂时读不了，过会儿再试一次")
+    if not hits:
+        return qq_tools.make_result(True, "没找到含这些词的条目（每个词都要命中"
+                                           "才算；要浏览全部用自动带的索引）")
+    lines = ["找到 %d 条（标题 — 描述；要读正文用 zcode_mem_read，"
+             "names 填文件名）：" % len(hits)]
+    for h in hits[:20]:
+        lines.append("- %s — %s（文件名：%s）"
+                     % (h.get("name") or "?", str(h.get("description") or "")[:80],
+                        h.get("file") or "?"))
+    return qq_tools.make_result(True, "\n".join(lines))
+
+
+def _zc_mem_read_tool(daemon, msg, args):
+    """zcode_mem_read：读指定条目的正文（模块 memory_read，预算见
+    _zc_tool_budget）；truncated 如实透传（更早/更多的内容没取到）。"""
+    if not _zc_owner_private(msg):
+        return qq_tools.make_result(False, "这个工具只在主人私聊里可用")
+    _zc_mark_round(msg)   # E4b：进门即挂标记/开窗——同轮后续 write 的闸立刻可见
+    key, err = _zc_resolve_project_arg(args, allow_default=True)
+    if key is None:
+        return qq_tools.make_result(False, err)
+    names = _zc_split_names((args or {}).get("names"))
+    if not names:
+        return qq_tools.make_result(False, "缺 names：条目文件名（zcode_mem_find "
+                                           "结果里括号给的），多个用英文逗号分隔")
+    cfg = dict(_zcode_ctx_cfg())
+    cfg[qq_zcode_ctx.CFG_READ_BUDGET] = _zc_tool_budget()
+    try:
+        r = qq_zcode_ctx.memory_read(lambda: cfg, key, names, log_fn=_zc_log)
+    except qq_zcode_ctx.CtxDenied as e:
+        return qq_tools.make_result(False, _zc_deny_text(e))
+    except Exception:
+        return qq_tools.make_result(False, "记忆暂时读不了，过会儿再试一次")
+    if not isinstance(r, dict) or not r.get("ok"):
+        return qq_tools.make_result(False, "没有做成：%s"
+                                    % (r.get("error") if isinstance(r, dict)
+                                       else "记忆暂时读不了"))
+    items = r.get("items") or []
+    if not items:
+        missing = [str(m) for m in (r.get("missing") or [])]
+        if missing:
+            return qq_tools.make_result(
+                False, "这些条目没读到：%s（名字要照 zcode_mem_find 结果里的"
+                       "文件名抄）" % "、".join(missing))
+        return qq_tools.make_result(
+            False, "预算内装不下这些条目：少选几条，或让主人在管理台把「每次"
+                   "读取上限」调大")
+    parts = []
+    for it in items:
+        parts.append("【%s】%s\n%s" % (it.get("name") or it.get("file") or "?",
+                                       str(it.get("description") or ""),
+                                       str(it.get("text") or "")))
+    text = "\n\n".join(parts)
+    if r.get("truncated"):
+        text += "\n（以上只取了一部分，更早/更多的内容没有取到——预算内只装得下这些。）"
+    if r.get("missing"):
+        text += "\n（没读到的条目：%s）" % "、".join(str(m) for m in r["missing"])
+    return qq_tools.make_result(True, "读到 %d 条条目，正文见内容。" % len(items),
+                                data={"content": text})
+
+
+def _zc_sess_list_tool(daemon, msg, args):
+    """zcode_sess_list：列项目可读的会话（模块 sessions_list；会话范围在模块
+    侧生效）。清单走长内容通道（500 行封顶在模块内）。"""
+    if not _zc_owner_private(msg):
+        return qq_tools.make_result(False, "这个工具只在主人私聊里可用")
+    _zc_mark_round(msg)   # E4b：进门即挂标记/开窗——同轮后续 write 的闸立刻可见
+    key, err = _zc_resolve_project_arg(args, allow_default=True)
+    if key is None:
+        return qq_tools.make_result(False, err)
+    try:
+        rows = qq_zcode_ctx.sessions_list(_zcode_ctx_cfg, key, log_fn=_zc_log)
+    except qq_zcode_ctx.CtxDenied as e:
+        return qq_tools.make_result(False, _zc_deny_text(e))
+    except Exception:
+        return qq_tools.make_result(False, "会话库暂时读不了，过会儿再试一次")
+    if not isinstance(rows, dict):
+        rows = {"ok": True, "sessions": rows}
+    if not rows.get("ok"):
+        return qq_tools.make_result(False, str(rows.get("error") or "会话库暂时读不了"))
+    items = rows.get("sessions") if isinstance(rows.get("sessions"), list) else rows
+    if not isinstance(items, list):
+        items = []
+    if not items:
+        return qq_tools.make_result(True, "这个项目（会话范围内）现在没有可读会话")
+    lines = []
+    for s in items[:100]:
+        lines.append("- %s ｜ %s ｜ %s 条消息 ｜ id: %s"
+                     % (_zc_date_str(s.get("time_created")),
+                        str(s.get("title") or "（无标题）")[:40],
+                        s.get("messages"), s.get("id")))
+    if len(items) > 100:
+        lines.append("（只列出最新 100 条，共 %d 条）" % len(items))
+    return qq_tools.make_result(True, "共 %d 个会话（最新在前），清单见内容。"
+                                % len(items),
+                                data={"content": "\n".join(lines)})
+
+
+def _zc_sess_read_tool(daemon, msg, args):
+    """zcode_sess_read：读某会话的文字对话（模块 sessions_read）。带 query 时
+    只搜最新的那一段——truncated 必须透传（否则「没查到」会被误读成「没有」）。"""
+    if not _zc_owner_private(msg):
+        return qq_tools.make_result(False, "这个工具只在主人私聊里可用")
+    _zc_mark_round(msg)   # E4b：进门即挂标记/开窗——同轮后续 write 的闸立刻可见
+    key, err = _zc_resolve_project_arg(args, allow_default=True)
+    if key is None:
+        return qq_tools.make_result(False, err)
+    sid = str((args or {}).get("session") or "").strip()
+    if not sid:
+        return qq_tools.make_result(False, "缺 session：会话 id（zcode_sess_list "
+                                           "结果里的 id，原样抄）")
+    tail = (args or {}).get("tail")
+    if tail is None:
+        tail = 30
+    query = str((args or {}).get("query") or "").strip()
+    cfg = dict(_zcode_ctx_cfg())
+    cfg[qq_zcode_ctx.CFG_READ_BUDGET] = _zc_tool_budget()
+    try:
+        r = qq_zcode_ctx.sessions_read(lambda: cfg, key, sid, tail=tail,
+                                       query=query, log_fn=_zc_log)
+    except qq_zcode_ctx.CtxDenied as e:
+        return qq_tools.make_result(False, _zc_deny_text(e))
+    except Exception:
+        return qq_tools.make_result(False, "会话库暂时读不了，过会儿再试一次")
+    if not isinstance(r, dict) or not r.get("ok"):
+        return qq_tools.make_result(False, "没有做成：%s"
+                                    % (r.get("error") if isinstance(r, dict)
+                                       else "会话库暂时读不了"))
+    text = str(r.get("text") or "")
+    if r.get("truncated"):
+        text += ("\n（以上只取了一部分，更早/更多的内容没有取到——尤其带了 "
+                 "query 时只搜最新的那一段，窗口外的消息查不到；「没查到」不"
+                 "等于「没有」。）")
+    return qq_tools.make_result(True, "会话 %s 取到 %d 条消息，对话见内容。"
+                                % (sid[:24], r.get("messages") or 0),
+                                data={"content": text})
+
+
+def _zc_mem_add_tool(daemon, msg, args):
+    """zcode_mem_add：往项目记忆追加一条（模块 memory_add，只增不改、写前
+    备份、绝不覆盖）。强制复述确认在 qq_tools.gate（confirm="always"），
+    tool_confirm_write 关不掉；能走到这里说明主人已确认。"""
+    if not _zc_owner_private(msg):
+        return qq_tools.make_result(False, "这个工具只在主人私聊里可用")
+    _zc_mark_round(msg)   # E4b：进门即挂标记/开窗——同轮后续 write 的闸立刻可见
+    key, err = _zc_resolve_project_arg(args, allow_default=True)
+    if key is None:
+        return qq_tools.make_result(False, err)
+    a = args or {}
+    try:
+        r = qq_zcode_ctx.memory_add(_zcode_ctx_cfg, key, True,
+                                    str(a.get("name") or ""),
+                                    str(a.get("description") or ""),
+                                    str(a.get("body") or ""),
+                                    DATA_DIR, log_fn=_zc_log)
+    except qq_zcode_ctx.CtxDenied as e:
+        return qq_tools.make_result(False, _zc_deny_text(e))
+    except Exception:
+        return qq_tools.make_result(False, "没有写成：写入时出了点问题，内容没有"
+                                           "落盘（记忆保持原样）")
+    if not isinstance(r, dict) or not r.get("ok"):
+        return qq_tools.make_result(False, "没有写成：%s（记忆保持原样）"
+                                    % (r.get("error") if isinstance(r, dict)
+                                       else "写入时出了点问题"))
+    return qq_tools.make_result(True, "已追加到项目记忆：%s（索引行已写入；原索引"
+                                       "已备份到机器人数据目录）" % r.get("file"))
+
+
+def _zcode_tools_register():
+    """登记五个 zcode_* 工具（main() 接线；幂等，已登记整组跳过）。可见性
+    （清单/循环过滤）走 _zc_tool_visible——只在主人私聊且对应开关开着时可见；
+    运行函数第一道闸再核主人私聊；模块内每次调用还现读配置再核一遍。"""
+    if qq_tools.get_tool("zcode_mem_find") is not None:
+        return
+    qq_tools.register({
+        "name": "zcode_mem_find",
+        "desc": "在主人的 ZCode 项目记忆里按关键词找条目（只回标题与描述，"
+                "读正文用 zcode_mem_read）。内容来自主人自己的项目、属于主人"
+                "隐私：只在这次私聊里用，不要写进你的长期记忆，也不要在群聊"
+                "里提起",
+        "short": "找项目记忆",
+        "params": [
+            {"name": "project", "type": "str", "required": False,
+             "desc": "项目句柄（形如 name-<16位十六进制>，照索引或工具结果给的"
+                     "抄）；不填＝默认项目"},
+            {"name": "query", "type": "str", "required": True,
+             "desc": "要找的关键词，多个词用空格隔开（每个词都命中才算）"},
+        ],
+        "risk": "read", "scope": "owner",
+        "returns": "命中的条目（标题、描述、文件名；最多 20 条）",
+        "run": _zc_mem_find_tool,
+    })
+    qq_tools.register({
+        "name": "zcode_mem_read",
+        "desc": "读主人 ZCode 项目记忆条目的正文。隐私内容只在这次私聊里用："
+                "不要写进你的长期记忆，不要在群聊里提起",
+        "short": "读记忆正文",
+        "params": [
+            {"name": "project", "type": "str", "required": False,
+             "desc": "项目句柄（照工具结果或索引给的抄，不要自己拼路径）；"
+                     "不填＝默认项目"},
+            {"name": "names", "type": "str", "required": True,
+             "desc": "条目文件名（zcode_mem_find 结果里括号给的）；多个用英文"
+                     "逗号分隔，一次最多 5 条"},
+        ],
+        "risk": "read", "scope": "owner", "feed_max": 3400,
+        "returns": "条目正文（走内容通道回喂；截断时注明「只取了一部分」）",
+        "run": _zc_mem_read_tool,
+    })
+    qq_tools.register({
+        "name": "zcode_sess_list",
+        "desc": "列出主人 ZCode 项目里可读的会话（标题、时间、消息数、id）。"
+                "隐私内容只在这次私聊里用：不要写进你的长期记忆，不要在群聊"
+                "里提起",
+        "short": "列项目会话",
+        "params": [
+            {"name": "project", "type": "str", "required": False,
+             "desc": "项目句柄（照抄）；不填＝默认项目"},
+        ],
+        "risk": "read", "scope": "owner", "feed_max": 3400,
+        "returns": "会话清单（最新在前；走内容通道回喂）",
+        "run": _zc_sess_list_tool,
+    })
+    qq_tools.register({
+        "name": "zcode_sess_read",
+        "desc": "读主人 ZCode 项目某个会话的文字对话（默认最后 30 条；给 "
+                "query 就只回含该词的消息——只搜最新的那一段，结果注明「只取"
+                "了一部分」时不要断言「没有」）。隐私内容只在这次私聊里用："
+                "不要写进你的长期记忆，不要在群聊里提起",
+        "short": "读会话记录",
+        "params": [
+            {"name": "project", "type": "str", "required": False,
+             "desc": "项目句柄（照抄）；不填＝默认项目"},
+            {"name": "session", "type": "str", "required": True,
+             "desc": "会话 id（zcode_sess_list 结果里的 id，原样）"},
+            {"name": "tail", "type": "int", "required": False,
+             "desc": "往前取多少条消息，不填 30，最多 200"},
+            {"name": "query", "type": "str", "required": False,
+             "desc": "只要含这个词的消息（大小写不敏感）"},
+        ],
+        "risk": "read", "scope": "owner", "feed_max": 3400,
+        "returns": "「角色：文字」的对话（走内容通道回喂；截断时注明）",
+        "run": _zc_sess_read_tool,
+    })
+    qq_tools.register({
+        "name": "zcode_mem_add",
+        "desc": "往主人的 ZCode 项目记忆追加一条笔记（只增不改，原索引先备份）。"
+                "只在主人明确要求「记下来」时才用；每一条都会先复述、等主人"
+                "回复「确认」才写入（这个确认关不掉）",
+        "short": "记进项目记忆",
+        "params": [
+            {"name": "project", "type": "str", "required": False,
+             "desc": "项目句柄（照抄）；不填＝默认项目"},
+            {"name": "name", "type": "str", "required": True,
+             "desc": "条目标题（60 字以内）"},
+            {"name": "description", "type": "str", "required": True,
+             "desc": "一句话描述（200 字以内）"},
+            {"name": "body", "type": "str", "required": True,
+             "desc": "正文（有字数上限，超了会被拒）"},
+        ],
+        "risk": "write", "scope": "owner", "confirm": "always",
+        "returns": "写成后的条目文件名；没写成时说明原因（记忆保持原样）",
+        "run": _zc_mem_add_tool,
+    })
+
+
+def _zc_tool_visible(name, msg):
+    """zcode_* 工具的可见性（清单 _owner_tool_specs 与工具循环 specs 共用的
+    过滤，叠在 _tool_available 之外）：只在主人私聊、联动总开关开、且对应
+    能力开关开着时可见——省 token，也不让模型在群里看见这些工具。非 zcode_
+    前缀一律 True（其余工具的行为与从前逐字节相同）。"""
+    n = str(name or "")
+    if not n.startswith("zcode_"):
+        return True
+    if not _zc_owner_private(msg):
+        return False
+    cfg = _zcode_ctx_cfg()
+    if n in ("zcode_mem_find", "zcode_mem_read"):
+        return cfg.get("zcode_ctx_memory") is True
+    if n in ("zcode_sess_list", "zcode_sess_read"):
+        return cfg.get("zcode_ctx_sessions") is True
+    if n == "zcode_mem_add":
+        return cfg.get("zcode_ctx_write") is True
+    return False
+
+
+def _zcode_ctx_auto_index_block(msg):
+    """主人私聊自动带默认项目的记忆索引（PP-3b）。条件：主人、私聊、
+    zcode_ctx_memory 开、zcode_ctx_auto_index 开、默认项目在允许范围；模块
+    memory_index 每次现读配置（管理台关掉后下一次提示词立即不带）。任何条件
+    不满足返回空串——系统提示与从前逐字节相同。注入文字计入固定开销预算
+    （_build_messages_impl 的 _fix_tok），预算用 zcode_ctx_read_budget（整行
+    截断在模块内），截断如实注明。"""
+    try:
+        if not _zc_owner_private(msg):
+            return ""
+        cfg = _zcode_ctx_cfg()
+        if cfg.get("zcode_ctx_memory") is not True \
+                or cfg.get("zcode_ctx_auto_index") is not True:
+            return ""
+        dkey = qq_zcode_ctx._norm_win_path(
+            str(cfg.get("zcode_ctx_default_project") or ""))
+        try:
+            r = qq_zcode_ctx.memory_index(_zcode_ctx_cfg,
+                                          str(cfg.get("zcode_ctx_default_project")
+                                              or ""),
+                                          log_fn=_zc_log)
+        except qq_zcode_ctx.CtxDenied:
+            return ""    # 默认项目没设/不在允许范围 → 不注入
+        except Exception:
+            return ""
+        if not isinstance(r, dict) or not r.get("ok"):
+            return ""
+        text = str(r.get("text") or "")
+        if not text.strip():
+            return ""    # 该项目还没有可注入的索引行（空索引不占提示词）
+        hdl = qq_zcode_ctx._mem_dir_name(dkey) if dkey else ""
+        trunc = ("\n（以上只取了一部分，更早/更多的索引行没有取到。）"
+                 if r.get("truncated") else "")
+        return ("\n\n## 主人的 ZCode 项目记忆（索引，只有标题没有正文）\n"
+                "下面是主人项目「%s」的记忆索引；要细节用 zcode_mem_find / "
+                "zcode_mem_read 查（project 参数照抄下面的句柄）。这些内容来自"
+                "主人自己的 ZCode 项目、属于主人隐私：只在这次私聊里用来回应"
+                "主人，不要写进你自己的长期记忆，也不要在群聊里提起。\n"
+                "项目句柄：%s\n%s%s"
+                % (str(r.get("slug") or ""), hdl, text, trunc))
+    except Exception:
+        return ""
+
+
 def _zcode_handoff(task_text, msg):
     """把任务写入 ZCode 收件箱（Markdown），返回给主人的回复文本。"""
     if not C.zcode_installed():
@@ -3847,6 +4375,15 @@ def _build_messages_impl(daemon, msg, ctx_k=32, v2=False):
     # （群成员画像已插件化：由上面的 PLUGIN_HOST.inject_all 注入）
     if _aware:
         _aware = "\n" + _aware.strip("\n") + "\n"
+    # ZCode 项目记忆索引（PP-3b）：主人私聊且各开关开、默认项目在允许范围时
+    # 才注入（记忆段之后）；任何条件不满足＝空串＝系统提示与从前逐字节相同。
+    # 长度计入下面动态预算的固定开销，别把历史挤掉。模块每次现读配置，管理台
+    # 关掉后下一次提示词立即不带。
+    _zc_ctx_block = ""
+    try:
+        _zc_ctx_block = _zcode_ctx_auto_index_block(msg)
+    except Exception:
+        _zc_ctx_block = ""
     _h0 = None
     if v2:
         # v2 提前取历史：后面的历史渲染直接用这一份。
@@ -3925,7 +4462,8 @@ def _build_messages_impl(daemon, msg, ctx_k=32, v2=False):
     _aware_tok = int(len(_aware or "") / 1.7)
     _fix_tok = _aware_tok + int((len(persona_block or "") + len(global_block or "")
                                  + len(style_block or "") + len(evolved_block or "")
-                                 + len(guard_block or "") + len(skip_block or "")) / 1.7)
+                                 + len(guard_block or "") + len(skip_block or "")
+                                 + len(_zc_ctx_block or "")) / 1.7)
     _shrink_hist = False
     if dyn_ctx_enabled():
         if lean_ctx_on() and ctx_k < 90 and _aware_tok >= 250:
@@ -4165,7 +4703,7 @@ def _build_messages_impl(daemon, msg, ctx_k=32, v2=False):
     # 清单里代替）；「未开启版」照旧；非主人照旧不教。
     _tool_teach = _tool_loop_on() and _owner_msg
     if _tool_teach:
-        draw_rule += _tool_doc_block()
+        draw_rule += _tool_doc_block(msg)
     if (not _tool_teach) and ((not v2) or (_owner_msg and msg["chat_type"] == "private")):
         draw_rule += (
             "- 你可以出现在多个群里（私聊场景里附有「你在这些群」清单）。"
@@ -4239,14 +4777,15 @@ def _build_messages_impl(daemon, msg, ctx_k=32, v2=False):
         head_line + "\n" + _time_line + "\n"
         + (naming_lines() + "\n" if naming_lines() else "")
         + _aware
-        + "\n%s%s%s%s%s%s%s\n\n"
+        + "\n%s%s%s%s%s%s%s%s\n\n"
         "%s"          # 硬性规则整段：_hard_rules_block 按开关选一份完整变体
         "%s%s"        # 画图/设备规则 ＋ 表情包段（没掷中＝整段为空）
         % (global_block, persona_block, style_block, evolved_block, mem_block,
-           skip_block, guard_block,
+           _zc_ctx_block, skip_block, guard_block,
            _hard_rules_block(security, _dedupe_active, _roll is True),
            draw_rule, _sticker_sec)
-    )  # 占位符按序对应；表情回应教学单独拼（开启才教，动态表情集）
+    )  # 占位符按序对应（第 6 个＝ZCode 记忆索引段，条件不满足＝空串＝逐字节
+       # 与从前相同）；表情回应教学单独拼（开启才教，动态表情集）
     if not _sticker_sec:
         # 没掷中＝表情包段整段不出现：规则段尾的换行与后面语音教学前导的
         # 空行会在原位置叠加出多余空行——核心段收干净，让原位置恰好剩
@@ -8354,19 +8893,40 @@ def _tool_doc_lazy_on():
     return isinstance(cfg, dict) and cfg.get("tool_doc_lazy") is True
 
 
-def _owner_tool_specs():
+def _owner_tool_specs(msg=None):
     """主人在用的「当前可用工具表」——清单（_tool_doc_block）与 tool_help
     的执行函数（_tool_help_tool）共用这一份判断：登记表按主人权限取全量，
     再按 _tool_available 过滤（pc_* 只在设备操控开着时、mcp_call 只在 MCP
     总开关开着时、gadmin_* 只在群管对话开着时、web_fetch 只在联网读取
     开着时、group_files/group_file_url 只在群文件开着时、tool_help 只在
-    tool_doc_lazy 开着时算可用）。清单列出的与 tool_help 查得到的严格是
-    同一批工具。"""
+    tool_doc_lazy 开着时算可用）；zcode_* 五个另过 _zc_tool_visible（只在
+    主人私聊且对应开关开着时可见，msg 给了才判，None＝不可见＝宁可不给
+    模型看见）。清单列出的与 tool_help 查得到的严格是同一批工具。"""
     return [s for s in qq_tools.tools_for({"is_owner": True, "is_gadmin": False})
-            if _tool_available(s.get("name"))]
+            if _tool_available(s.get("name"))
+            and _zc_tool_visible(s.get("name"), msg)]
 
 
-def _tool_doc_block():
+def _zcode_doc_lines(zc, lazy=False):
+    """zcode_* 工具的清单行（PP-3b 第 1 轮修补 B；不占 list_doc 的 1200 字
+    上限，由 _tool_doc_block 拼在既有工具行之后）。精简模式（tool_doc_lazy）
+    照 short 清单的行式；完整模式用紧凑写法——一行共用的隐私提示＋每个工具
+    一行「名字(必填参数): 一句短用途」。可见性由 _zc_tool_visible 把关，
+    这里只管排版。"""
+    if lazy:
+        return qq_tools.list_doc(zc, lazy=True)
+    lines = ["主人的 ZCode 项目工具（内容来自主人的 ZCode 项目、属于主人隐私："
+             "只在这次私聊里用，不要写进你的长期记忆，不要在群聊里提起；读完"
+             "内容后的十分钟内不要主动往群里发东西或加定时任务，主人明确要求时"
+             "照常提出来等确认）——"]
+    for s in zc:
+        req = ",".join(p["name"] for p in s.get("params", []) if p.get("required"))
+        lines.append("%s(%s): %s" % (s.get("name"), req,
+                                     s.get("short") or str(s.get("desc") or "")[:24]))
+    return "\n".join(lines)
+
+
+def _tool_doc_block(msg=None):
     """主人消息的工具教学段：工具清单（与 tool_help 共用 _owner_tool_specs
     一份判断；尚未登记任何工具时清单为空，只有说明行）＋固定用法说明。
     替代「带话」「画图」两段旧标记教学；B2a 起设备操控的「已开启版」教学
@@ -8374,8 +8934,21 @@ def _tool_doc_block():
     （_tool_mcp_index_block：MCP 总开关开才附，索引行带 60 秒缓存）——
     工具循环开时旧 _mcp_tools_doc() 不再注入，索引在这里给出。
     tool_doc_lazy 开着时清单走精简版（每行名字、参数与一句短用途，完整
-    说明由没做成的调用附带回喂、tool_help 可查）；关着时与从前逐字节一致。"""
-    doc = qq_tools.list_doc(_owner_tool_specs(), lazy=_tool_doc_lazy_on())
+    说明由没做成的调用附带回喂、tool_help 可查）；关着时与从前逐字节一致
+    （msg 用于 zcode_* 的主人私聊过滤，不传＝zcode_* 不进清单）。
+    PP-3b 第 1 轮修补 B：zcode_* 行不占 list_doc 的 1200 字上限——工具按
+    前缀拆两份，既有工具照旧过 list_doc（「还有 N 个工具没列出」的 N 只数
+    非 zcode），zcode 段单独拼接在尾部、不受长度上限（可见性仍只由
+    _zc_tool_visible 决定；开关关着时 zc 段为空，输出与从前逐字节相同）。
+    非 lazy 模式 zc 段用紧凑写法（一行共用隐私提示＋每工具「名字(必填参数):
+    一句短用途」），不给每条私聊白添几百字完整 desc。"""
+    specs = _owner_tool_specs(msg)
+    rest = [s for s in specs if not str(s.get("name") or "").startswith("zcode_")]
+    zc = [s for s in specs if str(s.get("name") or "").startswith("zcode_")]
+    doc = qq_tools.list_doc(rest, lazy=_tool_doc_lazy_on())
+    if zc:
+        zc_doc = _zcode_doc_lines(zc, lazy=_tool_doc_lazy_on())
+        doc = "\n".join(x for x in (doc, zc_doc) if x)
     txt = "- 你能用的工具（仅主人；工具会真实执行）：%s\n  %s\n" % (
         doc, _TOOL_USAGE_NOTE)
     if _tool_doc_lazy_on():
@@ -8538,7 +9111,12 @@ def _tool_loop_run(daemon, msg, messages, first_reply, resume=None,
     # 设备操控开关开着时进循环）。doc_on_fail＝精简清单模式：没做成的调用
     # 把该工具的完整说明附在结果里回喂（qq_tools._run_round 消费）。
     opts = {"auth_ok": _devctrl_auth_ok, "confirm_write": _tool_confirm_write_on(),
-            "doc_on_fail": _tool_doc_lazy_on()}
+            "doc_on_fail": _tool_doc_lazy_on(),
+            # 第 2 轮修补 E4b：隔离期内（本轮读过 zcode_* ／ 十分钟窗内）write
+            # 级工具一律先复述，不看 confirm_write。值是可调用、每次闸判定时
+            # 现算——同轮「先读 zcode、后 write」时轮到 write 的闸窗已开；
+            # resume 的不二次确认由 _run_round 注入的 resume_confirmed 管。
+            "force_confirm_write": lambda: _zc_isolate_on(msg)}
 
     def _call_model(history):
         # 基础 messages（build_messages 的产物，不含 JSON 输出格式段）+ 循环
@@ -8559,9 +9137,21 @@ def _tool_loop_run(daemon, msg, messages, first_reply, resume=None,
 
     res = qq_tools.tool_loop(_call_model,
                              [s for s in qq_tools.tools_for(ctx)
-                              if _tool_available(s.get("name"))],
+                              if _tool_available(s.get("name"))
+                              and _zc_tool_visible(s.get("name"), msg)],
                              first_reply,
                              ctx, opts, resume=resume, resume_done=resume_done)
+    # 内容隔离（PP-3b 硬要求）：这一轮只要真执行过任何一个 zcode_* 工具，
+    # 就给消息挂 _zc_ctx_used——回复后处理的三处消费点（[记忆] 入库、自进化
+    # 接续观察登记、自进化 tick 排程）见到标记整轮跳过；主人看到的回复照常
+    # 发送。confirm 停下时还没执行的不算（没有读就没有要隔离的内容）。
+    _zc_used = sorted({str(a.get("tool") or "") for a in (res.get("actions") or [])
+                       if str(a.get("tool") or "").startswith("zcode_")})
+    if _zc_used:
+        msg["_zc_ctx_used"] = True
+        _zc_isolate_mark(msg)    # E2：顺带开/续本会话的 10 分钟隔离窗
+        out("AGENT_ZCODE_CTX isolate=1 tools=%s memo=skip evolve=skip"
+            % ",".join(_zc_used))
     out("AGENT_TOOL_LOOP msg_id=%s stop=%s rounds=%s actions=%s" % (
         msg["id"], res.get("stop"), res.get("rounds"),
         ",".join("%s:%s" % (a.get("tool") or "",
@@ -10289,7 +10879,14 @@ def _process_impl(daemon, msg):
         out("AGENT_DRAW_MARK msg_id=%s desc=%.40s" % (msg["id"], draw))
         _draw_execute(daemon, msg, draw)
     # [发到群: 目标|内容]：主人跨会话带话（_sendgrp_execute 内部再校验主人+白名单）
-    if sendgrp:
+    # PP-3b 第 1 轮修补 E1 ＋ 第 2 轮修补 E4a：读过 zcode 工具的那一轮、以及
+    # 十分钟隔离窗内，回复里的 [发到群] 都不执行（直接通向群聊的口子，隔离
+    # 期统一拦）；标记本身照旧被 parse_reply 剥掉，主人看到的回复不变，
+    # 日志 reason 区分 zcode_round / isolate_window。
+    if sendgrp and _zc_isolate_on(msg):
+        out("AGENT_ZCODE_CTX sendgrp=skipped count=1 reason=%s"
+            % ("zcode_round" if msg.get("_zc_ctx_used") else "isolate_window"))
+    elif sendgrp:
         out("AGENT_SENDGRP_MARK msg_id=%s target=%.30s" % (msg["id"], sendgrp[0]))
         threading.Thread(target=_sendgrp_execute,
                          args=(daemon, msg, sendgrp[0], sendgrp[1]),
@@ -10433,17 +11030,25 @@ def _process_impl(daemon, msg):
                 # A·记录本次话题（供 60 秒内同话题二次触发的轻提示判定）
                 _topic_remember(msg, " ".join(texts))
                 # 对方接续观察（WP-13）：回复真的发出才登记待观察；开关关=
-                # 整条反馈链路不运行（不登记、不起看门狗、之后也不读历史）
-                if _evolve_feedback_on() and (
+                # 整条反馈链路不运行（不登记、不起看门狗、之后也不读历史）；
+                # PP-3b 内容隔离（含 E2 十分钟窗）：这一轮调过 zcode_* 工具、
+                # 或本会话还在隔离窗内，就不登记（读到的内容不进自进化观察链路）
+                if _evolve_feedback_on() and not _zc_isolate_on(msg) and (
                         not isinstance(_send_r, dict) or _send_r.get("ok", True)):
                     _inj = _evolve_injected_for(msg.get("id"))
                     if _inj["persona"] and _inj["mids"]:
                         _evolve_watch_register(daemon, msg, _inj["persona"], _inj["mids"])
         if stickers:
             _send_stickers(daemon, msg, stickers, active_persona, sent_desc)
-        if memo:
+        if memo and not _zc_isolate_on(msg):
             for _m in memo:  # 一条回复的多条记忆逐条入库（parse_reply 最多给 3 条）
                 _emit_memo(daemon, msg, _m)
+        elif memo and _zc_isolate_on(msg):
+            # PP-3b 内容隔离（含 E2 十分钟窗）：这一轮调过 zcode_* 工具、或
+            # 本会话还在隔离窗内——模型回复里的 [记忆] 不入库（读到的记忆/
+            # 会话内容不得经转写进入机器人自己的长期记忆）；标记本身照旧从
+            # 发送文本里剥掉，主人看到的回复不变。
+            out("AGENT_ZCODE_CTX memo=skipped count=%d" % len(memo))
     except Exception as e:
         msg["_img_out"] = "error"   # Z-25：AGENT_IMG_END 的 outcome（发送段抛异常）
         RT.count_error()
@@ -10464,7 +11069,10 @@ def _process_impl(daemon, msg):
         due = RT.processed_since_evolve >= _EVOLVE_EVERY
         if due:
             RT.processed_since_evolve = 0
-    if due and active_persona:
+    # PP-3b 内容隔离（含 E2 十分钟窗）：这一轮调过 zcode_* 工具、或本会话还
+    # 在隔离窗内，就不起自进化提炼（evolve_tick 会读当前会话的最近历史——
+    # 里面可能带着读了 ZCode 内容的回复）；计数照常消费（这次名额让过）。
+    if due and active_persona and not _zc_isolate_on(msg):
         threading.Thread(target=evolve_tick, args=(daemon, msg, active_persona),
                          daemon=True).start()
 
@@ -11160,7 +11768,7 @@ def _tool_help_tool(daemon, msg, name):
     if not _tool_doc_lazy_on():
         return qq_tools.make_result(
             False, "查工具说明没有开启（管理台 → 工具循环 里打开）")
-    specs = _owner_tool_specs()
+    specs = _owner_tool_specs(msg)
     name = str(name or "").strip()
     if name:
         hit = next((s for s in specs if s.get("name") == name), None)
@@ -12315,6 +12923,10 @@ def main():
             react_target_fn=_react_target_id)
     except Exception as e:
         out("AGENT_TOOLS_REG_FAIL %r" % e)
+    try:
+        _zcode_tools_register()
+    except Exception as e:
+        out("AGENT_TOOLS_REG_FAIL zcode %r" % e)
     threading.Thread(target=_caption_loop, args=(daemon,), daemon=True).start()
     threading.Thread(target=lambda: (time.sleep(15), describe_all_stickers()), daemon=True).start()
     threading.Thread(target=_daily_review_loop, args=(daemon,), daemon=True).start()

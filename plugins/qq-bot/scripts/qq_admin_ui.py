@@ -2489,16 +2489,79 @@ function devCodeStart(expIn){
   if(left<=0||tick%30===0){tick=0;devCodeSync()} // 过期拉新 / 30s 同步（码被使用会换新）
  },1000)}
 
+function zcAllowKey(i){return (window._zcAllow||[])[i]||''}
+function zcDate(ms){if(!ms)return'??';try{const d=new Date(Number(ms));return String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')}catch(e){return'??'}}
+function zcToggleProj(i,on){const p=(window._zcProjs||[])[i];if(!p)return;
+ const cur=((window._zcCfg&&window._zcCfg.zcode_ctx_projects)||[]).slice();
+ const at=cur.indexOf(p.key);
+ if(on&&at<0)cur.push(p.key);
+ if(!on&&at>=0)cur.splice(at,1);
+ if(window._zcCfg)window._zcCfg.zcode_ctx_projects=cur;
+ saveKVLoad('/api/app-config',{zcode_ctx_projects:cur},'允许使用的项目已保存（'+cur.length+' 个）')}
+function zcScope(i,mode){const k=zcAllowKey(i);if(!k)return;
+ const sc=Object.assign({},(window._zcCfg&&window._zcCfg.zcode_ctx_session_scope)||{});
+ if(mode==='all')delete sc[k];else sc[k]=(Array.isArray(sc[k])?sc[k].slice():[]);
+ if(window._zcCfg)window._zcCfg.zcode_ctx_session_scope=sc;
+ saveKVLoad('/api/app-config',{zcode_ctx_session_scope:sc},mode==='all'?'该项目：全部会话可读':'该项目：只读勾选的会话（下面加载清单勾选）');
+ if(mode==='pick')zcLoadSess(k)}
+function zcToggleSess(i,sid,on){const k=zcAllowKey(i);if(!k)return;
+ const sc=Object.assign({},(window._zcCfg&&window._zcCfg.zcode_ctx_session_scope)||{});
+ const cur=(Array.isArray(sc[k])?sc[k].slice():[]);
+ const at=cur.indexOf(String(sid));
+ if(on&&at<0)cur.push(String(sid));
+ if(!on&&at>=0)cur.splice(at,1);
+ sc[k]=cur;
+ if(window._zcCfg)window._zcCfg.zcode_ctx_session_scope=sc;
+ saveKV('/api/app-config',{zcode_ctx_session_scope:sc},'会话范围已保存（'+cur.length+' 个会话）')}
+function zcLoadSess(k){k=k||'';if(!k)return;
+ api('/api/zcode-ctx/sessions',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({project:k})})
+  .then(r=>{window._zcSess=window._zcSess||{};window._zcSess[k]=(r&&r.sessions)||[];
+   if(r&&r.ok===false)toast(r.error||'会话清单没取到',false);
+   load()}).catch(()=>toast('会话清单没取到',false))}
+function zcFilt(i,q){const k=zcAllowKey(i);window._zcFilt=window._zcFilt||{};window._zcFilt[k]=String(q||'');
+ const box=document.getElementById('zcpick'+i);
+ if(box){const sc=((window._zcCfg&&window._zcCfg.zcode_ctx_session_scope)||{})[k];
+  box.innerHTML=zcSessPicker(i,Array.isArray(sc)?sc:[])}}
+function zcSessPicker(i,picked){
+ const k=zcAllowKey(i);
+ const all=(window._zcSess&&window._zcSess[k])||null;
+ if(!all)return '<div class="k" style="margin-top:6px"><button class="act ghost" onclick="zcLoadSess(zcAllowKey('+i+'))">加载会话清单</button>（只读标题与时间，不读对话内容）</div>';
+ const q=(((window._zcFilt||{})[k])||'').toLowerCase();
+ const rows=all.filter(s=>!q||String(s.title||'').toLowerCase().includes(q)||String(s.id||'').includes(q));
+ const show=rows.slice(0,100);
+ return '<div style="margin-top:6px"><input placeholder="过滤标题 / id" value="'+esc(q)+'" oninput="zcFilt('+i+',this.value)" style="width:220px">'
+  +'<div style="margin-top:4px;max-height:220px;overflow:auto">'+(show.length?show.map(s=>'<label class="row" style="display:flex;gap:8px;align-items:center;margin:2px 0"><input type="checkbox" '+(picked.indexOf(String(s.id))>=0?'checked':'')+' onchange="zcToggleSess('+i+',\''+String(s.id)+'\',this.checked)"><span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis">'+esc(String(s.title||'（无标题）').slice(0,40))+'</span><span class="k" style="flex:none">'+zcDate(s.time_created)+' · '+(s.messages||0)+'条</span></label>').join(''):'<i class="k">没有匹配的会话</i>')+'</div>'
+  +(rows.length>100?'<div class="k" style="margin-top:4px">（只显示最新 100 条，共 '+rows.length+' 条——用上面的过滤框缩小范围）</div>':'')
+  +'<div class="k" style="margin-top:4px">已选 '+picked.length+' 个；选「只读指定」后一个都不勾＝这个项目一条会话都读不了。</div></div>'}
 async function vZcode(){
- const [c,zs]=await Promise.all([
+ const [c,zs,zp]=await Promise.all([
   api('/api/app-config').catch(()=>({})),
   api('/api/zcode-status').catch(()=>({installed:false,running:false})),
+  api('/api/zcode-ctx/projects',{method:'POST'}).catch(()=>({ok:false,projects:[]})),
  ]);
  const ok=!!(c.zcode_installed&&c.zcode_bridge_enabled);
  const dim=ok?'':'opacity:.5;pointer-events:none;';
  const sw=(key,on,label,desc,danger)=>`<label class="master" style="margin:6px 0">
   <input type="checkbox" ${on?'checked':''} onchange="saveKVLoad('/api/app-config',{${key}:this.checked?1:0},'已${on?'关闭':'开启'}：${label}')">
   <span><b${danger?' style="color:var(--err)"':''}>${label}</b><div class="k" style="margin-top:3px">${desc}</div></span></label>`;
+ const projs=window._zcProjs=(zp&&zp.projects)||[];
+ const allow=window._zcAllow=(c.zcode_ctx_projects||[]);
+ window._zcCfg=c;
+ const pj=projs.map((p,i)=>`<label class="row" style="display:flex;gap:8px;align-items:center;margin:3px 0">
+   <input type="checkbox" ${allow.includes(p.key)?'checked':''} ${p.workspace?'':'disabled'} onchange="zcToggleProj(${i},this.checked)">
+   <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis"><b>${esc(String(p.slug||p.key||''))}</b>　<span class="k">${p.workspace?esc(String(p.workspace)):'<span style="color:var(--dim)">未识别来源</span>'}</span></span>
+   <span class="k" style="flex:none">记忆 ${p.mem_count||0} 条 · 会话 ${p.sessions||0}</span></label>`).join('')
+  +'<div class="k" style="margin-top:4px">列表来自本机 ZCode 的项目记忆目录与会话库（只读名字与条数，不读内容）；「未识别来源」＝这个记忆目录对不上已知的工作区路径，没法按项目定位，勾选框已置灰（即使手工提交也会被忽略）。</div>';
+ const scAll=(c.zcode_ctx_session_scope||{});
+ const scopeRows=allow.map((k,i)=>{const p=projs.find(x=>x.key===k);
+  const sc=scAll[k];
+  const mode=(sc===undefined||sc===null)?'all':'pick';
+  return `<div style="border-top:1px solid var(--line);margin-top:8px;padding-top:8px">
+   <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><b style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis">${esc(String((p&&(p.slug||p.key))||k))}</b>
+    <label style="display:flex;gap:4px;align-items:center"><input type="radio" name="zcs${i}" ${mode==='all'?'checked':''} onchange="zcScope(${i},'all')">全部会话</label>
+    <label style="display:flex;gap:4px;align-items:center"><input type="radio" name="zcs${i}" ${mode==='pick'?'checked':''} onchange="zcScope(${i},'pick')">只读指定会话</label></div>
+   <div id="zcpick${i}">${mode==='pick'?zcSessPicker(i,Array.isArray(sc)?sc:[]):''}</div></div>`}).join('')
+  +'<div class="k" style="margin-top:6px">会话范围＝这个项目里机器人被允许读的会话集合；先在「允许使用的项目」勾上项目才会出现这一行。</div>';
  $('#view').innerHTML=head('ZCode 联动：装了 ZCode 的电脑，机器人会更强')+saveHint(_SAVE_HINT)+
  `<div class="card"><div class="k" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px">
    ZCode 状态
@@ -2525,7 +2588,34 @@ async function vZcode(){
  <div class="card" style="${dim}"><div class="k" style="margin-bottom:4px">⑥ 定时 ZCode 任务</div>
   ${sw('zcode_cron_enabled',c.zcode_cron_enabled,'定时投递收件箱','私聊发「定时 HH:MM zcode <任务>」：到点自动把任务放进收件箱并 QQ 提醒你开 ZCode 接手（配合系统的定时任务体系）')}</div>
  <div class="card" style="${dim}"><div class="k" style="margin-bottom:4px">⑦ 主人上下文感知（隐私）</div>
-  ${sw('zcode_context_enabled',c.zcode_context_enabled,'主动消息感知你在忙什么','开启后机器人主动发消息前会参考你最近在 ZCode 工作区活跃的项目目录（只读目录名和修改时间，不读文件内容、不读会话记录），关心更贴题。数据不出本机；介意请保持关闭',true)}</div>`;
+  ${sw('zcode_context_enabled',c.zcode_context_enabled,'主动消息感知你在忙什么','开启后机器人主动发消息前会参考你最近在 ZCode 工作区活跃的项目目录（只读目录名和修改时间，不读文件内容、不读会话记录），关心更贴题。数据不出本机；介意请保持关闭',true)}</div>
+ <div class="card" style="${dim}"><div class="k" style="margin-bottom:4px">⑧ 读 ZCode 项目上下文（隐私，默认全关）</div>
+  <div class="k" style="margin-bottom:6px">三种能力各自独立开关、全部默认关。开启后机器人在<b>只有你（主人）的私聊</b>里可以查你允许的 ZCode 项目：读到的记忆与会话正文会发给模型服务商（用于生成回复）；往记忆里追加的每一条都要机器人先复述、你回复「确认」才会写入（这个确认关不掉）；读过项目内容的这一轮、以及之后十分钟内的同一私聊：机器人不写自己的长期记忆、不参与自进化；回复不会用『发到群』标记转发；这期间它要做的任何有外部影响的动作（发群、加定时任务等）都会先复述、等你回「确认」。</div>
+  <div class="k" style="margin-bottom:6px">运行日志只记动作与条数；诊断用的上下文日志（默认开、页面可清空）会记下提示词全文——包括自动带进去的记忆索引标题，工具读到的正文不在其中。</div>
+  ${sw('zcode_ctx_memory',c.zcode_ctx_memory,'读项目记忆','找/读项目记忆条目；开着且设了默认项目时，你的私聊还会自动带上该项目的记忆索引（可在下面关掉自动带索引）')}
+  ${sw('zcode_ctx_sessions',c.zcode_ctx_sessions,'读会话历史','列出/读取项目会话的文字对话；先在下面挑好允许哪些项目、每个项目允许哪些会话')}
+  ${sw('zcode_ctx_write',c.zcode_ctx_write,'往记忆里追加条目','机器人往项目记忆里写一条笔记（只增不改、原索引先备份）；每一条都先复述、你确认后才写',true)}
+  <div class="k" style="margin-top:10px;margin-bottom:4px">允许使用的项目（勾选才生效；保存即时生效）</div>
+  ${pj||'<i class="k">（没读到项目——ZCode 还没建过项目记忆，或数据根不对）</i>'}
+  <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:10px">
+   <label class="master" style="margin:0"><input type="checkbox" ${c.zcode_ctx_auto_index!==false?'checked':''} onchange="saveKVLoad('/api/app-config',{zcode_ctx_auto_index:this.checked?1:0},'自动带索引已'+(this.checked?'开启':'关闭'))">
+    <span><b>私聊自动带记忆索引</b><div class="k" style="margin-top:3px">「读项目记忆」开着且设了默认项目时，你的每条私聊自动带上该项目记忆的索引行（更费 token；关掉就只在你开口要查时用工具读）</div></span></label>
+   <label class="k" style="display:flex;gap:6px;align-items:center">默认项目
+    <select onchange="saveKV('/api/app-config',{zcode_ctx_default_project:this.value},'默认项目已保存');if(window._zcCfg)window._zcCfg.zcode_ctx_default_project=this.value">
+     <option value="">（不设默认）</option>
+     ${allow.map(k=>{const p=projs.find(x=>x.key===k);return `<option value="${esc(String(k))}" ${c.zcode_ctx_default_project===k?'selected':''}>${esc(String((p&&(p.slug||k))||k))}</option>`}).join('')}
+    </select></label></div>
+  <div class="k" style="margin-top:10px;margin-bottom:2px">会话范围（每个已允许的项目一行）</div>
+  ${scopeRows}
+  <details style="margin-top:10px"><summary class="k">高级（数据根目录 / 读取与写入上限）</summary>
+   <div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="k">数据根目录</span>
+    <input value="${esc(String(c.zcode_ctx_root||''))}" placeholder="空 = ~/.zcode/cli" style="flex:1;min-width:220px" onchange="saveKV('/api/app-config',{zcode_ctx_root:this.value.trim()},'数据根目录已保存（即时生效）')"></div>
+   <div style="margin-top:8px;display:flex;gap:14px;flex-wrap:wrap">
+    <label class="k" style="display:flex;gap:6px;align-items:center">每次读取上限 <input type="number" min="200" max="50000" value="${c.zcode_ctx_read_budget||3400}" style="width:90px" onchange="saveKV('/api/app-config',{zcode_ctx_read_budget:Math.max(200,Math.min(50000,parseInt(this.value)||3400))},'每次读取上限已保存')">（实际上限 3400：受单次工具结果回喂上限约束；自动带索引不受此限）</label>
+    <label class="k" style="display:flex;gap:6px;align-items:center">单条正文上限 <input type="number" min="100" max="20000" value="${c.zcode_ctx_write_max||1500}" style="width:90px" onchange="saveKV('/api/app-config',{zcode_ctx_write_max:Math.max(100,Math.min(20000,parseInt(this.value)||1500))},'单条正文上限已保存')"></label>
+    <label class="k" style="display:flex;gap:6px;align-items:center">每日追加上限 <input type="number" min="1" max="500" value="${c.zcode_ctx_write_daily||20}" style="width:70px" onchange="saveKV('/api/app-config',{zcode_ctx_write_daily:Math.max(1,Math.min(500,parseInt(this.value)||20))},'每日追加上限已保存')"></label></div>
+   <div class="k" style="margin-top:6px">改动即存即生效；「每次读取上限」同时管自动索引与工具读取的总字符预算。</div>
+  </details></div>`;
 }
 
 // ---- 设置页的子分页（做法同人设与风格的 __psTabBar）----
@@ -7687,6 +7777,42 @@ class UiHandler(BaseHTTPRequestHandler):
             threading.Thread(target=lambda: (time.sleep(0.2), os._exit(0)),
                              daemon=True).start()
             return
+        if u.path == "/api/zcode-ctx/projects":
+            # 读 ZCode 项目上下文（PP-3b）：列可配的项目（不读任何记忆/会话
+            # 内容）。list_projects 不走开关（模块设计如此，它会把本机所有
+            # 工作区的绝对路径列出来）——所以只能被这个带令牌鉴权的管理台
+            # 端点调用；agent 与工具路径不 import 不调用它。
+            import qq_zcode_ctx as _ZC
+            cfg = C.load_app_config()
+            try:
+                root = _ZC.resolve_policy(cfg)["root"]
+                items = _ZC.list_projects(root, log_fn=None)
+            except _ZC.CtxDenied as e:
+                return self._reply(200, {"ok": False, "error": str(e)})
+            except Exception:
+                # 第 1 轮修补 G：兜底不带原始异常文本（可能含路径）
+                return self._reply(200, {"ok": False, "error": "内部错误：项目清单暂时读不了"})
+            return self._reply(200, {"ok": True, "projects": items})
+        if u.path == "/api/zcode-ctx/sessions":
+            # 供管理台挑「会话范围」：列某项目的顶层会话（id/标题/创建时间/
+            # 消息数，无正文）。用模块的 admin_sessions_list——模块里唯一不
+            # 带 zcode_ctx_sessions 开关的列会话入口（主人得先挑会话才能开
+            # 开关），项目仍必须在允许清单里；agent 与工具路径永远不用它。
+            import qq_zcode_ctx as _ZC
+            cfg = C.load_app_config()
+            proj = body.get("project")
+            try:
+                rows = _ZC.admin_sessions_list(lambda: cfg, proj, log_fn=None)
+            except _ZC.CtxDenied as e:
+                return self._reply(200, {"ok": False, "error": str(e)})
+            except Exception:
+                # 第 1 轮修补 G：兜底不带原始异常文本（可能含路径）
+                return self._reply(200, {"ok": False,
+                                         "error": "内部错误：会话清单暂时读不了"})
+            if isinstance(rows, dict) and not rows.get("ok"):
+                return self._reply(200, {"ok": False,
+                                         "error": str(rows.get("error") or "会话库暂时读不了")})
+            return self._reply(200, {"ok": True, "sessions": rows})
         if u.path == "/api/pick-dir":
             _title = str(body.get("title") or "选择目录")[:40]
             def _pick():
@@ -8627,6 +8753,7 @@ class UiHandler(BaseHTTPRequestHandler):
         if u.path == "/api/app-config":
             cfg_in = body
             cleaned = {}
+            _zc_ctx_note = ""   # 第 1 轮修补 D：未识别来源的键被忽略时给响应带的说明
             if "bot_qq" in cfg_in:
                 v = str(cfg_in["bot_qq"]).strip()
                 if v and not v.isdigit():
@@ -8709,10 +8836,72 @@ class UiHandler(BaseHTTPRequestHandler):
                       "zcode_notify_enabled", "zcode_reports_enabled",
                       "zcode_sticker_enabled", "zcode_watch_enabled",
                       "zcode_cron_enabled", "zcode_context_enabled",
+                      "zcode_ctx_memory", "zcode_ctx_sessions",
+                      "zcode_ctx_write", "zcode_ctx_auto_index",
                       "ui_allow_sandbox_cors",
                       "device_ctrl_actions", "device_ctrl_open_allow_exe"):
                 if k in cfg_in:
                     cleaned[k] = bool(cfg_in[k])
+            # 读 ZCode 项目上下文（PP-3b）：清单 / 每项目会话范围 / 默认项目 /
+            # 数据根 / 三个数值。范围值只认 null（全部）或会话 id 列表，其它
+            # 形状 400（模块侧对非法值的语义是「一个不放行」，页面不该发出来）
+            if "zcode_ctx_projects" in cfg_in:
+                pr = cfg_in["zcode_ctx_projects"]
+                if not isinstance(pr, list) or len(pr) > 50:
+                    return self._reply(400, {"ok": False, "error": "项目清单非法（应为路径列表，最多 50 个）"})
+                cleaned_pr = [str(x).strip()[:260] for x in pr if str(x).strip()]
+                # 第 1 轮修补 D：未识别来源的目录（list_projects 里对不上工作区
+                # 路径、workspace=None 的键）不可用——收到就忽略，并在响应里
+                # 说明（不静默）。list_projects 读不了时放行原值（模块侧另有
+                # 白名单校验，这里只是管理台侧的提示性过滤）。
+                if cleaned_pr:
+                    try:
+                        import qq_zcode_ctx as _ZC2
+                        _root2 = _ZC2.resolve_policy(C.load_app_config())["root"]
+                        _orphan = {p.get("key") for p in _ZC2.list_projects(_root2)
+                                   if not p.get("workspace")}
+                        _kept = [x for x in cleaned_pr if x not in _orphan]
+                        if len(_kept) != len(cleaned_pr):
+                            _zc_ctx_note = (
+                                "忽略了 %d 个「未识别来源」的项目（对不上已知工作区"
+                                "路径，不能按项目定位）：%s"
+                                % (len(cleaned_pr) - len(_kept),
+                                   "、".join(cleaned_pr[i] for i, x in
+                                             enumerate(cleaned_pr) if x in _orphan)[:200]))
+                        cleaned_pr = _kept
+                    except Exception:
+                        pass
+                cleaned["zcode_ctx_projects"] = cleaned_pr
+            if "zcode_ctx_session_scope" in cfg_in:
+                sc = cfg_in["zcode_ctx_session_scope"]
+                if not isinstance(sc, dict) or len(sc) > 50:
+                    return self._reply(400, {"ok": False, "error": "会话范围非法（应为项目键到 null 或列表的映射）"})
+                sc_out = {}
+                for pk, pv in sc.items():
+                    k_s = str(pk).strip()[:260]
+                    if not k_s:
+                        continue
+                    if pv is None:
+                        sc_out[k_s] = None
+                    elif isinstance(pv, list):
+                        sc_out[k_s] = [str(x).strip()[:80] for x in pv
+                                       if str(x).strip()][:500]
+                    else:
+                        return self._reply(400, {"ok": False, "error": "会话范围的值应为 null（全部）或会话 id 列表"})
+                cleaned["zcode_ctx_session_scope"] = sc_out
+            if "zcode_ctx_default_project" in cfg_in:
+                cleaned["zcode_ctx_default_project"] = \
+                    str(cfg_in["zcode_ctx_default_project"]).strip()[:260]
+            if "zcode_ctx_root" in cfg_in:
+                cleaned["zcode_ctx_root"] = str(cfg_in["zcode_ctx_root"]).strip()[:260]
+            for k, lo, hi, dft in (("zcode_ctx_read_budget", 200, 50000, 3400),
+                                   ("zcode_ctx_write_max", 100, 20000, 1500),
+                                   ("zcode_ctx_write_daily", 1, 500, 20)):
+                if k in cfg_in:
+                    try:
+                        cleaned[k] = max(lo, min(hi, int(cfg_in[k])))
+                    except (TypeError, ValueError):
+                        cleaned[k] = dft
             if "backup_dir" in cfg_in:
                 cleaned["backup_dir"] = str(cfg_in["backup_dir"]).strip()[:260]
             if "logs_dir" in cfg_in:
@@ -8820,6 +9009,8 @@ class UiHandler(BaseHTTPRequestHandler):
             pub.pop("update_token", None)
             pub["update_token_set"] = _secret_set(merged.get("update_token"))
             pub["api_proxy"] = _mask_url_cred(merged.get("api_proxy"))
+            if _zc_ctx_note:
+                pub["note"] = _zc_ctx_note   # 第 1 轮修补 D：忽略了未识别来源的键
             return self._reply(200, {"ok": True, **pub})
         if u.path == "/api/apikey":
             key = str(body.get("key", "")).strip()

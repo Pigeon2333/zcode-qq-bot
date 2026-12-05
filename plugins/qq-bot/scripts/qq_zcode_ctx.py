@@ -10,7 +10,7 @@
   zcode_ctx_projects        允许使用的项目键列表（规范化工作区绝对路径；空＝一个都不允许）
   zcode_ctx_session_scope   每项目会话范围：缺键/None＝全部；列表（可空）＝只有列表里的会话
   zcode_ctx_root            ZCode 数据根（…\\.zcode\\cli）；空＝%USERPROFILE%\\.zcode\\cli
-  zcode_ctx_read_budget     每次读调用最多返回的字符数（正整数，非法回默认 6000）
+  zcode_ctx_read_budget     每次读调用最多返回的字符数（正整数，非法回默认 3400）
   zcode_ctx_write_max       单条记忆正文最多字符数（默认 1500）
   zcode_ctx_write_daily     每天最多追加条数（默认 20）
 
@@ -52,6 +52,7 @@ __all__ = [
     "memory_read",
     "sessions_list",
     "sessions_read",
+    "admin_sessions_list",
     "memory_add",
 ]
 
@@ -67,7 +68,7 @@ CFG_READ_BUDGET = "zcode_ctx_read_budget"
 CFG_WRITE_MAX = "zcode_ctx_write_max"
 CFG_WRITE_DAILY = "zcode_ctx_write_daily"
 
-DEFAULT_READ_BUDGET = 6000
+DEFAULT_READ_BUDGET = 3400
 DEFAULT_WRITE_MAX = 1500
 DEFAULT_WRITE_DAILY = 20
 
@@ -415,7 +416,7 @@ def _fetch_dialogue(db_real, session_id):
             "FROM message m JOIN part p ON p.message_id = m.id "
             "WHERE m.session_id = ? "
             "ORDER BY m.sequence DESC, p.sequence DESC LIMIT ?",
-            (session_id, _MAX_JOIN_ROWS))
+            (session_id, _MAX_JOIN_ROWS + 1))
         rows = cur.fetchall()
     except sqlite3.Error:
         raise _DbUnavailable()
@@ -424,7 +425,11 @@ def _fetch_dialogue(db_real, session_id):
             conn.close()
         except Exception:
             pass
-    clipped = len(rows) >= _MAX_JOIN_ROWS   # 还有更早的分片没读进来
+    # 复核建议的精化：多取一行判断是否真的还有更早内容——恰好 _MAX_JOIN_ROWS
+    # 个分片的完整会话不再被多报为 truncated（行数超过上限才算）。
+    clipped = len(rows) > _MAX_JOIN_ROWS
+    if clipped:
+        rows = rows[:_MAX_JOIN_ROWS]   # 倒序取的：截掉最老的一行，保留最新
     rows.reverse()                          # 恢复时间正序后再聚合
     for mseq, mdata, _pseq, pdata in rows:
         key = (mseq,)
@@ -915,6 +920,33 @@ def sessions_read(cfg_getter, project, session_id, tail=30, query="",
             "messages": len(lines), "truncated": truncated}
 
 
+def admin_sessions_list(cfg_getter, project, log_fn=None):
+    """列该项目的顶层会话——**仅供管理台挑选会话范围用**（管理台端点
+    /api/zcode-ctx/sessions 专用；主人得先挑会话才能开「读会话历史」，
+    所以本函数不带 zcode_ctx_sessions 开关）。agent 与工具那条路永远不
+    import / 不调用它（模块里唯一一个不带开关的列会话入口）。
+    项目仍必须在允许清单里（zcode_ctx_projects），会话范围过滤不生效
+    （列出全部，才能在「全部/指定」之间改选）。返回形状与 sessions_list
+    相同：[{"id", "title", "time_created", "messages"}]（time_created 为
+    13 位毫秒原值）。库读不了返回 {"ok": False, "error": 可读错误}，不抛。"""
+    policy = _policy_of(cfg_getter)
+    key = _resolve_project(policy, project)
+    _check_root(policy["root"])
+    db = _db_real(policy["root"])
+    try:
+        rows = _top_sessions(db, key, dict(policy, scope={}))
+        counts = _count_messages(db, [r["id"] for r in rows])
+    except _DbUnavailable:
+        _log(log_fn, "deny admin_sessions_list: %s" % DB_ERR_TEXT)
+        return {"ok": False, "error": DB_ERR_TEXT}
+    out = [{"id": r["id"], "title": r["title"],
+            "time_created": r["time_created"],
+            "messages": counts.get(r["id"], 0)} for r in rows]
+    _log(log_fn, "admin_sessions_list ok slug=%s sessions=%d"
+         % (_slug_of(key), len(out)))
+    return out
+
+
 # ---------------------------------------------------------------- 写（只增不改）
 
 # 控制字符：正文保留 \n 与 \t，其余 C0 与 DEL 去掉
@@ -935,15 +967,35 @@ _SECRET_RES = (
     re.compile(r"(?<![A-Za-z0-9])(AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])"),
 )
 
+# 关键词命中后的值部允许空格分段（许可密钥/恢复码的常见排版，如
+# 「license key: XXXXX XXXXX XXXXX XXXXX XXXXX」）：**只对值部**去空白并接
+# 再比对长度，≥20 位字母数字算命中。不做全文并接——那会让任何 ≥20 个
+# 字母的英文句子整条被拒（PP-3a 终报的取舍，复核终报建议的收口）。
+_SECRET_KW = (r"(?i)(?<![A-Za-z0-9])(key|api_key|apikey|token|secret|"
+              r"password|passwd|pwd|密码|密钥|令牌|口令)")
+_SECRET_SPACED_VAL_RE = re.compile(
+    _SECRET_KW + r"\s*[=:：]\s*([A-Za-z0-9][A-Za-z0-9\s]{19,})")
+
+
+def _spaced_value_hit(text):
+    for m in _SECRET_SPACED_VAL_RE.finditer(text):
+        val = re.sub(r"[\s\-]", "", m.group(2))   # group(2)＝值部（group(1) 是关键词）
+        if len(val) >= 20:
+            return True
+    return False
+
 
 def _secret_like(text):
     for rx in _SECRET_RES:
         if rx.search(text):
             return True
+    # 值部空格并接（见 _SECRET_SPACED_VAL_RE 注释）：只吃关键词命中的值部，
+    # 不对全文做并接。已知的误伤面：关键词冒号后紧跟 ≥20 个字母的英文句子
+    # （如「password: they moved the deadline quickly」）——宁严勿松方向接受。
+    if _spaced_value_hit(text):
+        return True
     # 连字符分段的字母数字串：去掉分隔符后 ≥20 位也算
-    # （abcd-1234-abcd-1234-abcd-12）。空格分段不并——「去空格后比对长度」
-    # 会让任何 ≥20 字符的英文句子全部命中，写记忆功能等于不可用；取舍已在
-    # 终报里说明，如需覆盖空格分段形态由接线方另行裁决。
+    # （abcd-1234-abcd-1234-abcd-12）。
     for seg in re.findall(r"[A-Za-z0-9][A-Za-z0-9\-]{19,}", text):
         if len(seg.replace("-", "")) >= 20:
             return True

@@ -123,7 +123,10 @@ def make_result(ok, summary, evidence="", data=None):
 def register(spec):
     """登记一个工具。校验不过抛 ValueError（消息说明是哪一项）；同名重复
     登记也抛 ValueError；danger 级的 scope 必须是 owner（I3）。表里存的
-    是校验后的拷贝，调用方之后再改 spec 不影响表。"""
+    是校验后的拷贝，调用方之后再改 spec 不影响表。
+    可选项 confirm（PP-3b）：唯一合法值 "always"——write 级工具带它表示
+    **强制复述确认**：闸上一律先复述等主人确认，不看 tool_confirm_write；
+    续跑模式（主人已确认）照常执行。"""
     if not isinstance(spec, dict):
         raise ValueError("spec 必须是 dict")
     for key in ("name", "desc", "params", "risk", "scope", "returns", "run"):
@@ -154,6 +157,18 @@ def register(spec):
     verify = spec.get("verify")
     if verify is not None and not callable(verify):
         raise ValueError("verify 有值就必须可调用（工具：%s）" % name)
+    confirm = spec.get("confirm")
+    if confirm is not None and confirm != "always":
+        raise ValueError("confirm 只接受 \"always\"（工具：%s）" % name)
+    # PP-3b 第 1 轮修补（A）：feed_max——该工具结果 data["content"] 的单条回喂
+    # 上限（缺省仍是 _FEED_CONTENT_MAX 2000）。正整数，不得超过整条回喂共享
+    # 预算 _FEED_TOTAL_MAX。别的工具不带它，行为一字不变。
+    feed_max = spec.get("feed_max")
+    if feed_max is not None:
+        if isinstance(feed_max, bool) or not isinstance(feed_max, int) \
+                or not (200 <= feed_max <= _FEED_TOTAL_MAX):
+            raise ValueError("feed_max 要是 200–%d 的整数（工具：%s）"
+                             % (_FEED_TOTAL_MAX, name))
     params = spec["params"]
     if not isinstance(params, (list, tuple)):
         raise ValueError("params 要是列表（工具：%s）" % name)
@@ -197,6 +212,10 @@ def register(spec):
         stored["short"] = short
     if verify is not None:
         stored["verify"] = verify
+    if confirm is not None:
+        stored["confirm"] = confirm
+    if feed_max is not None:
+        stored["feed_max"] = feed_max
     _REG[name] = stored
     return _copy_spec(stored)
 
@@ -401,6 +420,23 @@ def gate(spec, ctx, opts):
     if risk in ("read", "soft"):
         return "run", ""
     if risk == "write":
+        # PP-3b 强制确认：带 confirm="always" 的 write 工具一律先复述等确认，
+        # 不看 confirm_write（群聊内容经机器人流进外部记忆是注入通道，必须
+        # 主人逐条点头）。resume_confirmed＝续跑（主人已确认），照常执行。
+        if spec.get("confirm") == "always" and not opts.get("resume_confirmed"):
+            return "confirm", "强制确认工具：先复述、等主人确认再执行"
+        # 第 2 轮修补 E4b：隔离期内（刚读过主人的项目内容）有外部影响的动作
+        # 都要先复述——不看 confirm_write；值可以是 bool 或返回 bool 的可调用
+        # （同轮「先读 zcode、后 write」时，轮到这条的闸现算，窗已开）。
+        # 续跑照旧：确认过的那一次执行，不二次要复述。danger 级不受影响。
+        fcw = opts.get("force_confirm_write")
+        if callable(fcw):
+            try:
+                fcw = fcw()
+            except Exception:
+                fcw = False
+        if fcw and not opts.get("resume_confirmed"):
+            return "confirm", "刚读过主人的项目内容：这期间有外部影响的动作都要先确认"
         if opts.get("confirm_write"):
             return "confirm", "write 级工具开了复述确认：先复述、等确认再执行"
         return "run", ""
@@ -489,18 +525,21 @@ def _content_indent(text):
     return "\n".join(("  " + ln) if ln else "" for ln in text.splitlines())
 
 
-def _content_block(content, room, head="\n\n内容：\n"):
+def _content_block(content, room, head="\n\n内容：\n", max_chars=None):
     """带 content 的条目的回喂段：head（缺省「\\n\\n内容：\\n」）＋缩进后的
     正文。正文先过 _sanitize（[TOOL] → [TOOL·]——网页和聊天记录都是不可信
-    内容），超过 _FEED_CONTENT_MAX 截断并在末尾注明；整段放不进 room（这条
-    剩下的预算）时再截到 room 内（同样注明）。room 连头和注明都放不下时
-    返回 None（调用方按放不下处理，整条让位给「其余略」）。"""
+    内容），超过上限截断并在末尾注明；上限由 max_chars 给（PP-3b 第 1 轮
+    修补 A：登记表 feed_max 字段），缺省仍是 _FEED_CONTENT_MAX——不带
+    feed_max 的工具与从前逐字节相同。整段放不进 room（这条剩下的预算）时
+    再截到 room 内（同样注明）。room 连头和注明都放不下时返回 None（调用方
+    按放不下处理，整条让位给「其余略」）。"""
+    cap = _FEED_CONTENT_MAX if not max_chars else int(max_chars)
     if room < len(head) + len(_CONTENT_NOTE):
         return None
     text = _sanitize(content if isinstance(content, str) else str(content))
     note = ""
-    if len(text) > _FEED_CONTENT_MAX:
-        text = text[:_FEED_CONTENT_MAX]
+    if len(text) > cap:
+        text = text[:cap]
         note = _CONTENT_NOTE
     block = head + _content_indent(text) + note
     if len(block) > room:
@@ -512,7 +551,8 @@ def _content_block(content, room, head="\n\n内容：\n"):
 def _feedback(entries, overflow_n):
     """拼回喂消息（role=user）：固定头、每条结果一行（带 data["content"]
     的条目在其摘要行下空一行接「内容：」＋缩进正文，正文截 2000 字、超出
-    注明；带完整说明（第 6 位，精简清单模式下没做成的调用才带）的条目在
+    注明（登记表带 feed_max 的工具用它自己的上限，PP-3b 第 1 轮修补 A）；
+    带完整说明（第 6 位，精简清单模式下没做成的调用才带）的条目在
     摘要行下先接「工具说明：」段、再接内容段，都不受摘要 500 字上限管）、
     本轮多出来的调用写一句、固定尾。整条超过 4000 字时裁剪：固定头尾和
     「其余略」那句不参与；条目先到先占预算，后面的整条放不下就换成
@@ -533,6 +573,7 @@ def _feedback(entries, overflow_n):
         line = _format_entry(*e[:4])
         content = e[4] if len(e) > 4 and e[4] else None
         doc = e[5] if len(e) > 5 and e[5] else None
+        feed_max = e[6] if len(e) > 6 and e[6] else None
         prefix = sum(len(l) + 1 for l in body)
         room_full = _FEED_TOTAL_MAX - tail_len - prefix - 1
         if content is None and doc is None:
@@ -550,7 +591,7 @@ def _feedback(entries, overflow_n):
             room_left -= len(doc_block)
         block = ""
         if content is not None:
-            block = _content_block(content, room_left)
+            block = _content_block(content, room_left, max_chars=feed_max)
             if block is None:
                 break
         body.append(line + doc_block + block)
@@ -639,7 +680,9 @@ def _run_round(call_list, by_name, ctx, opts, actions, resume_mode=False):
             continue
         gate_opts = opts
         if resume_mode and isinstance(opts, dict):
-            gate_opts = dict(opts, confirm_write=False)
+            # 续跑＝主人已确认：不再重复要复述（confirm_write 视为关），
+            # 强制确认（confirm="always"）也照常执行（resume_confirmed）。
+            gate_opts = dict(opts, confirm_write=False, resume_confirmed=True)
         decision, reason = gate(spec, ctx, gate_opts)
         if decision == "confirm":
             return entries, [], (spec, call, args, list(call_list[i + 1:]))
@@ -656,7 +699,8 @@ def _run_round(call_list, by_name, ctx, opts, actions, resume_mode=False):
                         "summary": result.get("summary", "")})
         entries.append((name, args, entry_ok,
                         result.get("summary", ""), content,
-                        full_doc(spec) if doc_on_fail and not entry_ok else None))
+                        full_doc(spec) if doc_on_fail and not entry_ok else None,
+                        spec.get("feed_max")))
     return entries, [], None
 
 

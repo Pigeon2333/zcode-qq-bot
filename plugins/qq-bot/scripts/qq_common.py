@@ -132,6 +132,20 @@ DEFAULT_CONFIG = {
     "zcode_watch_enabled": False,      # ZCode 进程监控（退出/重启时 QQ 提醒）
     "zcode_cron_enabled": False,       # 定时 ZCode 任务（定时 HH:MM zcode 任务）
     "zcode_context_enabled": False,    # 主动消息感知主人在 ZCode 的近期项目（默认关，隐私）
+    # 读 ZCode 项目上下文（PP-3b；受 zcode_bridge_enabled 总开关门控）。三个
+    # 能力各自独立开关、默认关（隐私）：读到的记忆与会话正文会发给模型服务商；
+    # 只有主人私聊能用；往记忆里追加的每一条都要主人复述确认。
+    "zcode_ctx_memory": False,         # 允许读项目记忆（找/读记忆；主人私聊自动带索引也由它管）
+    "zcode_ctx_sessions": False,       # 允许读会话历史（列/读会话，只在指定范围内）
+    "zcode_ctx_write": False,          # 允许往记忆里追加条目（每条都要主人确认，不可关）
+    "zcode_ctx_auto_index": True,      # 主人私聊自动带默认项目的记忆索引（memory 开且默认项目在允许范围才生效）
+    "zcode_ctx_projects": [],          # 允许使用的项目键（规范化工作区绝对路径；空＝一个都不允许）
+    "zcode_ctx_session_scope": {},     # 每项目会话范围：缺键/null＝全部会话；会话 id 列表＝只有列出的
+    "zcode_ctx_default_project": "",   # 默认项目键（须在允许清单里；自动带索引与工具省略 project 时用）
+    "zcode_ctx_root": "",              # ZCode 数据根（…\\.zcode\\cli；空＝~/.zcode/cli）
+    "zcode_ctx_read_budget": 3400,     # 每次读调用最多返回的字符数（工具读取实际上限见管理台说明）
+    "zcode_ctx_write_max": 1500,       # 单条记忆正文最多字符数
+    "zcode_ctx_write_daily": 20,       # 每天最多追加条数
     "ui_allow_sandbox_cors": True,     # 允许 ZCode 侧栏插件面板调用管理台接口（沙箱来源跨域，默认开；跨域仍只放行沙箱来源）
     "update_check": True,          # 启动时检查 GitHub Release 新版本（只查一次，不自动装）
     "update_repo": DEFAULT_UPDATE_REPO,  # 更新源仓库 owner/name（可改成自己的 fork/镜像）
