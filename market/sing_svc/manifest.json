@@ -1,6 +1,8 @@
 {
   "name": "sing_svc",
-  "version": "1.0.1",
+  "version": "1.0.2",
+  "permissions": ["hooks.message", "http.route", "message.send", "voice.read",
+                  "network", "files.write"],
   "title": "AI翻唱（歌声转换）",
   "category": "娱乐",
   "default_enabled": false,
