@@ -341,6 +341,124 @@ def check_args(spec, args):
 
 # ---- 解析 [TOOL] 行 ----
 
+# 2026-12-06：模型偶尔把调用参数写成多行——[TOOL] / [MCP] 行只写了 "{"，
+# 键值与收尾的 } 在后面几行。parse_calls 原本只认一行：那一行被判「参数不是
+# 合法 JSON」不执行，参数残片留在正文里（循环关着或非主人时直接当聊天发出；
+# 循环开着时这个调用永远不成功）。fold_multiline_calls 在解析之前把这种调用
+# 行与后面的续行并成一行：各行 strip 后用单个空格连接——JSON 字符串字面量
+# 里本来就不允许裸换行，所以这样做不改变合法 JSON 的值。
+# 两条上限，防止把整段回复吞进参数：一次调用最多并 _MULTILINE_MAX_LINES 行、
+# 并入后总长不超过 _MULTILINE_MAX_CHARS 字符（会超限的那一行不并入，就此停）。
+# 到上限仍未闭合的调用注定报「参数不是合法 JSON」：紧跟其后的续行只可能是它的
+# 尾巴，留在正文里就是残片——丢弃，最多丢 _MULTILINE_DROP_MAX 行。主链路上这段
+# 文本会被并入两遍（agent 的衔接点一遍、parse_calls 一遍），丢弃之后第二遍无从
+# 再并，并入结果是幂等的（独立审查 2026-12-06 指出两遍会把行数上限翻倍）。
+# 续行只认「去掉缩进后以 ASCII 双引号（键或值）、] 或 } 开头」的行
+# （_JSON_CONT_RE）：JSON 的键、值、数组收尾与对象收尾都长这样；中文正文、
+# 空行都不是合法 JSON 里能裸出现的形态——碰到就停，那一行及之后原样保留。
+_MULTILINE_MAX_LINES = 40     # 一次调用最多并进多少行（防止把整段回复吞进参数）
+_MULTILINE_MAX_CHARS = 4000   # 并进之后的字符上限
+_MULTILINE_DROP_MAX = 400     # 到上限仍未闭合时，紧跟的续行最多丢弃多少行
+_JSON_CONT_RE = re.compile(r'^\s*(?=["\]}])')
+# 调用行：大小写都认（小写的 [tool] 行并入之后 parse_calls 不当调用，
+# 交给 parse_reply 的动作行兜底整行剥）
+_CALL_HEAD_RE = re.compile(r'^\s*\[(?:TOOL|MCP)\]\s*[A-Za-z0-9_.\-]+\s*(\{.*)$',
+                           re.I)
+
+
+def _brace_depth(s):
+    """花括号深度：从第一个 { 起数，跳过 ASCII 双引号字符串字面量（含反斜杠
+    转义；字符串里的 { } 不算结构）。深度回到 0 就返回 0；到结尾仍未闭合
+    返回剩余深度（>0）；没有 { 返回 0。"""
+    start = s.find("{")
+    if start < 0:
+        return 0
+    depth = 0
+    in_str = False
+    esc = False
+    for ch in s[start:]:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth <= 0:
+                return 0
+    return depth
+
+
+def fold_multiline_calls(text):
+    """把「[TOOL] 名字 {" 或「[MCP] a.b {" 这种花括号还没闭合的调用行，与
+    后面的续行并成一行（各行 strip 后用单个空格连接；JSON 字符串里本来就不
+    允许裸换行，所以这样做不改变合法 JSON 的值）。规则：
+      - 只并入「续行」（去缩进后以 " 、] 或 } 开头的行）；遇到中文正文那样
+        的行就停，那一行及之后原样保留；
+      - 深度回到 0 就停；行数达到 _MULTILINE_MAX_LINES 或并入后长度超过
+        _MULTILINE_MAX_CHARS 就停（超长时那一行不并入）；到上限仍未闭合时，
+        紧跟其后的续行丢弃（最多 _MULTILINE_DROP_MAX 行）——它们只可能是一条
+        写坏了的调用的尾巴；
+      - 行尾的 \\r 在匹配与拼接时 rstrip 掉；没有发生任何并入时逐字返回
+        入参（零变化）。入参不是 str 时照 parse_calls 的做法处理
+        （None → ""，其它 str()）。"""
+    if not isinstance(text, str):
+        text = "" if text is None else str(text)
+    lines = text.split("\n")
+    out = []
+    changed = False
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        m = _CALL_HEAD_RE.match(line.rstrip("\r"))
+        if m is None or _brace_depth(m.group(1)) <= 0:
+            out.append(line)
+            i += 1
+            continue
+        # 调用行花括号没闭合：往后并续行（只认 _JSON_CONT_RE 的三种开头；
+        # 行数或字数到上限就停，超长的那一行不并入）
+        changed = True
+        joined = line.rstrip("\r").strip()
+        folded = 0
+        capped = False
+        i += 1
+        while i < n:
+            if folded >= _MULTILINE_MAX_LINES:
+                capped = _JSON_CONT_RE.match(lines[i].rstrip("\r")) is not None
+                break
+            nxt = lines[i].rstrip("\r")
+            if not _JSON_CONT_RE.match(nxt):
+                break
+            piece = nxt.strip()
+            if len(joined) + 1 + len(piece) > _MULTILINE_MAX_CHARS:
+                capped = True
+                break
+            joined = joined + " " + piece
+            folded += 1
+            i += 1
+            if _brace_depth(joined) <= 0:
+                break
+        if capped:
+            # 到上限仍未闭合：紧跟的续行只可能是这条写坏了的调用的尾巴
+            dropped = 0
+            while i < n and dropped < _MULTILINE_DROP_MAX \
+                    and _JSON_CONT_RE.match(lines[i].rstrip("\r")):
+                i += 1
+                dropped += 1
+        out.append(joined)
+    if not changed:
+        return text
+    return "\n".join(out)
+
+
 def _parse_one(line):
     """解析一行 [TOOL] 调用：[TOOL] 名字 {json}。json 可省略＝空参数；
     名字后面不是合法 JSON 对象时 args=None、error 写明原因。"""
@@ -371,6 +489,8 @@ def parse_calls(text):
       calls 每项 {tool, args, raw, error}（见 _parse_one）；
       rest ＝ 去掉工具行之后的文本（其余行原样保留）。
     只认「行首（去空白后）是 [TOOL]」的行——行中间提到 [TOOL] 不算调用。"""
+    # 2026-12-06：参数写成多行的调用先并回一行再解析（见 fold_multiline_calls）
+    text = fold_multiline_calls(text)
     if not isinstance(text, str):
         text = "" if text is None else str(text)
     calls = []

@@ -9252,7 +9252,14 @@ def _tool_junction(daemon, msg, messages, reply):
     第二遍。
     首轮已经进过循环的消息（msg["_tool_loop_ran"]，见下）之后再进这里——
     复读 / 连贯性重试的输出——带工具行只剥不执行：重试提示只说「换个说法」，
-    没告诉模型工具已经做过，再执行一遍就是重复动作（发群会发两次）。"""
+    没告诉模型工具已经做过，再执行一遍就是重复动作（发群会发两次）。
+    2026-12-06：进来的 reply 先过 qq_tools.fold_multiline_calls，把参数写成
+    多行的调用并回一行再往下走——后面的 [MCP] / [GADMIN] 改写、只剥不执行
+    与 parse_reply 都只认单行，不并的话参数残片会留在正文里。续跑与重试
+    存下的 first_reply / 原始回复取的都是并过之后的文本。"""
+    # 2026-12-06：参数写成多行的调用先并成一行——后面的 [MCP] 改写、只剥不执行、parse_reply
+    # 都只认单行；不并的话参数残片会留在正文里
+    reply = qq_tools.fold_multiline_calls(reply)
     owner = is_owner(msg)
     if msg.get("_tool_loop_ran"):
         try:

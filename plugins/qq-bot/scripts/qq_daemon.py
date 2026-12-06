@@ -2990,8 +2990,17 @@ class Daemon:
         不改行为：剥什么、剥多少、剥的顺序与从前完全一致）。
         2026-12-05 起最前面多四步（标签行＋裸调用行两行剥、动作行整行剥、
         [CMD] 整行剥、行中调用片段整段剥，见 _ACT_NEXT_RE 上方说明）——只对
-        [TOOL] / [MCP] / [CMD] 生效，其余标记的处理与顺序不变。"""
+        [TOOL] / [MCP] / [CMD] 生效，其余标记的处理与顺序不变。
+        2026-12-06 起最前面先把「参数写成多行」的工具调用并成一行（与 agent 侧
+        同一份规则，qq_tools.fold_multiline_calls）：不经过 agent 衔接点的旁路
+        发送（追聊 / 主动消息 / 日报 / 插件直发）里，头行会被下面的规则整行剥，
+        后面的参数残片却会原样发出。并入失败不影响发送（照旧只按单行规则剥）。"""
         t0 = str(text or "")
+        try:
+            import qq_tools as _qt
+            t0 = _qt.fold_multiline_calls(t0)
+        except Exception:
+            pass
         tb = t0
         t = cls._ACT_NEXT_RE.sub("", t0)
         if t != tb:
