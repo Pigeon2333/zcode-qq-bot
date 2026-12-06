@@ -254,7 +254,7 @@ def _notify_already_running(woke):
 
 
 def _run_service(args):
-    """frozen（exe）模式的服务自举：qq_app.exe --service <daemon|agent|ui> …
+    """frozen（exe）模式的服务自举：qq_app.exe --service <daemon|agent|ui|worker|plugins> …
     打包后各组件进程由本 exe 分身承载，参数与脚本模式一一对应。"""
     if len(args) < 2 or args[0] != "--service":
         return False
@@ -276,6 +276,10 @@ def _run_service(args):
         import qq_task_worker as wk
         sys.argv = [sys.argv[0]] + rest
         wk.main()
+    elif which == "plugins":
+        import qq_plugin_host as ph
+        sys.argv = [sys.argv[0]] + rest
+        ph.main()
     else:
         print("unknown service: %s" % which, flush=True)
     return True
