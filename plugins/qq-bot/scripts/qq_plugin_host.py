@@ -57,6 +57,13 @@ class SandboxRemoteError(Exception):
         self.msg = msg
 
 
+class SandboxDenied(SandboxRemoteError, PermissionError):
+    """权限没声明（e.t == "denied"）。同时是 PermissionError：沙箱里的
+    插件 import 不到任何异常类名，只能靠内建异常类来接——插件写
+    `except PermissionError` 在同进程（qq_plugins.PluginPermissionError
+    就是 PermissionError 的子类）与沙箱里都接得住。"""
+
+
 class _Noent(Exception):
     """内部：请求的方法 / 插件不存在（应答 e.t=noent）。"""
 
@@ -238,9 +245,12 @@ class RemotePluginAPI:
     一致。不提供 _host 属性——插件拿不到宿主对象（访问即 AttributeError）。
     """
 
-    def __init__(self, worker, name):
+    sandboxed = True     # 插件用 getattr(api, "sandboxed", False) 判断自己在不在沙箱里
+
+    def __init__(self, worker, name, pp=None):
         self._worker = worker
         self.name = name
+        self._pp = pp     # 清单 permissions 解析结果（{"declared","enforced",…}）
         self._windows = {}
 
     def _rpc(self, method, **args):
@@ -248,17 +258,30 @@ class RemotePluginAPI:
         SandboxRemoteError（.etype/.msg）。"""
         return self._worker.reverse_call(method, self.name, args)
 
+    def _guard(self, method):
+        """注册类方法的本地权限检查（注册在宿主进程完成、不经过 agent，
+        所以沙箱里注册钩子的权限检查放在这里）。宿主查 REGISTER_PERMS 表，
+        判定函数与 agent 侧共用（proto.perm_allowed）。"""
+        if not proto.perm_allowed(self._pp, proto.REGISTER_PERMS.get(method)):
+            raise SandboxDenied(
+                "denied", "插件 %s 未声明权限 %s（manifest permissions），"
+                          "禁止调用 api.%s()" % (self.name,
+                                                 proto.REGISTER_PERMS.get(method),
+                                                 method))
+
     # ---- 注册类（本地登记） ----
 
     def on_tick(self, fn):
         """注册 tick 回调：fn(daemon) 每轮定时器调（daemon 是白名单代理）。
         窗口制节拍请用 every(minutes, fn) 自行限频。"""
+        self._guard("on_tick")
         self._worker.hooks.setdefault(self.name, {})["tick"] = fn
 
     def every(self, minutes, fn):
         """窗口节流的 tick：minutes 分钟最多跑一次。用法
         api.on_tick(api.every(180, my_round))。宿主重新加载后首拍立即执行，
         之后按窗口（语义同 qq_plugins.PluginAPI.every）。"""
+        self._guard("every")
         state = {"last": 0.0}
 
         def _wrapped(daemon):
@@ -275,21 +298,25 @@ class RemotePluginAPI:
     def inject_context(self, fn):
         """注册上下文注入：fn(ct, cid, sender_id=None, sender_name=None) -> str
         （旧式 fn(ct, cid) 两参签名也兼容）。返回空串＝本次不注入。"""
+        self._guard("inject_context")
         self._worker.hooks.setdefault(self.name, {})["inject"] = fn
 
     def on_message(self, fn):
         """注册消息观察器：fn(msg) 收到即将处理的消息 dict。只读观察——
         不要在里面对该消息发回复；耗时拉取自行开线程。"""
+        self._guard("on_message")
         self._worker.hooks.setdefault(self.name, {})["on_message"] = fn
 
     def on_observe(self, fn):
         """注册全量观察器：fn(msg) 收到每一条群/私聊消息（含未触发的）。
         msg 为精简 dict。只读，禁止回复。"""
+        self._guard("on_observe")
         self._worker.hooks.setdefault(self.name, {})["observe"] = fn
 
     def route(self, method, fn):
         """注册自定义端点：agent 侧 /admin/plugin-call 会把
         {name, method, args} 转发到这里（JSON in/out）。"""
+        self._guard("route")
         self._worker.routes.setdefault(self.name, {})[str(method)[:40]] = fn
 
     # ---- 动作类（反向请求；签名＝qq_plugins.PluginAPI 同名方法） ----
@@ -365,6 +392,10 @@ class RemotePluginAPI:
         """联网搜索（21.2 新增；需要权限 network）。"""
         return self._rpc("search_web", query=query)
 
+    def enabled_groups(self):
+        """机器人启用的群号列表（str）；需要权限 history.read。"""
+        return self._rpc("enabled_groups")
+
 
 # ---------------- 宿主进程主体 ----------------
 
@@ -418,6 +449,10 @@ class PluginWorker:
         if out is not None and out[0] == "ok":
             return out[1]
         if out is not None:
+            if out[1] == "denied":
+                # 权限没声明：抛 SandboxDenied（同时是 PermissionError），
+                # 插件写 except PermissionError 在两种模式下都接得住
+                raise SandboxDenied(out[1], out[2])
             raise SandboxRemoteError(out[1], out[2])
         raise SandboxRemoteError("down", "agent 应答丢失：%s" % method)
 
@@ -506,7 +541,8 @@ class PluginWorker:
                     "loaded": list(self._order)}
         if m == "load":
             return self._load_plugins(a.get("names") or [],
-                                      a.get("builtin_dir"), a.get("user_dir"))
+                                      a.get("builtin_dir"), a.get("user_dir"),
+                                      a.get("perms"))
         if m == "tick":
             return self._run_ticks(a.get("only"))
         if m == "inject":
@@ -535,11 +571,15 @@ class PluginWorker:
 
     # ---- 插件加载（自己实现，不走 qq_plugins） ----
 
-    def _load_plugins(self, names, builtin_dir, user_dir):
+    def _load_plugins(self, names, builtin_dir, user_dir, perms=None):
         """load 请求：先清空全部钩子与路由表，再按 names 顺序加载；每个
         名字先找 user_dir/<name>/ 再找 builtin_dir/<name>/（user 优先）。
-        没有 plugin.py 的算加载成功（纯声明型）；单个异常（含护栏的
-        ImportError）只记这一个插件失败并发 load_fail 通知。"""
+        perms＝插件名 → permissions 解析结果（注册类方法的权限检查按它查，
+        proto.REGISTER_PERMS）。没有 plugin.py 的算加载成功（纯声明型）；
+        单个异常（含护栏的 ImportError、注册期权限拒绝）只记这一个插件
+        失败并发 load_fail 通知。结果里每个加载成功的插件带 hooks / routes
+        两项（它登记的钩子种类与 route 方法名；agent 侧据此回答
+        「某插件有没有某钩子 / 某路由」）。"""
         self.apis = {}
         self.modules = {}
         self.hooks = {}
@@ -547,16 +587,19 @@ class PluginWorker:
         self._order = []
         results = {}
         for name in names:
-            ok, err = self._load_one(name, builtin_dir, user_dir)
-            results[str(name)] = {"ok": ok, "error": err}
+            ok, err, hooks, rts = self._load_one(
+                name, builtin_dir, user_dir,
+                (perms or {}).get(name))
+            results[str(name)] = {"ok": ok, "error": err,
+                                  "hooks": hooks, "routes": rts}
         observers = sum(1 for h in self.hooks.values() if h.get("observe"))
         return {"results": results, "observers": observers}
 
-    def _load_one(self, name, builtin_dir, user_dir):
+    def _load_one(self, name, builtin_dir, user_dir, pp=None):
         if not isinstance(name, str) or not _SAFE_NAME.fullmatch(name):
             msg = "插件名不合法：%r（须匹配 [a-z0-9_]{2,32}）" % (name,)
             self._ntf_log("host", "PLUGIN_LOAD_FAIL %s" % msg)
-            return False, msg
+            return False, msg, [], []
         pdir = None
         for base in (user_dir, builtin_dir):        # user 优先
             if base and os.path.isdir(os.path.join(str(base), name)):
@@ -566,13 +609,13 @@ class PluginWorker:
             msg = "找不到插件目录 %s（user=%s builtin=%s）" % (
                 name, user_dir, builtin_dir)
             self._ntf("load_fail", {"p": name, "msg": msg})
-            return False, msg
-        api = RemotePluginAPI(self, name)
+            return False, msg, [], []
+        api = RemotePluginAPI(self, name, pp)
         pyp = os.path.join(pdir, "plugin.py")
         if not os.path.isfile(pyp):
             self.apis[name] = api               # 纯声明型：登记即可
             self._order.append(name)
-            return True, None
+            return True, None, [], []
         mod_name = "qqplugin_%s" % name
         try:
             spec = importlib.util.spec_from_file_location(mod_name, pyp)
@@ -585,7 +628,10 @@ class PluginWorker:
             self.modules[name] = mod
             self.apis[name] = api
             self._order.append(name)
-            return True, None
+            h = self.hooks.get(name, {})
+            hooks = [k for k in ("tick", "inject", "on_message", "observe")
+                     if h.get(k)]
+            return True, None, hooks, list(self.routes.get(name, {}))
         except Exception as e:
             err = "%s: %s" % (type(e).__name__, e)
             # 半注册状态的钩子一并清掉，别留下半死的插件
@@ -595,7 +641,7 @@ class PluginWorker:
             self.routes.pop(name, None)
             sys.modules.pop(mod_name, None)
             self._ntf("load_fail", {"p": name, "msg": err})
-            return False, err
+            return False, err, [], []
 
     # ---- 各方法的执行体 ----
 

@@ -175,9 +175,14 @@ if not hasattr(P, "PERM_TABLE") or not hasattr(P, "PluginPermissionError") \
     sys.exit(1)
 
 # ============================================================ 1 词表自洽
-pub = [n for n in dir(P.PluginAPI) if not n.startswith("_")]
+# （WP-16 D2 起 PluginAPI 带类属性 sandboxed 标记——它是标记不是方法，
+#   词表本就只管方法，这里只数可调用成员；owner_qq 是隐含允许的新方法，
+#   记在 _EXTRA_METHOD_PERM 里值为 None，同样算有归属）
+pub = [n for n in dir(P.PluginAPI) if not n.startswith("_")
+       and callable(getattr(P.PluginAPI, n, None))]
 uncovered = [m for m in pub
-             if m not in P._METHOD_PERM and m not in P.IMPLIED_METHODS]
+             if m not in P._METHOD_PERM and m not in P.IMPLIED_METHODS
+             and m not in P._EXTRA_METHOD_PERM]
 chk("1a 词表覆盖全部公开方法（隐含之外的都有归属）", not uncovered, uncovered)
 seen = {}
 dup = []
@@ -530,6 +535,13 @@ for name, (enf, adv) in EXPECT.items():
     allowed = set(P.IMPLIED_METHODS)
     for pid in list(ppb["enforced"]) + list(ppb["advisory"]):
         allowed |= set(P.PERM_TABLE[pid]["methods"])
+    # WP-16 D2：六个新方法不进 PERM_TABLE[pid]["methods"]，按 _EXTRA_METHOD_PERM
+    # 反查（声明了 model.call 的插件引用 api.call_model 也算在声明内；
+    # owner_qq 是 None＝隐含允许，恒在允许集合里）
+    declared = set(ppb["enforced"]) | set(ppb["advisory"])
+    for _m, _pid in P._EXTRA_METHOD_PERM.items():
+        if _pid is None or _pid in declared:
+            allowed.add(_m)
     over = used - allowed
     chk("7b %s plugin.py 引用的方法都在声明的∪隐含允许里" % name, not over,
         sorted(over))

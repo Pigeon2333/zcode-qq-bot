@@ -147,6 +147,7 @@ DEFAULT_CONFIG = {
     "zcode_ctx_write_max": 1500,       # 单条记忆正文最多字符数
     "zcode_ctx_write_daily": 20,       # 每天最多追加条数
     "ui_allow_sandbox_cors": True,     # 允许 ZCode 侧栏插件面板调用管理台接口（沙箱来源跨域，默认开；跨域仍只放行沙箱来源）
+    "plugin_sandbox_enabled": True,  # 插件进程隔离总开关（WP-16）：开＝清单标了 "sandbox": true 的插件在独立宿主进程里跑；关＝全部同进程（回退用）；缺键＝开
     "update_check": True,          # 启动时检查 GitHub Release 新版本（只查一次，不自动装）
     "update_repo": DEFAULT_UPDATE_REPO,  # 更新源仓库 owner/name（可改成自己的 fork/镜像）
     "update_token": "",            # 私有仓库读取 Release 用的 GitHub Token（留空=公开仓库匿名读）

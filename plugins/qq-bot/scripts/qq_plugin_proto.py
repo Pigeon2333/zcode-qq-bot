@@ -29,9 +29,10 @@ ERR_TYPES = ("timeout", "denied", "noent", "remote", "down", "proto")
 # ---- 共用的三张表（D2 接线用，本单先定义好） ----
 
 # 动作类方法 → 受强制权限 ID（None＝隐含允许）。键覆盖 PluginAPI 的全部
-# 动作类方法＋21.2 新增的五个（owner_qq/call_model/history/group_names/
-# search_web）。注册类方法（on_tick/every/inject_context/on_message/
-# on_observe/route）不在此表——它们留在宿主进程本地登记，不产生反向请求。
+# 动作类方法＋21.2 新增的六个（owner_qq/call_model/history/group_names/
+# search_web/enabled_groups）。注册类方法（on_tick/every/inject_context/
+# on_message/on_observe/route）不在此表——它们留在宿主进程本地登记，
+# 不产生反向请求（受强制权限在 REGISTER_PERMS）。
 API_PERMS = {
     "send":             "message.send",
     "send_image":       "message.send",
@@ -49,7 +50,39 @@ API_PERMS = {
     "history":          "history.read",
     "group_names":      "history.read",
     "search_web":       "network",
+    "enabled_groups":   "history.read",
 }
+
+# 注册类方法 → 受强制权限 ID。注册在宿主进程本地完成、不经过 agent，
+# 所以沙箱里注册钩子的权限检查放在宿主加载时做（qq_plugin_host 按
+# 本表查 perm_allowed；同进程模式由 qq_plugins.PluginAPI._guard 查
+# 自己的 _METHOD_PERM，两边按同一份清单对齐）。
+REGISTER_PERMS = {
+    "on_tick":         "hooks.tick",
+    "every":           "hooks.tick",
+    "inject_context":  "context.inject",
+    "on_message":      "hooks.message",
+    "on_observe":      "hooks.message",
+    "route":           "http.route",
+}
+
+
+def perm_allowed(pp, pid):
+    """统一放行判定（两个进程共用）：pid 为 None → True（隐含允许）；
+    pp 不是 dict 或没声明 permissions → False；否则 → pid 在声明集合里。
+    「声明集合」＝enforced ∪ advisory：model.call / history.read / network
+    在 PERM_TABLE 里是仅告知（parse_permissions 之后落 advisory），沙箱经
+    反向执行器强制它们时按「声明了就用得了」判——enforced 与 advisory
+    两集合不相交（一个 ID 只落一边），其余方法的行为不受影响。
+    注意：沙箱规则是「标了 sandbox 的插件必须声明 permissions，没声明＝
+    什么都没声明（连注册钩子都不行）」，同进程的旧规则是「没声明全放行」
+    ——两种模式在这一点上故意不同（设计 21.5 第 1 条）。"""
+    if pid is None:
+        return True
+    if not isinstance(pp, dict) or not pp.get("declared"):
+        return False
+    return pid in (pp.get("enforced") or ()) or \
+        pid in (pp.get("advisory") or ())
 
 # daemon 代理（宿主里 tick 回调收到的参数）的方法白名单 → 权限 ID。
 # 白名单之外的方法一律 AttributeError，插件拿不到全量 daemon。

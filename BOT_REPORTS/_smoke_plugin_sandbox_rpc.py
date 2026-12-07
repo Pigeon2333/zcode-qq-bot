@@ -21,6 +21,12 @@
         超深嵌套（S4/X6）、小池三路并发（S5/X7）、load 等待拉起中的
         线程（S6/X8）、宿主侧对称检查（S3b/X9，追加项）、往 stdin 的写不在
   调用线程阻塞（S3c/X10，追加项）。
+  Y 组  状态机第三版（二轮复审必须修-1/2/3 与 D2 审查应-1 的回归用例）：
+        自动重启的拉起窗口里调 load() 不互杀（Y-restart）、孤儿后代握着
+        协议管道时新会话照常可用且 state()/stop() 不卡（Y-orphan）、
+        stop() 与崩满落进重启窗口时拉起被放弃（Y-window）、强杀带走整棵
+        进程树且不依赖 taskkill（Y-tree）、杀进程不占调用线程与状态锁
+        （Y-async）、反向错误应答的超长兜底（Y-reserr）。
 
 隔离（照 _smoke_plugin_perms.py 的做法）：QQBOT_DATA_DIR 指一次性临时目录；
 不联网；测试插件全部现写在临时目录；不读生产数据目录与 ~/.zcode；
@@ -80,6 +86,7 @@ def chk(name, cond, extra=""):
 LOG = []            # 沙箱日志（log_fn 捕获）
 SBX = []            # 本冒烟创建的全部 PluginSandbox（finally 统一 stop）
 EXTRA_PROCS = []    # 直接 Popen 的子进程（W 组、R 组）
+ORPHANS = []        # Y 组造出的孤儿孙进程（finally 统一补刀）
 
 # H 组用的时间常量（秒）：把退避/超时缩短到测试可等待的量级
 H_TIMING = {"START_TIMEOUT": 8, "PING_TIMEOUT": 3, "LOAD_TIMEOUT": 8,
@@ -94,9 +101,10 @@ def mk_sandbox(mode, arg2=None, **kw):
     cmd = [sys.executable, str(FAKE_HOST), mode]
     if arg2 is not None:
         cmd.append(str(arg2))
+    timing_extra = kw.pop("timing_extra", None)     # 在 H_TIMING 之上覆盖几项
     sb = SB.PluginSandbox(log_fn=LOG.append,
                           stderr_path=str(TMP / ("p16f_host_%s_stderr.log" % mode)),
-                          timing=dict(H_TIMING),
+                          timing=dict(H_TIMING, **(timing_extra or {})),
                           cmd=cmd, **kw)
     SBX.append(sb)
     return sb
@@ -114,11 +122,11 @@ def wait_state(sb, want, timeout=15):
 
 
 def kill_tree(pid):
+    """结束一个进程及其后代：用被测模块自己的实现（不走 taskkill——它依赖
+    WMI，在这台机器上会整段失灵，测试里直接调它会让用例随环境变红）。"""
     try:
-        subprocess.run(["taskkill", "/PID", str(int(pid)), "/T", "/F"],
-                       capture_output=True, timeout=10,
-                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except (OSError, subprocess.SubprocessError):
+        SB.kill_tree(int(pid))
+    except Exception:
         pass
 
 
@@ -130,6 +138,47 @@ def wait_until(fn, timeout=5.0, interval=0.05):
         time.sleep(interval)
         r = fn()
     return r
+
+
+def _retired_dead(sb, timeout=15.0):
+    """stop() / 崩溃之后等后台的杀进程做完（taskkill 实测 2–5 秒），再核对：
+    当前没有挂着的进程、交给后台结束的进程也都已退出。"""
+    def dead():
+        return all(p.poll() is not None for p in getattr(sb, "_retired", []))
+    wait_until(dead, timeout, interval=0.1)
+    proc = getattr(sb, "_proc", None)
+    return dead() and (proc is None or proc.poll() is not None)
+
+
+def _alive(pid):
+    """pid 对应的进程是否还在运行（OpenProcess＋GetExitCodeProcess；不走
+    tasklist——它和 taskkill 一样依赖 WMI）。只用于不是本进程起的那些进程
+    （孤儿孙进程、宿主的后代），它们拿不到 Popen 对象。"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.GetExitCodeProcess.restype = wintypes.BOOL
+        k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE,
+                                           ctypes.POINTER(wintypes.DWORD)]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        h = k32.OpenProcess(0x1000, False, int(pid))
+        if not h:
+            return False
+        try:
+            code = wintypes.DWORD()
+            if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                return False
+            return code.value == 259            # STILL_ACTIVE
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        return False
+
+
+def _thread_alive(name):
+    return any(t.name == name for t in threading.enumerate())
 
 
 # ---------------- 假宿主脚本（H 组用；写进临时目录） ----------------
@@ -267,6 +316,102 @@ def main():
         elif MODE == "slowping":
             if m == "ping":
                 time.sleep(2.5)     # 故意慢：让别的线程看见 _launching 窗口
+            reply(obj, {"pid": os.getpid(), "ready": True})
+        elif MODE == "slowping_die":
+            # Y-restart 用：ping 慢（自动重启的拉起有 2.5 秒窗口）、收到 die 自退
+            if m == "ping":
+                time.sleep(2.5)
+            elif m == "die":
+                sys.stdout.buffer.flush()
+                os._exit(3)
+            reply(obj, {"pid": os.getpid(), "ready": True})
+        elif MODE == "revany":
+            # Y-reserr 用：按参数发任意一个反向请求（方法名由测试给），把
+            # agent 的应答带回来。应答一直不来，这里的 readline 就一直等
+            if m == "rev":
+                a = obj.get("a") or {}
+                send({"k": "req", "id": 7000 + OBJN[0], "m": a.get("method"),
+                      "p": "plugx", "a": {}})
+                OBJN[0] += 1
+                res = readline()
+                e = res.get("e") or {}
+                em = str(e.get("m") or "")
+                reply(obj, {"ok_flag": res.get("ok"), "et": e.get("t"),
+                            "elen": len(em), "em": em[:60],
+                            "r": res.get("r")})
+                continue
+            reply(obj, {"pid": os.getpid(), "ready": True})
+        elif MODE == "orphan":
+            # Y-orphan 用（二轮复审必须修-2 的构造）：宿主 → 中间进程（立刻
+            # 退出）→ 孙进程（孤儿，继承协议管道两端，长命）。之后 hog 请求
+            # 让宿主答完就不再读 stdin（假死）
+            if m == "arm":
+                import subprocess
+                here = os.path.dirname(os.path.abspath(__file__))
+                pidf = os.path.join(here, "p16f_grandpid.txt")
+                grand = os.path.join(here, "p16f_grand.py")
+                mid = os.path.join(here, "p16f_mid.py")
+                with open(grand, "w") as f:
+                    f.write("import os, sys, time\\n"
+                            "open(sys.argv[1], 'w').write(str(os.getpid()))\\n"
+                            "time.sleep(600)\\n")
+                with open(mid, "w") as f:
+                    f.write("import subprocess, sys\\n"
+                            "subprocess.Popen([sys.executable, sys.argv[2],"
+                            " sys.argv[1]], close_fds=False)\\n")
+                mm = subprocess.Popen([sys.executable, mid, pidf, grand],
+                                      close_fds=False)
+                rc = mm.wait(15)
+                txt = ""
+                for _ in range(100):
+                    try:
+                        with open(pidf) as f:
+                            txt = f.read().strip()
+                    except OSError:
+                        txt = ""
+                    if txt:
+                        break
+                    time.sleep(0.05)
+                reply(obj, {"grandchild_pid": int(txt) if txt else -1,
+                            "mid_rc": rc})
+                continue
+            if m == "hog":
+                reply(obj, {"hog": True})
+                time.sleep(120)
+                os._exit(0)
+            reply(obj, {"pid": os.getpid(), "ready": True})
+        elif MODE == "tree":
+            # Y-tree 用：按请求起「子进程 → 孙进程」长命链（都活着），回各自的进程号
+            if m == "spawn_chain":
+                import subprocess
+                here = os.path.dirname(os.path.abspath(__file__))
+                chain = os.path.join(here, "p16f_chain.py")
+                tag = os.path.join(here, "p16f_chainpid")
+                with open(chain, "w") as f:
+                    f.write("import os, subprocess, sys, time\\n"
+                            "me, nxt = sys.argv[1], sys.argv[2]\\n"
+                            "if nxt != '-':\\n"
+                            "    subprocess.Popen([sys.executable, __file__,"
+                            " me + '.kid', '-'], close_fds=False)\\n"
+                            "open(me, 'w').write(str(os.getpid()))\\n"
+                            "time.sleep(120)\\n")
+                subprocess.Popen([sys.executable, chain, tag, "x"],
+                                 close_fds=False)
+                pids = [-1, -1]
+                for _ in range(100):
+                    for i, path in enumerate((tag, tag + ".kid")):
+                        if pids[i] > 0:
+                            continue
+                        try:
+                            with open(path) as f:
+                                pids[i] = int(f.read().strip() or -1)
+                        except (OSError, ValueError):
+                            pass
+                    if all(p > 0 for p in pids):
+                        break
+                    time.sleep(0.05)
+                reply(obj, {"child": pids[0], "grand": pids[1]})
+                continue
             reply(obj, {"pid": os.getpid(), "ready": True})
         elif MODE == "hung":
             # S3c 用：答完 ping 之后不再读 stdin（主线程睡死）——管道缓冲
@@ -433,6 +578,16 @@ def setup_files():
                                              newline="\n")
 
 
+# D2 起宿主在加载时按 REGISTER_PERMS 查注册类权限：登记钩子的插件必须在
+# load 的 perms 里声明（与清单 permissions 同一语义；action 类反向请求的
+# 权限由测试自登记的 handler 承接，不在此查）。
+PERMS_NORMAL = {"declared": True,
+                "enforced": ["hooks.tick", "hooks.message", "context.inject",
+                             "http.route"]}
+PERMS_INJECT = {"declared": True, "enforced": ["context.inject"]}
+PERMS_ROUTE = {"declared": True, "enforced": ["http.route"]}
+
+
 # ---------------- P 组 ----------------
 def group_p():
     ok_obj = {"k": "req", "id": 3, "m": "注入",
@@ -563,8 +718,8 @@ def group_h():
     r2 = sb._call("ping2", {}, timeout=5)
     chk("H-1c 空参数往返", r2.get("a") == {})
     sb.stop()
-    chk("H-1d stop 后无残留进程",
-        sb._proc is None or sb._proc.poll() is not None)
+    chk("H-1d stop 后无残留进程（后台杀进程做完之后核对）",
+        _retired_dead(sb, 15))
 
     # H2 慢应答 → SandboxTimeout；宿主仍健康
     sb = mk_sandbox("slow")
@@ -719,7 +874,8 @@ def group_e():
             isinstance(p.get("pid"), int) and p.get("ready") is True
             and p.get("loaded") == [], p)
 
-        res = sb.load(["normal", "blocked", "decl"], str(BD), str(UD))
+        res = sb.load(["normal", "blocked", "decl"], str(BD), str(UD),
+                      {"normal": PERMS_NORMAL})
         results = res.get("results", {})
         chk("E-2a normal 加载成功",
             results.get("normal", {}).get("ok") is True, results)
@@ -789,8 +945,8 @@ def group_e():
     finally:
         PP.dec = orig_dec
         sb.stop()
-    chk("E-9 stop 后无残留进程",
-        sb._proc is None or sb._proc.poll() is not None)
+    chk("E-9 stop 后无残留进程（后台杀进程做完之后核对）",
+        _retired_dead(sb, 15))
 
 
 # ---------------- X 组（本单修复的回归用例：X1=M1 X2=M2 X3=M3 X4=S2 X5=S3 X6=S4 X7=S5 X8=S6） ----------------
@@ -965,7 +1121,8 @@ def x3():
         sb.start()
         st = wait_state(sb, "ready", timeout=20)
         chk("X3a 真宿主拉起 ready", st["state"] == "ready", sb.state())
-        res = sb.load(["fdmasher"], str(BD), str(UD))
+        res = sb.load(["fdmasher"], str(BD), str(UD),
+                      {"fdmasher": PERMS_INJECT})
         chk("X3a2 fdmasher 加载成功",
             res.get("results", {}).get("fdmasher", {}).get("ok") is True, res)
         inject_err = None
@@ -1022,7 +1179,8 @@ def x4():
     try:
         sb.start()
         wait_state(sb, "ready", timeout=20)
-        res = sb.load(["brokelog"], str(BD), str(UD))
+        res = sb.load(["brokelog"], str(BD), str(UD),
+                      {"brokelog": PERMS_ROUTE})
         chk("X4b brokelog 加载成功",
             res.get("results", {}).get("brokelog", {}).get("ok") is True, res)
         rerr = None
@@ -1169,7 +1327,8 @@ def x9():
     try:
         sb.start()
         wait_state(sb, "ready", timeout=20)
-        res = sb.load(["bigret"], str(BD), str(UD))
+        res = sb.load(["bigret"], str(BD), str(UD),
+                      {"bigret": PERMS_ROUTE})
         chk("X9-0 bigret 加载成功",
             res.get("results", {}).get("bigret", {}).get("ok") is True, res)
         rerr = None
@@ -1381,9 +1540,8 @@ def x10():
     stopped = _safe_stop(sb, 5)
     chk("X10c stop() 在 5 秒内返回", stopped, "stop 卡死（追加前死锁）")
     st = sb.state()
-    chk("X10d state=stopped 且无残留进程",
-        stopped and st["state"] == "stopped"
-        and (sb._proc is None or sb._proc.poll() is not None), st)
+    chk("X10d state=stopped 且无残留进程（后台杀进程 15 秒内做完）",
+        stopped and st["state"] == "stopped" and _retired_dead(sb, 15), st)
 
     # B：缓冲填满后靠超时自愈（X10e/f/g）
     sb2 = SB.PluginSandbox(log_fn=LOG.append,
@@ -1484,6 +1642,302 @@ def group_x():
             chk("X 组 %s 未完成" % fn.__name__, False, "异常 %r" % e)
 
 
+# ---------------- Y 组（状态机第三版） ----------------
+def y_restart():
+    """Y-restart（二轮复审必须修-1）：自动重启正在拉起（启动 ping 要 2.5 秒）
+    时别的线程调 load()。修前：load() 里的 start() 误判「没有拉起在进行」，
+    自己再拉一个，两个拉起互相拆台，状态机停在 backoff。"""
+    for i in range(4):
+        sb = mk_sandbox("slowping_die")
+        sb.start()
+        wait_state(sb, "ready")
+        mark = len(LOG)
+        # 宿主自退 → EOF → 记崩溃 → 退避 0.4 秒 → 自动重启（ping 慢 2.5 秒）
+        _call_with_limit(lambda: sb._call("die", {}, timeout=5), 8)
+        in_window = wait_until(
+            lambda: sb.state()["state"] == "starting", timeout=10)
+        ld = _call_with_limit(
+            lambda: sb.load(["p"], str(BD), str(UD)), 30
+        ) if in_window else None
+        st = wait_state(sb, "ready", timeout=15)
+        n_start = sum(1 for x in LOG[mark:]
+                      if x.startswith("PLUGIN_SANDBOX_START"))
+        chk("Y-restart-%d 自动重启的拉起窗口里调 load()：最终回 ready、"
+            "期间只拉起一次" % i,
+            bool(in_window) and ld is not None and not ld["stuck"]
+            and ld["err"] is None and st["state"] == "ready"
+            and st["restarts"] == 1 and n_start == 1,
+            {"in_window": bool(in_window),
+             "load_err": repr(ld["err"])[:80] if ld else "没进窗口",
+             "state": st, "start 行数": n_start})
+        sb.stop()
+
+
+def y_window():
+    """Y-window（二轮复审必须修-3）：stop() / 崩满落进「重启线程已通过检查、
+    还没进拉起」的窗口。修前：重启线程照常拉起，stop() 返回后宿主复活、
+    gave_up 被覆盖成 ready。用包一层的 _launch 在入口同步注入（确定性复现，
+    不靠时序）。"""
+    sb = mk_sandbox("crash")
+    sb.start()
+    wait_state(sb, "ready")
+    mark = len(LOG)
+    fired = {"v": False}
+    orig = sb._launch
+
+    def _inject(why):
+        if why == "restart" and not fired["v"]:
+            fired["v"] = True
+            sb.stop()       # stop() 整体跑完之后，重启线程才继续进真正的拉起
+        return orig(why)
+
+    sb._launch = _inject
+    _call_with_limit(lambda: sb._call("die", {}, timeout=5), 8)
+    time.sleep(2.0)
+    st = sb.state()
+    tags = [x.split(" ", 1)[0] for x in LOG[mark:]]
+    seq_ok = False
+    if "PLUGIN_SANDBOX_STOP" in tags and "PLUGIN_SANDBOX_LAUNCH_ABORT" in tags:
+        after = tags[tags.index("PLUGIN_SANDBOX_STOP"):]
+        seq_ok = (after.count("PLUGIN_SANDBOX_LAUNCH_ABORT") == 1
+                  and "PLUGIN_SANDBOX_READY" not in after
+                  and "PLUGIN_SANDBOX_START" not in after)
+    chk("Y-window-1 stop() 落进重启窗口：拉起被放弃，之后不复活",
+        fired["v"] and st["state"] == "stopped" and st["restarts"] == 0
+        and seq_ok, {"state": st, "tags": tags})
+    chk("Y-window-2 stop() 之后没有活着的宿主", _retired_dead(sb, 15))
+
+    sb2 = mk_sandbox("crash")
+    sb2.start()
+    wait_state(sb2, "ready")
+    fired2 = {"v": False}
+    orig2 = sb2._launch
+
+    def _inject2(why):
+        if why == "restart" and not fired2["v"]:
+            fired2["v"] = True
+            # 模拟同一窗口里别的线程又报了两次崩溃 → 窗口内崩满（H_TIMING：3 次）
+            sb2._on_crash("模拟并发崩溃", launching=True)
+            sb2._on_crash("模拟并发崩溃", launching=True)
+        return orig2(why)
+
+    sb2._launch = _inject2
+    _call_with_limit(lambda: sb2._call("die", {}, timeout=5), 8)
+    time.sleep(2.0)
+    st2 = sb2.state()
+    chk("Y-window-3 崩满落进重启窗口：gave_up 不被覆盖（仍 gave_up、没拉起过）",
+        fired2["v"] and st2["state"] == "gave_up" and st2["restarts"] == 0
+        and st2["crashes"] == 3, st2)
+    chk("Y-window-4 崩满之后没有活着的宿主", _retired_dead(sb2, 15))
+    sb.stop()
+    sb2.stop()
+
+
+def y_orphan():
+    """Y-orphan（二轮复审必须修-2）：插件起了继承协议管道两端的长命孙进程
+    （中间进程立刻退出 → 孙进程是孤儿，taskkill /T 杀不到它），宿主随后假死、
+    管道写满、被强杀。孤儿活着期间：state() / stop() 不卡；旧写线程卡在旧
+    管道上被弃掉，自动重启后的新会话有自己的写线程，照常可用。"""
+    sb = mk_sandbox("orphan", timing_extra=dict(MSG_TIMEOUT=1,
+                                                STUCK_MSG_TIMEOUTS=2,
+                                                BACKOFF=(0.5,) * 7))
+    pre = "sbx-writer-%x-" % (id(sb) & 0xFFFF)
+    old_writer = pre + "1"
+    sb.start()
+    wait_state(sb, "ready")
+    host0 = sb._proc
+    r = _call_with_limit(lambda: sb._call("arm", {}, timeout=25), 30)
+    arm = r["r"] if (not r["stuck"] and r["err"] is None) else None
+    gp = (arm or {}).get("grandchild_pid") or -1
+    if gp <= 0:
+        chk("Y-orphan-0 造出孤儿孙进程", False,
+            {"err": repr(r["err"])[:80], "r": arm})
+        _safe_stop(sb, 10)
+        return
+    ORPHANS.append(gp)
+    chk("Y-orphan-0 造出孤儿孙进程（中间进程已退出，孙进程继承协议管道两端）",
+        _alive(gp) and arm.get("mid_rc") == 0, arm)
+    # 宿主答完 hog 就不再读 stdin（假死）；两次大请求把 4096 字节的管道写满
+    sb._call("hog", {}, timeout=5)
+    for _ in range(2):
+        _call_with_limit(
+            lambda: sb._call("echo_me", {"pad": "p" * 200000}, timeout=2), 3.2)
+    inj = [_call_with_limit(lambda: sb.inject("group", "99999"), 4)
+           for _ in range(2)]
+    chk("Y-orphan-1 宿主假死＋管道写满：两次 inject 都只等消息超时就返回"
+        "（第 2 次触发崩溃，杀进程不占调用线程）",
+        all(not x["stuck"] and isinstance(x["err"], SB.SandboxTimeout)
+            and x["seconds"] < 1.8 for x in inj),
+        [(round(x["seconds"], 2), type(x["err"]).__name__) for x in inj])
+    s1 = _call_with_limit(lambda: sb.state(), 1.5)
+    chk("Y-orphan-2 崩溃刚触发时 state() 立刻返回（状态锁没被清理占着）",
+        not s1["stuck"], round(s1["seconds"], 2))
+    gone = wait_until(lambda: host0.poll() is not None, timeout=20)
+    chk("Y-orphan-3 后台杀进程做完：旧宿主已退出、孤儿孙进程还活着",
+        gone and _alive(gp), {"旧宿主已退出": bool(gone),
+                              "孤儿活着": _alive(gp)})
+    st = wait_state(sb, "ready", timeout=20)
+    chk("Y-orphan-4 孤儿还活着时自动重启回 ready（新宿主是新进程）",
+        st["state"] == "ready" and st["restarts"] == 1
+        and sb._proc is not host0, st)
+    new_writers = [t.name for t in threading.enumerate()
+                   if t.name.startswith(pre) and t.name != old_writer]
+    chk("Y-orphan-5 旧写线程卡在旧管道上（还活着），新会话另起了一个写线程",
+        _thread_alive(old_writer) and len(new_writers) == 1,
+        [old_writer, new_writers])
+    pr = _call_with_limit(lambda: sb.ping(), 10)
+    er = _call_with_limit(lambda: sb._call("echo_me", {"x": 1}, timeout=5), 8)
+    chk("Y-orphan-6 新会话照常可用（ping 与请求都通）",
+        not pr["stuck"] and pr["err"] is None
+        and not er["stuck"] and er["err"] is None
+        and (er["r"] or {}).get("ready") is True,
+        [repr(pr["err"])[:60], repr(er["err"])[:60], er["r"]])
+    stopped = _safe_stop(sb, 5)
+    chk("Y-orphan-7 孤儿还活着时 stop() 5 秒内返回、状态 stopped",
+        stopped and sb.state()["state"] == "stopped", sb.state())
+    kill_tree(gp)
+    ORPHANS.remove(gp)
+    chk("Y-orphan-8 收尾：杀掉孤儿孙进程后不留活着的宿主进程",
+        _retired_dead(sb, 20),
+        [p.pid for p in sb._retired if p.poll() is None])
+
+
+def y_async():
+    """Y-async（D2 审查应-1）：杀进程不在调用线程上做、也不占状态锁。"""
+    # ① 消息链连续超时触发崩溃的那一次：只等消息超时，不再加 taskkill 的 2–5 秒
+    sb = mk_sandbox("hung", timing_extra=dict(MSG_TIMEOUT=1,
+                                              STUCK_MSG_TIMEOUTS=2))
+    sb.start()
+    wait_state(sb, "ready")
+    p0 = sb._proc
+    for _ in range(2):
+        _call_with_limit(
+            lambda: sb._call("echo_me", {"pad": "p" * 200000}, timeout=2), 3.2)
+    durs = []
+    for _ in range(2):
+        t0 = time.time()
+        try:
+            sb.inject("group", "99999")
+        except SB.SandboxError:
+            pass
+        durs.append(round(time.time() - t0, 2))
+    chk("Y-async-1 连续消息链超时触发崩溃：两次 inject 各约 1 秒返回"
+        "（杀进程在后台）", all(d < 1.8 for d in durs), durs)
+    s1 = _call_with_limit(lambda: sb.state(), 1.0)
+    chk("Y-async-2 崩溃刚触发时 state() 1 秒内返回（状态锁没被杀进程占着）",
+        not s1["stuck"], round(s1["seconds"], 2))
+    kill_logged = wait_until(
+        lambda: any("PLUGIN_SANDBOX_KILL" in x for x in LOG[-40:]), timeout=5)
+    chk("Y-async-3 后台线程记了 KILL、旧宿主 20 秒内退出",
+        kill_logged and wait_until(lambda: p0.poll() is not None, timeout=20),
+        [x for x in LOG[-40:] if "KILL" in x][:2])
+    st = wait_state(sb, "ready", timeout=20)
+    chk("Y-async-4 之后自动重启回 ready", st["state"] == "ready", st)
+    sb.stop()
+
+    # ② tick 超时路径同理
+    sb2 = mk_sandbox("hang_tick", timing_extra=dict(TICK_TIMEOUT=2))
+    sb2.start()
+    wait_state(sb2, "ready")
+    t0 = time.time()
+    timed_out = False
+    try:
+        sb2.tick()
+    except SB.SandboxTimeout:
+        timed_out = True
+    dur = time.time() - t0
+    chk("Y-async-5 tick 超时：只等 tick 上限就返回（不加上杀进程的时间）",
+        timed_out and dur < 2 + 1.5, round(dur, 2))
+    wait_state(sb2, "ready", timeout=20)
+    sb2.stop()
+
+
+def y_tree():
+    """Y-tree：结束宿主时把它还活着的后代（子进程、孙进程）一起带走，
+    不依赖 taskkill，整棵树远快于 taskkill 的 2–5 秒。"""
+    sb = mk_sandbox("tree")
+    sb.start()
+    wait_state(sb, "ready")
+    r = _call_with_limit(lambda: sb._call("spawn_chain", {}, timeout=25), 30)
+    arm = r["r"] if (not r["stuck"] and r["err"] is None) else None
+    child = (arm or {}).get("child") or -1
+    grand = (arm or {}).get("grand") or -1
+    for pid in (child, grand):
+        if pid > 0:
+            ORPHANS.append(pid)       # 兜底：下面的断言失败也要清掉
+    chk("Y-tree-0 宿主起出了子进程与孙进程（都活着）",
+        child > 0 and grand > 0 and _alive(child) and _alive(grand), arm)
+    if child <= 0 or grand <= 0:
+        _safe_stop(sb, 10)
+        return
+    host = sb._proc
+    t0 = time.time()
+    sb._on_crash("Y-tree 测试")      # 按崩溃处理 → 后台结束整棵进程树
+    gone = wait_until(lambda: host.poll() is not None, timeout=10)
+    dt = time.time() - t0
+    wait_until(lambda: not _alive(child) and not _alive(grand), timeout=5)
+    chk("Y-tree-1 宿主结束后子进程、孙进程也都退出了（不依赖 taskkill）",
+        gone and not _alive(child) and not _alive(grand),
+        {"宿主已退出": bool(gone), "子进程活着": _alive(child),
+         "孙进程活着": _alive(grand)})
+    chk("Y-tree-2 整棵树 3 秒内结束", gone and dt < 3.0, round(dt, 2))
+    for pid in (child, grand):
+        ORPHANS.remove(pid)
+    st = wait_state(sb, "ready", timeout=20)
+    chk("Y-tree-3 之后自动重启回 ready", st["state"] == "ready", st)
+    sb.stop()
+
+
+def y_reserr():
+    """Y-reserr（二轮复审应当修-6）：反向请求的错误应答——说明超过单行上限、
+    方法名超长、异常只有基类——都要有一条应答回去，宿主不能干等。"""
+    def _raise_big(p, a):
+        raise SB.SandboxRemote("remote", "x" * (9 * 1024 * 1024))
+
+    def _raise_base(p, a):
+        raise SB.SandboxError("基类异常")
+
+    sb = mk_sandbox("revany")
+    sb.register_reverse("y_bigerr", _raise_big)
+    sb.register_reverse("y_baseerr", _raise_base)
+    sb.start()
+    wait_state(sb, "ready")
+
+    def rev(method, timeout=8):
+        return _call_with_limit(
+            lambda: sb._call("rev", {"method": method}, timeout=timeout),
+            timeout + 2)
+
+    r1 = rev("y_bigerr")
+    chk("Y-reserr-1 错误说明 9MB（超过单行上限）：截短后照常有应答",
+        not r1["stuck"] and r1["err"] is None
+        and (r1["r"] or {}).get("ok_flag") is False
+        and (r1["r"] or {}).get("et") == "remote"
+        and 0 < (r1["r"] or {}).get("elen", 0) <= 2000,
+        [repr(r1["err"])[:60], r1["r"]])
+    r2 = rev("不存在的反向方法" * 8000)
+    chk("Y-reserr-2 未登记且名字 64K 字：noent 应答照常、说明是截短的",
+        not r2["stuck"] and r2["err"] is None
+        and (r2["r"] or {}).get("et") == "noent"
+        and 0 < (r2["r"] or {}).get("elen", 0) <= 2000,
+        [repr(r2["err"])[:60], r2["r"]])
+    r3 = rev("y_baseerr")
+    chk("Y-reserr-3 异常基类（没有 etype/msg 属性）：remote＋原文案",
+        not r3["stuck"] and r3["err"] is None
+        and (r3["r"] or {}).get("et") == "remote"
+        and (r3["r"] or {}).get("em") == "基类异常",
+        [repr(r3["err"])[:60], r3["r"]])
+    sb.stop()
+
+
+def group_y():
+    for fn in (y_restart, y_window, y_tree, y_orphan, y_async, y_reserr):
+        try:
+            fn()
+        except Exception as e:
+            chk("Y 组 %s 未完成" % fn.__name__, False, "异常 %r" % e)
+
+
 # ---------------- W 组（父进程看护） ----------------
 def group_w():
     if not HOST_PY.is_file():
@@ -1574,7 +2028,8 @@ def group_r():
 def main():
     setup_files()
     try:
-        for fn in (group_p, group_h, group_e, group_x, group_w, group_a, group_r):
+        for fn in (group_p, group_h, group_e, group_x, group_y, group_w, group_a,
+                   group_r):
             try:
                 fn()
             except Exception as e:
@@ -1587,6 +2042,16 @@ def main():
                 sb.stop()
             except Exception:
                 pass
+        for pid in ORPHANS:
+            try:
+                kill_tree(pid)
+            except Exception:
+                pass
+        # 杀进程在后台线程里做（taskkill 实测 2–5 秒）：等它们做完再核对残留
+        wait_until(lambda: all(p.poll() is not None
+                               for sb in SBX
+                               for p in getattr(sb, "_retired", [])),
+                   timeout=30, interval=0.1)
         for p in EXTRA_PROCS:
             try:
                 if p.poll() is None:
@@ -1599,6 +2064,9 @@ def main():
             proc = getattr(sb, "_proc", None)
             if proc is not None and proc.poll() is None:
                 residue.append(proc.pid)
+            for p in getattr(sb, "_retired", []):
+                if p.poll() is None:
+                    residue.append(p.pid)
         chk("Z-1 全部宿主子进程无残留", not residue, residue)
         for p in EXTRA_PROCS:
             try:

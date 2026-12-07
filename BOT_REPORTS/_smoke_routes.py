@@ -576,6 +576,9 @@ _CALL_OWNER_ROUTES = {
     "_daily_review_once": "memo",
     # 0.5.24 C2：主人自然语言指令识别的判定调用（judge）
     "_intent_json": "judge",
+    # 2026-12-07 WP-16 D2：插件模型调用能力（宿主 caps.model，在模块级的
+    # lambda 里）——route 由调用方传入（只接受 plugin），归「?变量」
+    "<module>": "?变量",
 }
 
 
@@ -603,6 +606,29 @@ def t_static():
             owners.append((i + 1, m.group(1)))
     bad, per_owner = [], {}
     n_calls = 0
+    # 归属：按语法树判断调用在不在顶层函数体里（含起止行）。在 → 该函数；
+    # 不在任何函数里、却在某个顶层类的行范围内 → 沿用旧口径（它上面最近的
+    # 一个顶层 def；人设学习接口里那一处因此记在 _process_impl 名下，是清点表
+    # 的既有口径，没动）；都不在 → 模块级语句，记作 <module>。原先一律按
+    # 「上面最近的一个顶层 def」归属，模块级的调用会被算进上一个函数
+    # （WP-16 D2 出现了第一处模块级调用才暴露）
+    import ast
+    tree = ast.parse(src)
+    top_defs = [(n.lineno, n.end_lineno, n.name) for n in tree.body
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    top_classes = [(n.lineno, n.end_lineno) for n in tree.body
+                   if isinstance(n, ast.ClassDef)]
+
+    def _owner_of(ln):
+        for a, b, name in top_defs:
+            if a <= ln <= b:
+                return name
+        if any(a <= ln <= b for a, b in top_classes):
+            for fo, fn in reversed(owners):
+                if fo <= ln:
+                    return fn
+        return "<module>"
+
     for m in re.finditer(r"call_glm_with_fallback\(", src):
         ln = src.count("\n", 0, m.start()) + 1
         line_start = src.rfind("\n", 0, m.start()) + 1
@@ -610,19 +636,14 @@ def t_static():
             continue
         n_calls += 1
         text = _call_text(src, m.start())
-        owner = "?"
-        for fo, fn in owners:
-            if fo <= ln:
-                owner = fn
-            else:
-                break
+        owner = _owner_of(ln)
         if "route=" not in text:
             bad.append((ln, owner, "缺 route="))
             continue
         got = re.findall(r'route="([a-z]+)"', text)
         per_owner.setdefault(owner, []).append(got[0] if got else "?变量")
     chk("H1 源码里每一处 call_glm_with_fallback( 调用都带 route=（共 %d 处）"
-        % n_calls, not bad and n_calls == 24, bad or n_calls)
+        % n_calls, not bad and n_calls == 25, bad or n_calls)
     chk("H2 调用点归类与设计定稿一致",
         all(per_owner.get(k, []) == (list(v) if isinstance(v, tuple) else [v])
             for k, v in _CALL_OWNER_ROUTES.items())
@@ -644,8 +665,9 @@ def t_static():
     cj = src.index("\ndef ", ci + 10)
     chk("H4 识图两条路（call_vision / _caption_call）的成功记录带 route=\"caption\"",
         'route="caption"' in src[vi:vj] and 'route="caption"' in src[ci:cj], "")
-    # 行数兜底：确认没有第 25 处调用漏标（24 处调用 + 1 处定义，定义行已排除）
-    chk("H5 调用总数与现状一致（24 处调用）", n_calls == 24, n_calls)
+    # 行数兜底：确认没有第 26 处调用漏标（25 处调用 + 1 处定义，定义行已排除；
+    # 第 25 处是 WP-16 D2 的插件模型调用能力）
+    chk("H5 调用总数与现状一致（25 处调用）", n_calls == 25, n_calls)
 
 
 def main():

@@ -27,9 +27,15 @@ import importlib.util
 import json
 import os
 import pathlib
+import queue
 import sys
 import threading
 import time
+
+# 沙箱接线（WP-16 D2）：协议表与 agent 侧沙箱管理器。两者只依赖标准库与
+# qq_plugin_proto，不引入任何宿主 qq_* 模块，UI 进程 import 本模块同样安全。
+import qq_plugin_proto
+import qq_plugin_sandbox
 
 DATA_DIR = os.environ.get("QQBOT_DATA_DIR") or os.path.join(
     os.path.expanduser("~"), ".zcode-qq-bot")
@@ -78,7 +84,86 @@ PERM_TABLE = {
 IMPLIED_METHODS = ("log", "store", "load", "setting")   # 只碰插件自己的存储与设置
 _METHOD_PERM = {m: pid for pid, e in PERM_TABLE.items() if e["enforced"]
                 for m in e["methods"]}
+# 六个新方法（WP-16 D2；表与 qq_plugin_proto.API_PERMS 一致）：同进程下也要
+# 声明才能用（清单完全没写 permissions 的旧插件照旧全放行——_guard 只在
+# declared=True 时查表）。owner_qq 是 None＝隐含允许（_guard 不拦它，方法体
+# 也不调 _guard）。
+_EXTRA_METHOD_PERM = {"owner_qq": None, "call_model": "model.call",
+                      "history": "history.read", "group_names": "history.read",
+                      "search_web": "network",
+                      "enabled_groups": "history.read"}
+# update 时滤掉 None：owner_qq 隐含允许、没有 _guard 调用点，让它进
+# _METHOD_PERM 会让「_guard 调用点与映射一致且全部受强制」的既有静态检查
+# （_smoke_market_perms B0，本单不可改）失真。
+_METHOD_PERM.update({k: v for k, v in _EXTRA_METHOD_PERM.items()
+                     if v is not None})
 _PERM_DENY_LOGGED = set()   # {(插件名, 方法名)}：同一插件同一方法只打一行 DENY 日志
+
+
+# ---- 受强制动作类方法的共同实现（同进程 PluginAPI 与沙箱反向执行器共用；
+#      第一参数是 daemon。函数体从 PluginAPI 原方法原样搬，行为一字不变） ----
+
+def _api_send(daemon, chat_type, chat_id, texts):
+    if daemon is None:
+        raise RuntimeError("发送通道未就绪（agent 尚未连接 daemon）")
+    if chat_type not in ("group", "private"):
+        raise ValueError("chat_type 必须是 group/private")
+    if not isinstance(texts, list):
+        texts = [texts]
+    # 2026-11-12 修复：这里曾是 daemon.send_texts（服务端 Daemon 类的
+    # 方法名），而 _host.daemon 是 agent 侧 DaemonClient（HTTP 客户端，
+    # 方法名 send）——插件 api.send 自 0.4.0 起从未工作过（bili_sub
+    # 实测 AttributeError 暴露）。两种方法名都试，老宿主兼容。
+    fn = getattr(daemon, "send", None) or getattr(daemon, "send_texts")
+    return fn(chat_type, str(chat_id), texts)
+
+
+def _api_send_image(daemon, chat_type, chat_id, file_path, caption=None):
+    if daemon is None:
+        raise RuntimeError("发送通道未就绪")
+    if chat_type not in ("group", "private"):
+        raise ValueError("chat_type 必须是 group/private")
+    return daemon.send_image(chat_type, str(chat_id), file_path, caption=caption)
+
+
+def _api_send_voice(daemon, chat_type, chat_id, file_path, text=""):
+    if daemon is None:
+        raise RuntimeError("发送通道未就绪")
+    if chat_type not in ("group", "private"):
+        raise ValueError("chat_type 必须是 group/private")
+    return daemon.send_record(chat_type, str(chat_id), file_path,
+                              text=str(text or ""))
+
+
+def _api_set_msg_reaction(daemon, message_id, emoji_id, on=True):
+    fn = getattr(daemon, "set_msg_reaction", None) if daemon else None
+    if fn is None:
+        return {"ok": False, "error": "需要 0.5.14 及以上版本的应用"}
+    ok, detail = fn(str(message_id or ""), str(emoji_id or ""), bool(on))
+    return {"ok": bool(ok), "detail": detail}
+
+
+def _api_get_voice_file(daemon, message_id):
+    fn = getattr(daemon, "get_voice_file", None) if daemon else None
+    if fn is None:
+        return {"ok": False, "error": "需要 0.5.14 及以上版本的应用"}
+    return fn(str(message_id or ""))
+
+
+def _api_set_qq_status(daemon, kind):
+    fn = getattr(daemon, "set_qq_status", None) if daemon else None
+    if fn is None:
+        return {"ok": False, "error": "需要 0.5.11 及以上版本的应用"}
+    r = fn(str(kind))
+    return {"ok": bool(r.get("ok")), "error": str(r.get("detail") or "")[:120]}
+
+
+def _api_set_typing(daemon, user_id, on=True):
+    fn = getattr(daemon, "set_typing", None) if daemon else None
+    if fn is None:
+        return {"ok": False, "error": "需要 0.5.11 及以上版本的应用"}
+    r = fn(str(user_id), bool(on))
+    return {"ok": bool(r.get("ok")), "error": str(r.get("detail") or "")[:120]}
 
 
 def parse_permissions(manifest):
@@ -121,6 +206,8 @@ def _perm_desc(pid):
 class PluginAPI:
     """发给每个插件 register(api) 的注册句柄。"""
 
+    sandboxed = False    # 插件用 getattr(api, "sandboxed", False) 判断自己在不在沙箱里
+
     def __init__(self, host, name, perms=None):
         self._host = host
         self.name = name
@@ -129,12 +216,18 @@ class PluginAPI:
 
     def _guard(self, method):
         """按清单声明拦受强制接口：声明了才放行。隐含允许（log/store/load/
-        setting）与清单没声明 permissions 的插件（向后兼容）一律放行。"""
+        setting）与清单没声明 permissions 的插件（向后兼容）一律放行。
+        advisory 也算「声明了」：model.call / history.read / network 这三个
+        新强制 ID 在 PERM_TABLE 里是仅告知（parse 后落 advisory），同进程
+        与沙箱（qq_plugin_proto.perm_allowed）都用「声明了就用得了」判——
+        13 个旧方法的 pid 全在 enforced 类，advisory 与 enforced 不相交，
+        此项对它们没有影响。"""
         pp = self._perms
         if not isinstance(pp, dict) or not pp.get("declared"):
             return
         pid = _METHOD_PERM.get(method)
-        if pid is None or pid in pp.get("enforced", ()):
+        if pid is None or pid in pp.get("enforced", ()) \
+                or pid in (pp.get("advisory") or ()):
             return
         if (self.name, method) not in _PERM_DENY_LOGGED:
             _PERM_DENY_LOGGED.add((self.name, method))
@@ -164,65 +257,36 @@ class PluginAPI:
         """以机器人身份发文字消息（走 daemon 发送队列：限流+打字延迟+防重复）。
         chat_type: "group"/"private"；texts: str 或 [str]。"""
         self._guard("send")
-        daemon = self._host.daemon
-        if daemon is None:
-            raise RuntimeError("发送通道未就绪（agent 尚未连接 daemon）")
-        if chat_type not in ("group", "private"):
-            raise ValueError("chat_type 必须是 group/private")
-        if not isinstance(texts, list):
-            texts = [texts]
-        # 2026-11-12 修复：这里曾是 daemon.send_texts（服务端 Daemon 类的
-        # 方法名），而 _host.daemon 是 agent 侧 DaemonClient（HTTP 客户端，
-        # 方法名 send）——插件 api.send 自 0.4.0 起从未工作过（bili_sub
-        # 实测 AttributeError 暴露）。两种方法名都试，老宿主兼容。
-        fn = getattr(daemon, "send", None) or getattr(daemon, "send_texts")
-        return fn(chat_type, str(chat_id), texts)
+        return _api_send(self._host.daemon, chat_type, chat_id, texts)
 
     def send_image(self, chat_type, chat_id, file_path, caption=None):
         """以机器人身份发图片（文件须在数据目录约定子目录：cache/images、
         images、stickers）。"""
         self._guard("send_image")
-        daemon = self._host.daemon
-        if daemon is None:
-            raise RuntimeError("发送通道未就绪")
-        if chat_type not in ("group", "private"):
-            raise ValueError("chat_type 必须是 group/private")
-        return daemon.send_image(chat_type, str(chat_id), file_path, caption=caption)
+        return _api_send_image(self._host.daemon, chat_type, chat_id,
+                               file_path, caption=caption)
 
     def send_voice(self, chat_type, chat_id, file_path, text=""):
         """以机器人身份发语音（文件须在数据目录 cache/tts 之下）。
         text = 这条语音说的话（可选，写进会话历史，模型才知道自己说了什么）。"""
         self._guard("send_voice")
-        daemon = self._host.daemon
-        if daemon is None:
-            raise RuntimeError("发送通道未就绪")
-        if chat_type not in ("group", "private"):
-            raise ValueError("chat_type 必须是 group/private")
-        return daemon.send_record(chat_type, str(chat_id), file_path,
-                                  text=str(text or ""))
+        return _api_send_voice(self._host.daemon, chat_type, chat_id,
+                               file_path, text=text)
 
     def set_msg_reaction(self, message_id, emoji_id, on=True):
         """给一条消息打/撤表情回应（0.5.14+ 宿主）。
         message_id=OneBot 消息 id；emoji_id=QQ 系统表情编号字符串
         （129=赞 4=得意 2=可爱 5=流泪 8=睡 63=吃瓜 74=狗头…）。"""
         self._guard("set_msg_reaction")
-        daemon = self._host.daemon
-        fn = getattr(daemon, "set_msg_reaction", None) if daemon else None
-        if fn is None:
-            return {"ok": False, "error": "需要 0.5.14 及以上版本的应用"}
-        ok, detail = fn(str(message_id or ""), str(emoji_id or ""), bool(on))
-        return {"ok": bool(ok), "detail": detail}
+        return _api_set_msg_reaction(self._host.daemon, message_id,
+                                     emoji_id, on=on)
 
     def get_voice_file(self, message_id):
         """把一条消息里的语音转成 mp3 落到数据目录，返回 {ok, path}。
         需要 0.5.14+ 宿主（旧版返回可读错误）。翻唱/语音理解类插件的数据入口。
         转码由 NapCat 完成，插件无需自己解 silk/amr。"""
         self._guard("get_voice_file")
-        daemon = self._host.daemon
-        fn = getattr(daemon, "get_voice_file", None) if daemon else None
-        if fn is None:
-            return {"ok": False, "error": "需要 0.5.14 及以上版本的应用"}
-        return fn(str(message_id or ""))
+        return _api_get_voice_file(self._host.daemon, message_id)
 
     def set_qq_status(self, kind):
         """设置机器人 QQ 在线状态（0.5.11+ 宿主）。
@@ -231,22 +295,12 @@ class PluginAPI:
         fish 摸鱼中 / song 听歌中 / drama 追剧中 / stayup 熬夜中 / emo emo中 /
         love 恋爱中 / boring 无聊中 / energy 元气满满 / lucky 好运锦鲤。"""
         self._guard("set_qq_status")
-        daemon = self._host.daemon
-        fn = getattr(daemon, "set_qq_status", None) if daemon else None
-        if fn is None:
-            return {"ok": False, "error": "需要 0.5.11 及以上版本的应用"}
-        r = fn(str(kind))
-        return {"ok": bool(r.get("ok")), "error": str(r.get("detail") or "")[:120]}
+        return _api_set_qq_status(self._host.daemon, kind)
 
     def set_typing(self, user_id, on=True):
         """在对方（私聊）聊天栏显示/取消「正在输入…」（0.5.11+ 宿主）。"""
         self._guard("set_typing")
-        daemon = self._host.daemon
-        fn = getattr(daemon, "set_typing", None) if daemon else None
-        if fn is None:
-            return {"ok": False, "error": "需要 0.5.11 及以上版本的应用"}
-        r = fn(str(user_id), bool(on))
-        return {"ok": bool(r.get("ok")), "error": str(r.get("detail") or "")[:120]}
+        return _api_set_typing(self._host.daemon, user_id, on=on)
 
     def on_tick(self, fn):
         self._guard("on_tick")
@@ -295,11 +349,60 @@ class PluginAPI:
                 self.log("EVERY_FAIL %r" % e)
         return _wrapped
 
+    # ---- 21.2 新增的六个方法（同进程形态；签名与宿主 RemotePluginAPI 逐个
+    #      一致，实现走宿主能力 cap_*。沙箱里的同名方法发反向请求，由 agent
+    #      侧执行器调同一批 cap_*） ----
+
+    def owner_qq(self):
+        """主人 QQ 号（21.2 新增；隐含允许——不必声明，_guard 不拦它）。"""
+        return self._host.cap_owner_qq()
+
+    def call_model(self, messages, route="plugin", budget_sec=None):
+        """调用模型链（21.2 新增；需要权限 model.call）。"""
+        self._guard("call_model")
+        return self._host.cap_call_model(messages, route=route,
+                                         budget_sec=budget_sec)
+
+    def history(self, chat_type, chat_id, limit=30):
+        """读会话历史（21.2 新增；需要权限 history.read）。"""
+        self._guard("history")
+        return self._host.cap_history(chat_type, chat_id, limit=limit)
+
+    def group_names(self):
+        """群名表（21.2 新增；需要权限 history.read）。"""
+        self._guard("group_names")
+        return self._host.cap_group_names()
+
+    def search_web(self, query):
+        """联网搜索（21.2 新增；需要权限 network）。"""
+        self._guard("search_web")
+        return self._host.cap_search_web(query)
+
+    def enabled_groups(self):
+        """机器人启用的群号列表（str）；需要权限 history.read。"""
+        self._guard("enabled_groups")
+        return self._host.cap_enabled_groups()
+
 
 _ACTIVE_HOST = None   # agent 进程里最近一次 load_all 的宿主（plugin-call 端点用）
 
 
+def _sandbox_enabled():
+    """插件进程隔离总开关（WP-16）：读 app_config 的
+    "plugin_sandbox_enabled"；缺键或读失败都当开（默认形态）。"""
+    try:
+        import qq_common as C
+        return bool(C.load_app_config().get("plugin_sandbox_enabled", True))
+    except Exception:
+        return True
+
+
 class PluginHost:
+    # call_model 单次预算的协议上界（秒）。这是协议时限，不是产品限额：
+    # 宿主等反向应答的上限是 120 秒（qq_plugin_host.HOST_REVERSE_TIMEOUT），
+    # agent 侧的处理器必须在这之前结束，否则占着小池线程白跑。
+    _CAP_MODEL_BUDGET_MAX = 110
+
     def __init__(self, log_fn=None):
         self.hooks = {}          # name -> {"tick": fn, "inject": fn}
         self.routes = {}         # name -> {method: fn}  插件自定义端点
@@ -309,6 +412,24 @@ class PluginHost:
         self._state_mtime = 0.0
         self._state_cache = {}
         self._loaded_names = set()
+        # ---- 以下为 WP-16 D2 新增（只给沙箱接线的新代码用） ----
+        # agent 注入的宿主能力回调（同进程新方法与沙箱反向执行器共用）
+        self.caps = {"model": None, "search": None, "owner_qq": None,
+                     "groups": None}
+        self.sandbox = None      # 惰性创建的 PluginSandbox
+        self._pp = {}            # 插件名 → parse_permissions 结果（两拨都记）
+        self._sb_list = []       # 最近一次分拨到沙箱的名单 [{"name","pp"}]
+        self._sb_hooks = {}      # 名 → {"tick","inject","on_message","observe"} 子集
+        self._sb_routes = {}     # 名 → 已登记的 route 方法名集合
+        self._sb_observers = 0
+        self._sb_loaded = set()  # 最近一次沙箱加载的成败名单
+        self._sb_failed = {}
+        self._sb_q = queue.Queue(maxsize=1)   # 交给工作线程的最新名单 (提交代次, 名单)
+        self._sb_thread = None   # 常驻工作线程（第一次有沙箱插件时才起；daemon）
+        self._sb_idle = threading.Event()     # 工作线程空下来时置位
+        self._sb_submit_lock = threading.Lock()   # 串行化「清队列＋放名单」（只放最新一份）
+        self._sb_seq = 0        # 提交代次：每提交一份名单加一（_sb_idle 按它核对）
+        self._sb_skip_last = {}     # PLUGIN_SANDBOX_SKIP 的上次打点（按方法，60 秒内不重复）
 
     # ---- 插件私有存储（plugins_data/<name>.json；agent 进程读写） ----
     _DATA_LOCK = threading.RLock()
@@ -347,6 +468,68 @@ class PluginHost:
             self._log_fn(msg)
         except Exception:
             pass
+
+    # ---- 宿主能力（caps 里的回调由 agent 注入；同进程新方法与沙箱反向
+    #      执行器都调它们。caps 对应项是 None → RuntimeError） ----
+
+    def cap_owner_qq(self):
+        """主人 QQ 号（str）。"""
+        fn = self.caps.get("owner_qq")
+        if fn is None:
+            raise RuntimeError("宿主未提供 owner_qq 能力")
+        return str(fn() or "")
+
+    def cap_call_model(self, messages, route="plugin", budget_sec=None):
+        """调用模型链，返回回复文本（str）。route 只接受 "plugin"——按用途
+        选模型是用户的路由设置，插件不能借这里换别的用途。预算上界见
+        _CAP_MODEL_BUDGET_MAX（协议时限）；调用方给的就地夹到上界，没给的
+        由注入的回调解析该路由默认预算后同样夹到上界（默认预算只有它够得着）。"""
+        if route != "plugin":
+            raise ValueError("route 只接受 \"plugin\"（按用途选模型是用户的路由"
+                             "设置，插件不能借这里换别的用途）")
+        fn = self.caps.get("model")
+        if fn is None:
+            raise RuntimeError("宿主未提供 model 能力")
+        budget = (None if budget_sec is None
+                  else min(float(budget_sec), self._CAP_MODEL_BUDGET_MAX))
+        return fn(messages, route, budget)
+
+    def cap_history(self, chat_type, chat_id, limit=30):
+        """读会话历史（走 daemon 的 /history）。limit 夹在 1..500：这是协议
+        单行上限 8 MB 的保护，不是产品限额。"""
+        if self.daemon is None:
+            raise RuntimeError("历史通道未就绪（agent 尚未连接 daemon）")
+        try:
+            n = int(limit)
+        except (TypeError, ValueError):
+            n = 30
+        n = max(1, min(500, n))
+        return self.daemon.history(chat_type, str(chat_id), n)
+
+    def cap_group_names(self):
+        """群名表 {str(群号): str(群名)}。键统一转字符串：反向结果要过
+        JSON，整数键过一遍 JSON 会变字符串，这里先归一再返回。"""
+        if self.daemon is None:
+            raise RuntimeError("历史通道未就绪（agent 尚未连接 daemon）")
+        d = self.daemon.group_names()
+        return {str(k): str(v) for k, v in dict(d or {}).items()}
+
+    def cap_enabled_groups(self):
+        """机器人启用的群号列表 [str, …]（没配置时是空列表；结果不是列表
+        就当空列表）。"""
+        fn = self.caps.get("groups")
+        if fn is None:
+            raise RuntimeError("宿主未提供 groups 能力")
+        r = fn()
+        return [str(g) for g in r] if isinstance(r, list) else []
+
+    def cap_search_web(self, query):
+        """联网搜索，返回结果文本（str；没结果是空串）。"""
+        fn = self.caps.get("search")
+        if fn is None:
+            raise RuntimeError("宿主未提供 search 能力")
+        r = fn(str(query))
+        return r if isinstance(r, str) else ""
 
     # ---- 状态（启停 + 设置） ----
 
@@ -405,13 +588,19 @@ class PluginHost:
         return found
 
     def load_all(self):
-        """扫描并加载所有启用插件的钩子。重复调用安全（先卸载再装）。"""
+        """扫描并加载所有启用插件的钩子。重复调用安全（先卸载再装）。
+        WP-16 D2 起按清单分两拨：标了 "sandbox": true 且总开关开的进沙箱
+        拨（交给常驻工作线程加载，本调用立即返回，不占调用线程——拉起宿主
+        最多等 30 秒、加载最多等 30 秒，不能卡着回复主链）；其余同进程拨，
+        逻辑一字不动。"""
         global _ACTIVE_HOST
         _ACTIVE_HOST = self
         self.hooks = {}
         self.routes = {}       # 热重载后旧 route 注册失效，重新收集
         self.manifests = {}
+        self._pp = {}          # 插件名 → permissions 解析（两拨都记）
         loaded, skipped, migrated = [], [], []
+        sb_list = []
         scanned = self.scan()
         # 目录集合 + 关键文件 mtime 签名（装/卸载与代码更新都触发热重载）
         self._scan_sig = self._sig_of(scanned)
@@ -427,6 +616,7 @@ class PluginHost:
             # 已知的照常强制（不因一个拼写错误把插件变成全权）
             pp = parse_permissions(mf)
             mf["_perm"] = pp
+            self._pp[name] = pp
             if pp["unknown"]:
                 self.log("PLUGIN_PERM_UNKNOWN name=%s ids=%s（已忽略未知项，已知的照常强制）"
                          % (name, ",".join(pp["unknown"])))
@@ -440,6 +630,10 @@ class PluginHost:
             pyp = os.path.join(pdir, "plugin.py")
             if not os.path.isfile(pyp):
                 continue  # 纯声明型（仅设置卡）也允许
+            # 沙箱拨判定：标了 sandbox 且总开关开 → 不进同进程加载
+            if mf.get("sandbox") is True and _sandbox_enabled():
+                sb_list.append({"name": name, "pp": pp})
+                continue
             try:
                 mod_name = "qqplugin_%s" % name
                 spec = importlib.util.spec_from_file_location(mod_name, pyp)
@@ -452,6 +646,8 @@ class PluginHost:
                 loaded.append(name)
             except Exception as e:
                 self.log("PLUGIN_LOAD_FAIL %s %r" % (name, e))
+        self._sb_list = sb_list
+        self._sandbox_submit(sb_list)
         self._loaded_names = set(loaded)
         if migrated:
             self.log("PLUGINS_MIGRATED deprecated→builtin: %s" % ",".join(migrated))
@@ -479,6 +675,416 @@ class PluginHost:
             except OSError:
                 pass
 
+    # ---- 沙箱那一拨（WP-16 D2）：加载不占调用线程 ----
+    #
+    # load_all() 可能跑在定时器线程上、拿着 agent 的 _PLUGIN_LOCK（回复主链
+    # 要等这把锁），而拉起宿主最多等 30 秒、加载最多等 30 秒——所以这两步
+    # 放到常驻工作线程上做，调用线程把名单交给队列就返回。
+
+    def _sandbox_submit(self, sb_list, clear=True):
+        """把最新名单交给常驻工作线程（非阻塞；load_all 与 _on_sandbox_ready
+        都调它）。① clear=True（load_all：名单可能变了）时立刻清空 _sb_hooks /
+        _sb_routes / _sb_observers——旧名单里的插件不再被分发，包括刚被停用的；
+        clear=False（_on_sandbox_ready：名单没变、只是宿主换了进程）时保留
+        上一次加载成功的表：宿主不在 ready 的那段时间里，调用会被沙箱立刻
+        以「未运行」拒绝，call_route 给得出明确的原因，而不是「没有这条
+        路由」（清空的话最后一次重载一旦撞上崩溃，表就停在空的状态）；
+        ② 需要就起工作线程（只起一次）；③ 把最新名单放进 _sb_q（先把积压
+        的旧名单取走再放——只有最新一份会被处理）；④ 清掉 _sb_idle。
+        ③④ 与工作线程收尾时的置位在同一把锁里、按提交代次核对（D2 审查必-2：
+        此前清标志在锁外、工作线程处理完就无条件置位——它处理完上一份时，
+        如果新一份刚放进去还没开始处理，等待方就会在「最新名单还没生效」
+        的时候被放行）。"""
+        if clear:
+            self._sb_hooks = {}
+            self._sb_routes = {}
+            self._sb_observers = 0
+        if self._sb_thread is None and (sb_list or self.sandbox is not None):
+            self._sb_thread = threading.Thread(target=self._sb_worker,
+                                               daemon=True)
+            self._sb_thread.start()
+        with self._sb_submit_lock:
+            self._sb_seq += 1
+            self._sb_idle.clear()
+            try:
+                while True:
+                    self._sb_q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._sb_q.put_nowait((self._sb_seq, list(sb_list)))
+            except queue.Full:
+                # 提交已互斥、队列 maxsize=1 且刚清空，理论到不了；兜底不抛。
+                # 这一份没排上队，_sb_idle 不会为它置位——等待方按超时处理
+                self.log("PLUGIN_SANDBOX_SUBMIT_DROP")
+
+    def _sb_worker(self):
+        """常驻工作线程：取名单 → 加载 → 置 _sb_idle。整段绝不向调用线程
+        抛任何东西。只有「处理的就是最新提交的那一份」才置空闲。"""
+        while True:
+            seq, sb_list = self._sb_q.get()
+            while True:     # 积压的旧名单作废，只处理最新一份
+                try:
+                    seq, sb_list = self._sb_q.get_nowait()
+                except queue.Empty:
+                    break
+            try:
+                self._sandbox_load(sb_list)
+            except Exception as e:
+                self.log("PLUGIN_SANDBOX_LOAD_FAIL %r" % e)
+            finally:
+                with self._sb_submit_lock:
+                    if seq == self._sb_seq:
+                        self._sb_idle.set()
+
+    def sandbox_wait(self, timeout=None):
+        """等工作线程空下来（测试与收尾用；正式路径不要调）。
+        工作线程没起过就直接返回 True。"""
+        if self._sb_thread is None:
+            return True
+        return self._sb_idle.wait(timeout)
+
+    def _sandbox_load(self, sb_list):
+        """真正加载沙箱那一拨（只在工作线程上跑，所以不需要锁）。
+        成败名单先拼好新对象再整体赋值（回复链线程在读它们）。"""
+        if not sb_list:
+            # 名单空了（全部停用/关掉开关）：沙箱在跑就停，不留宿主进程
+            self._sb_loaded = set()
+            self._sb_failed = {}
+            if self.sandbox is not None:
+                try:
+                    self.sandbox.stop()
+                except Exception:
+                    pass
+            return
+        sb = self._ensure_sandbox()
+        names = [e["name"] for e in sb_list]
+        perms = {e["name"]: {"declared": bool((e.get("pp") or {}).get("declared")),
+                             "enforced": list((e.get("pp") or {}).get("enforced") or ())}
+                 for e in sb_list}
+        try:
+            res = sb.load(names, BUILTIN_DIR, USER_DIR, perms)
+        except qq_plugin_sandbox.SandboxDown as e:
+            # 这一拨沙箱插件本次全部没加载（同进程那拨不受影响）
+            self.log("PLUGIN_SANDBOX_SKIP method=load reason=%s error=%s"
+                     % (sb.state().get("state"), e))
+            self._sb_loaded = set()
+            self._sb_failed = {}
+            return
+        except qq_plugin_sandbox.SandboxTimeout as e:
+            self.log("PLUGIN_SANDBOX_LOAD_FAIL %r" % e)
+            self._sb_loaded = set()
+            self._sb_failed = {}
+            return
+        results = (res or {}).get("results") or {}
+        loaded, failed = set(), {}
+        hooks, routes = {}, {}
+        for name in names:
+            r = results.get(name) or {}
+            if r.get("ok"):
+                loaded.add(name)
+                hooks[name] = set(r.get("hooks") or [])
+                routes[name] = set(r.get("routes") or [])
+            else:
+                failed[name] = str(r.get("error") or "加载失败")
+                self.log("PLUGIN_LOAD_FAIL %s %s" % (name, failed[name]))
+        self._sb_hooks = hooks
+        self._sb_routes = routes
+        self._sb_observers = int((res or {}).get("observers") or 0)
+        self._sb_loaded = loaded
+        self._sb_failed = failed
+        self.log("PLUGINS_SANDBOX loaded=%s failed=%s state=%s"
+                 % (",".join(n for n in names if n in loaded) or "-",
+                    ",".join(n for n in names if n in failed) or "-",
+                    sb.state().get("state")))
+
+    def _ensure_sandbox(self):
+        """第一次有沙箱插件时才创建 PluginSandbox，登记全部反向处理器并挂
+        on_ready（宿主崩溃自动重启后借它把插件装回去）。"""
+        if self.sandbox is not None:
+            return self.sandbox
+        import qq_common as C
+        log_dir = C.logs_dir()
+        try:
+            os.makedirs(log_dir, exist_ok=True)
+        except OSError:
+            pass
+        sb = qq_plugin_sandbox.PluginSandbox(
+            log_fn=self.log,
+            stderr_path=os.path.join(log_dir, "plugin_host.log"))
+        self._register_reverse_handlers(sb)
+        sb.on_ready = self._on_sandbox_ready
+        self.sandbox = sb
+        return sb
+
+    def _on_sandbox_ready(self):
+        """PluginSandbox 每次拉起成功后调（跑在拉起它的线程上）。当前线程
+        就是工作线程时直接返回——这次拉起是工作线程自己的 sandbox.load()
+        发起的，它随后会加载；否则（崩溃自动重启）把插件装回去（名单没变，
+        不清钩子表：见 _sandbox_submit）。整段 try/except 只记日志。"""
+        try:
+            if threading.current_thread() is self._sb_thread:
+                return
+            self._sandbox_submit(list(self._sb_list), clear=False)
+        except Exception as e:
+            self.log("PLUGIN_SANDBOX_READY_HOOK_FAIL %r" % e)
+
+    def _sb_ready(self):
+        """沙箱此刻能不能收调用（宿主在 ready 态）。只读，不抛。"""
+        try:
+            return self.sandbox is not None and \
+                self.sandbox.state().get("state") == "ready"
+        except Exception:
+            return False
+
+    def _sb_skip(self, method):
+        """沙箱没接住这次分发（宿主不在 ready）：记一行 SKIP。同一个方法
+        60 秒内只记一行——宿主退避 / 放弃期间观察泵每 3 秒就来一次，逐条记
+        会把日志刷满（D2 审查应-3）。"""
+        now = time.time()
+        last = self._sb_skip_last.get(method)
+        if last is not None and now - last < 60:
+            return
+        self._sb_skip_last[method] = now
+        try:
+            state = self.sandbox.state().get("state")
+        except Exception:
+            state = "?"
+        self.log("PLUGIN_SANDBOX_SKIP method=%s state=%s" % (method, state))
+
+    # ---- 反向执行器（登记给 sandbox.register_reverse；在 agent 的小池线程
+    #      里跑，绝不去拿 agent 的 _PLUGIN_LOCK） ----
+    #
+    # 信任边界：反向请求带的插件名是宿主进程打的、未经认证的声明（同一个
+    # 宿主进程里的插件蓄意伪造得了——共用宿主进程模型的既定取舍）。按它查
+    # 清单做权限检查是防呆、不是防恶意。
+    # 两条约束：① 每个处理器都必须有界——daemon 客户端自带超时（普通 15 秒、
+    # 发图/发语音 90 秒）、search_web 最多约 40 秒、call_model 被夹在
+    # _CAP_MODEL_BUDGET_MAX 内，这里不再引入任何没有超时的等待；
+    # ② 回给宿主的结果必须 JSON 无损——dict 的键一律是字符串（整数键过一遍
+    # JSON 会变字符串），group_names 在 cap 里就已归一。
+
+    def _perm_deny_log(self, name, method, pid, reason=None):
+        """PLUGIN_PERM_DENY 一行（同一插件同一方法只打一行，沿用
+        _PERM_DENY_LOGGED 去重；reason 用于 unknown_plugin 之类）。"""
+        if (name, method) in _PERM_DENY_LOGGED:
+            return
+        _PERM_DENY_LOGGED.add((name, method))
+        self.log("PLUGIN_PERM_DENY name=%s method=%s perm=%s%s"
+                 % (name, method, pid if pid is not None else "-",
+                    (" reason=%s" % reason) if reason else ""))
+
+    def _denied(self, name, method, pid):
+        """构造 denied 异常（文案与 PluginAPI._guard 一致；宿主侧会把它
+        落成 SandboxDenied＝PermissionError 子类，插件两种模式都接得住）。"""
+        return qq_plugin_sandbox.SandboxRemote(
+            "denied", "插件 %s 未声明权限 %s（manifest permissions），"
+                      "禁止调用 api.%s()" % (name, pid, method))
+
+    def _known_sandbox_plugin(self, name):
+        """插件名是否在当前沙箱名单里（宿主打的名字未经认证：不在名单里的
+        一律拒绝）。"""
+        return any(e.get("name") == name for e in self._sb_list)
+
+    def _register_reverse_handlers(self, sb):
+        """API_PERMS 的每个方法名与 daemon.* 各登记一个入口（方法名用
+        闭包绑死）。"""
+        for method in qq_plugin_proto.API_PERMS:
+            sb.register_reverse(
+                method, (lambda m: lambda p, a:
+                         self._reverse_api(p, m, a or {}))(method))
+        for dname in qq_plugin_proto.DAEMON_ALLOW:
+            sb.register_reverse(
+                "daemon." + dname, (lambda d: lambda p, a:
+                                    self._reverse_daemon(p, d, a or {}))(dname))
+
+    def _reverse_api(self, p, method, args):
+        """PluginAPI 动作类方法的反向执行入口。"""
+        pid = qq_plugin_proto.API_PERMS.get(method)
+        if not self._known_sandbox_plugin(p):
+            self._perm_deny_log(p, method, pid, reason="unknown_plugin")
+            raise qq_plugin_sandbox.SandboxRemote(
+                "denied", "插件 %s 不在沙箱名单里，禁止调用 api.%s()" % (p, method))
+        pp = self._pp.get(p)
+        if not qq_plugin_proto.perm_allowed(pp, pid):
+            self._perm_deny_log(p, method, pid)
+            raise self._denied(p, method, pid)
+        if method == "send":
+            return _api_send(self.daemon, args.get("chat_type"),
+                             args.get("chat_id"), args.get("texts"))
+        if method == "send_image":
+            return _api_send_image(self.daemon, args.get("chat_type"),
+                                   args.get("chat_id"), args.get("file_path"),
+                                   caption=args.get("caption"))
+        if method == "send_voice":
+            return _api_send_voice(self.daemon, args.get("chat_type"),
+                                   args.get("chat_id"), args.get("file_path"),
+                                   text=args.get("text"))
+        if method == "set_msg_reaction":
+            return _api_set_msg_reaction(self.daemon, args.get("message_id"),
+                                         args.get("emoji_id"),
+                                         on=args.get("on", True))
+        if method == "get_voice_file":
+            return _api_get_voice_file(self.daemon, args.get("message_id"))
+        if method == "set_qq_status":
+            return _api_set_qq_status(self.daemon, args.get("kind"))
+        if method == "set_typing":
+            return _api_set_typing(self.daemon, args.get("user_id"),
+                                   on=args.get("on", True))
+        if method == "store":
+            return self.data_store(p, args.get("key"), args.get("value"))
+        if method == "load":
+            return self.data_load(p, args.get("key"), args.get("default"))
+        if method == "setting":
+            return self.setting(p, args.get("key"), args.get("default"))
+        if method == "log":
+            return self.log("PLUGIN[%s] %s" % (p, args.get("msg")))
+        if method == "owner_qq":
+            return self.cap_owner_qq()
+        if method == "call_model":
+            return self.cap_call_model(args.get("messages"),
+                                       route=args.get("route") or "plugin",
+                                       budget_sec=args.get("budget_sec"))
+        if method == "history":
+            return self.cap_history(args.get("chat_type"), args.get("chat_id"),
+                                    limit=args.get("limit", 30))
+        if method == "group_names":
+            return self.cap_group_names()
+        if method == "search_web":
+            return self.cap_search_web(args.get("query"))
+        if method == "enabled_groups":
+            return self.cap_enabled_groups()
+        raise qq_plugin_sandbox.SandboxRemote(
+            "noent", "agent 侧没有实现反向方法 %s" % method)
+
+    def _reverse_daemon(self, p, dname, args):
+        """daemon 代理（tick 参数上的白名单方法）的反向执行入口。实参只取
+        宿主 _DaemonProxy._PARAMS[dname] 里有的键（防插件进程乱塞关键字
+        参数）；send_voice 当作 send_record 的别名。"""
+        pid = qq_plugin_proto.DAEMON_ALLOW.get(dname)
+        if not self._known_sandbox_plugin(p):
+            self._perm_deny_log(p, "daemon." + dname, pid,
+                                reason="unknown_plugin")
+            raise qq_plugin_sandbox.SandboxRemote(
+                "denied", "插件 %s 不在沙箱名单里，禁止调用 daemon.%s()"
+                          % (p, dname))
+        if not qq_plugin_proto.perm_allowed(self._pp.get(p), pid):
+            self._perm_deny_log(p, "daemon." + dname, pid)
+            raise qq_plugin_sandbox.SandboxRemote(
+                "denied", "插件 %s 未声明权限 %s（manifest permissions），"
+                          "禁止调用 daemon.%s()" % (p, pid, dname))
+        if self.daemon is None:
+            raise RuntimeError("发送通道未就绪（agent 尚未连接 daemon）")
+        import qq_plugin_host as _phost
+        keys = _phost._DaemonProxy._PARAMS.get(dname, ())
+        kwargs = {k: v for k, v in args.items() if k in keys}
+        fn = getattr(self.daemon, "send_record" if dname == "send_voice"
+                     else dname)
+        return fn(**kwargs)
+
+    # ---- 给 agent 的新接口（全部带 try/except，不向调用点抛沙箱异常） ----
+
+    def is_sandbox(self, name):
+        """插件当前是否分拨在沙箱里。"""
+        return self._known_sandbox_plugin(name)
+
+    def has_hook(self, name, kind):
+        """插件有没有登记某类钩子（同进程或沙箱）。"""
+        try:
+            return bool(self.hooks.get(name, {}).get(kind)) or \
+                kind in (self._sb_hooks.get(name) or ())
+        except Exception:
+            return False
+
+    def has_route(self, name, method):
+        """插件有没有登记某条 route（同进程或沙箱）。"""
+        try:
+            return bool((self.routes.get(name) or {}).get(method)) or \
+                method in (self._sb_routes.get(name) or ())
+        except Exception:
+            return False
+
+    def call_route(self, name, method, args):
+        """调用插件的 route 处理器。没登记返回 None；登记了返回处理器结果
+        （dict 原样，其它类型包成 {"ok": True, "data": 结果}）；处理器抛异常
+        或沙箱异常返回 {"ok": False, "error": "…"}（说明截 300 字）。"""
+        fn = (self.routes.get(name) or {}).get(method)
+        if fn is not None:
+            try:
+                r = fn(args if isinstance(args, dict) else {})
+            except Exception as e:
+                return {"ok": False, "error": repr(e)[:300]}
+            return r if isinstance(r, dict) else {"ok": True, "data": r}
+        if method in (self._sb_routes.get(name) or ()) and \
+                self.sandbox is not None:
+            try:
+                r = self.sandbox.route(name, method,
+                                       args if isinstance(args, dict) else {})
+            except qq_plugin_sandbox.SandboxDown:
+                return {"ok": False,
+                        "error": "插件宿主未运行：%s"
+                                 % self.sandbox.state().get("state")}
+            except qq_plugin_sandbox.SandboxError as e:
+                return {"ok": False, "error": str(e)[:300]}
+            return r if isinstance(r, dict) else {"ok": True, "data": r}
+        return None
+
+    def run_tick_now(self, name, daemon):
+        """手动触发一轮 tick（/admin/bili-run 用）：起一个 daemon 线程跑，
+        不占调用线程。没登记 tick 返回 False。"""
+        fn = self.hooks.get(name, {}).get("tick")
+        if callable(fn):
+            def _run_same():
+                try:
+                    fn(daemon)
+                except Exception as e:
+                    self.log("PLUGIN_TICK_FAIL %s %r" % (name, e))
+            threading.Thread(target=_run_same, daemon=True).start()
+            return True
+        if "tick" in (self._sb_hooks.get(name) or ()) and \
+                self.sandbox is not None:
+            def _run_sb():
+                try:
+                    self.sandbox.tick(only=name)
+                except Exception as e:
+                    self.log("PLUGIN_TICK_FAIL %s %r" % (name, e))
+            threading.Thread(target=_run_sb, daemon=True).start()
+            return True
+        return False
+
+    def call_function(self, name, fn, args=None, default=None):
+        """直调沙箱插件模块里的函数（weather 桥用）。只对沙箱插件有意义：
+        同进程插件、任何异常都返回 default。"""
+        try:
+            if not self.is_sandbox(name) or self.sandbox is None:
+                return default
+            return self.sandbox.call(name, fn, args if args is not None else {})
+        except Exception:
+            return default
+
+    def sandbox_state(self):
+        """只读状态（D3 的管理台端点会用，本单先把接口备好）：总开关、
+        沙箱状态机、沙箱插件成败名单（按 _sb_list 顺序）、同进程已加载名单。"""
+        enabled = _sandbox_enabled()
+        if self.sandbox is None:
+            return {"enabled": enabled, "state": "off", "plugins": [],
+                    "process": sorted(self._loaded_names)}
+        try:
+            st = dict(self.sandbox.state())
+        except Exception:
+            st = {"state": "off", "pid": None, "crashes": 0, "restarts": 0,
+                  "started_at": None, "last_error": None}
+        plugins = []
+        for e in self._sb_list:
+            n = e.get("name")
+            plugins.append({"name": n, "loaded": n in self._sb_loaded,
+                            "error": str(self._sb_failed.get(n, ""))})
+        out = {"enabled": enabled}
+        out.update(st)
+        out["plugins"] = plugins
+        out["process"] = sorted(self._loaded_names)
+        return out
+
     # ---- 运行时钩子 ----
 
     def run_ticks(self, daemon):
@@ -495,12 +1101,20 @@ class PluginHost:
                 fn(daemon)
             except Exception as e:
                 self.log("PLUGIN_TICK_FAIL %s %r" % (name, e))
+        if any("tick" in h for h in self._sb_hooks.values()) and \
+                self.sandbox is not None:
+            try:
+                self.sandbox.tick()
+            except qq_plugin_sandbox.SandboxDown:
+                self._sb_skip("tick")
+            except qq_plugin_sandbox.SandboxError as e:
+                self.log("PLUGIN_TICK_FAIL sandbox %s" % e)
 
     def inject_all(self, chat_type, chat_id, sender_id=None, sender_name=None):
-        """汇总所有启用插件的上下文注入块。
+        """汇总所有启用插件的上下文注入块（同进程拨＋沙箱拨，按扫描顺序拼接）。
         sender_id/name 可选：有发言者上下文时传入（member_profiles 等插件用）；
         不支持 kwarg 的旧式注入函数按 (ct, cid) 调用（兼容）。"""
-        out = []
+        out = {}
         for name in list(self.hooks.keys()):
             fn = self.hooks[name].get("inject")
             if not fn:
@@ -512,10 +1126,32 @@ class PluginHost:
                 except TypeError:
                     s = str(fn(chat_type, chat_id) or "")
                 if s.strip():
-                    out.append(s.strip())
+                    out[name] = s.strip()
             except Exception as e:
                 self.log("PLUGIN_INJECT_FAIL %s %r" % (name, e))
-        return "\n".join(out)
+        sb_texts = {}
+        if any("inject" in h for h in self._sb_hooks.values()) and \
+                self.sandbox is not None:
+            # sandbox.inject 内部已有 5 秒超时，这里不再包一层等待
+            try:
+                r = self.sandbox.inject(chat_type, chat_id,
+                                        sender_id=sender_id,
+                                        sender_name=sender_name)
+                sb_texts = (r or {}).get("texts") or {}
+            except qq_plugin_sandbox.SandboxDown:
+                self._sb_skip("inject")
+            except qq_plugin_sandbox.SandboxError as e:
+                self.log("PLUGIN_INJECT_FAIL sandbox %s" % e)
+        # 按扫描顺序（＝self.manifests 的键序）拼接两边的结果；
+        # 只有同进程拨时键序与旧实现（hooks 插入序）一致，输出逐字节相同
+        merged = []
+        for name in self.manifests:
+            t = out.get(name)
+            if t is None:
+                t = sb_texts.get(name)
+            if t:
+                merged.append(t)
+        return "\n".join(merged)
 
     def on_message_all(self, msg):
         """把即将处理的消息广播给所有声明了 on_message 的插件（只读观察）。
@@ -529,10 +1165,24 @@ class PluginHost:
                 fn(msg)
             except Exception as e:
                 self.log("PLUGIN_ONMSG_FAIL %s %r" % (name, e))
+        if any("on_message" in h for h in self._sb_hooks.values()) and \
+                self.sandbox is not None:
+            # 跨进程只能走 JSON：交副本（default=str 兜住非 JSON 值），
+            # 不把 agent 的原 dict 对象交出去
+            try:
+                copy = json.loads(json.dumps(msg, default=str))
+                self.sandbox.on_message(copy)
+            except qq_plugin_sandbox.SandboxDown:
+                self._sb_skip("on_message")
+            except qq_plugin_sandbox.SandboxError as e:
+                self.log("PLUGIN_ONMSG_FAIL sandbox %s" % e)
 
     def has_observers(self):
-        """是否有插件注册了全量观察（没有则 agent 跳过 /observe 拉取，零开销）。"""
-        return any(h.get("observe") for h in self.hooks.values())
+        """是否有插件注册了全量观察（没有则 agent 跳过 /observe 拉取，零开销）。
+        沙箱那一拨只在宿主 ready 时才算有——宿主退避 / 放弃期间拉来的观察消息
+        没人接得住，agent 不必白拉（D2 审查应-3）。"""
+        return any(h.get("observe") for h in self.hooks.values()) or \
+            (self._sb_observers > 0 and self._sb_ready())
 
     def observe_all(self, msg):
         """把全量观察消息广播给声明了 on_observe 的插件（只读；单个异常不影响）。"""
@@ -544,6 +1194,14 @@ class PluginHost:
                 fn(msg)
             except Exception as e:
                 self.log("PLUGIN_OBSERVE_FAIL %s %r" % (name, e))
+        if self._sb_observers > 0 and self.sandbox is not None:
+            try:
+                copy = json.loads(json.dumps(msg, default=str))
+                self.sandbox.observe(copy)
+            except qq_plugin_sandbox.SandboxDown:
+                self._sb_skip("observe")
+            except qq_plugin_sandbox.SandboxError as e:
+                self.log("PLUGIN_OBSERVE_FAIL sandbox %s" % e)
 
     def load_all_if_changed(self):
         """热加载触发：state 文件变化 OR 插件目录集合变化（新装/卸载插件文件

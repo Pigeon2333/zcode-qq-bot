@@ -1316,6 +1316,26 @@ def load_persona_collection():
 import qq_plugins as _qp
 
 PLUGIN_HOST = _qp.PluginHost(log_fn=out)
+# 宿主能力注入（WP-16 插件沙箱）：同进程 PluginAPI 的六个新方法与沙箱反向
+# 执行器共用这批回调。都用 lambda 晚绑定——search_web / owner_qq /
+# GROUP_WL_PATH 定义在本文件更后面，调用时模块已加载完。
+#   call_glm_with_fallback 返回 (模型, 文本)，取文本；预算在宿主侧已被夹到
+#   协议上界，没传时这里解析 plugin 路由的默认预算再夹一次（该路由的默认
+#   预算只有这里够得着，且默认 200 秒会超过宿主等反向应答的 120 秒上限）。
+#   search_web 返回 (文本, 来源)，取文本；groups 是群白名单里的群号列表。
+PLUGIN_HOST.caps.update(
+    model=lambda messages, route, budget_sec: call_glm_with_fallback(
+        messages,
+        budget_sec=(min(budget_sec, _qp.PluginHost._CAP_MODEL_BUDGET_MAX)
+                    if budget_sec is not None else
+                    min(_route_budget_sec(route),
+                        _qp.PluginHost._CAP_MODEL_BUDGET_MAX)),
+        route=route)[1],
+    search=lambda q: search_web(q)[0],
+    owner_qq=lambda: owner_qq(),   # owner_qq 定义在后面：也走晚绑定（直接传函数对象会在 import 时 NameError）
+    groups=lambda: [str(g) for g in
+                    ((load_json_const(GROUP_WL_PATH, {}) or {}).get("groups")
+                     or [])])
 # 主循环并行后 inject_all/on_message_all（工作线程）与 run_ticks/observe_all
 # （定时器线程）会并发进宿主：agent 侧一把锁把两类调用串行化（锁只包住
 # 钩子分发本身；插件钩子内部不该调模型/发网络——宿主文件不在本单改动范围，
@@ -3400,8 +3420,16 @@ _WEATHER_BRIDGE = {"mod": None}
 
 
 def _weather_proactive_bridge():
-    """主动消息的天气素材行 → weather 插件 context_line()（未启用返回空）。"""
+    """主动消息的天气素材行 → weather 插件 context_line()（未启用返回空）。
+    WP-16：weather 分拨在沙箱时改走宿主的 call（跨进程拿不到函数对象）；
+    同进程时原有代码一字不动（它自己另载一份模块、带独立缓存，既有行为）。"""
     try:
+        is_sandbox = getattr(PLUGIN_HOST, "is_sandbox", None)
+        if callable(is_sandbox) and is_sandbox("weather"):
+            call_function = getattr(PLUGIN_HOST, "call_function", None)
+            if not callable(call_function):
+                return ""
+            return call_function("weather", "context_line", default="") or ""
         if "weather" not in PLUGIN_HOST.hooks:
             return ""
         if _WEATHER_BRIDGE["mod"] is None:
@@ -11366,21 +11394,15 @@ class AdminHandler(BaseHTTPRequestHandler):
             args = body.get("args") if isinstance(body.get("args"), dict) else {}
             if not name or not method:
                 return self._reply(400, {"ok": False, "error": "缺少 name/method"})
-            fn = None
-            try:
-                import qq_plugins as _qp
-                host = getattr(_qp, "_ACTIVE_HOST", None)
-                fn = (host.routes.get(name, {}) or {}).get(method) if host else None
-            except Exception:
-                fn = None
-            if fn is None:
+            # WP-16：分发只认 PluginHost（同进程直调、沙箱转发都在里面）。
+            # 假宿主（既有冒烟往调用点塞的桩）没有 call_route 时走「没有这
+            # 个方法」的原有分支，不让桩抛 AttributeError 改变走向。
+            call_route = getattr(PLUGIN_HOST, "call_route", None)
+            res = call_route(name, method, args) if callable(call_route) else None
+            if res is None:
                 return self._reply(404, {"ok": False,
                                          "error": "插件未注册该方法（未安装/未启用/名字错）"})
-            try:
-                res = fn(args)
-                return self._reply(200, res if isinstance(res, dict) else {"ok": True, "data": res})
-            except Exception as e:
-                return self._reply(200, {"ok": False, "error": repr(e)[:300]})
+            return self._reply(200, res)
         if urllib.parse.urlsplit(self.path).path == "/admin/pause":
             n = int(self.headers.get("Content-Length") or 0)
             try:
@@ -11418,16 +11440,19 @@ class AdminHandler(BaseHTTPRequestHandler):
             out("AGENT_PIN_SET %s" % ck)
             return self._reply(200, {"ok": True, "pinned": ck})
         if urllib.parse.urlsplit(self.path).path == "/admin/bili-run":
-            if "bili_scroll" not in PLUGIN_HOST.hooks:
+            # WP-16：判定与触发都走 PluginHost 的新接口；假宿主（既有冒烟的
+            # 桩）没有这两个方法时按「插件未启用」走，不让桩抛 AttributeError
+            has_hook = getattr(PLUGIN_HOST, "has_hook", None)
+            registered = bool(callable(has_hook) and has_hook("bili_scroll", "tick"))
+            if not registered:
                 return self._reply(200, {"ok": False,
                                          "error": "B 站刷视频插件未启用（插件页开启后可用）"})
-            fn = PLUGIN_HOST.hooks["bili_scroll"].get("tick")
-            if not callable(fn):
-                return self._reply(200, {"ok": False, "error": "插件未注册节拍"})
             d = _ADMIN_DAEMON.get("d")
             if d is None:
                 return self._reply(200, {"ok": False, "error": "daemon 未就绪，稍后再试"})
-            threading.Thread(target=fn, args=(d,), daemon=True).start()
+            run_tick_now = getattr(PLUGIN_HOST, "run_tick_now", None)
+            if not callable(run_tick_now) or not run_tick_now("bili_scroll", d):
+                return self._reply(200, {"ok": False, "error": "插件未注册节拍"})
             return self._reply(200, {"ok": True, "note": "已在后台跑一轮"})
         if urllib.parse.urlsplit(self.path).path == "/admin/chatimport-learn":
             # 聊天记录学习：读隔离库采样 → LLM 消化 → 人设草稿 + 记忆候选。
