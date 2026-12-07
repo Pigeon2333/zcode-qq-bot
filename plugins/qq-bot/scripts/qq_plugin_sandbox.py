@@ -72,8 +72,11 @@ def list_tree(root_pid):
     提供程序，实测 2–5 秒，而且加载失败的那一刻连普通子进程都杀不掉、
     直接返回 1（更新脚本的注释里记着同一个坑，见 qq_update.py）。
     只认「创建时刻不早于父进程」的父子关系：快照里的父进程号可能已被别的
-    进程重用，光看它会把无关进程算成后代。父进程已经退出的孤儿后代不在
-    结果里（它和已经不存在的父进程号连不上）。"""
+    进程重用，光看它会把无关进程算成后代。
+    能找到哪些后代：顺着「父进程号」一路连得上的。父进程刚退出、进程对象还没
+    被收割的那一小段时间里它仍在快照里，后代照样连得上、也会被带走；父进程
+    对象被收割（最后一个句柄关掉）之后，它的后代就成了找不到的孤儿，不在
+    结果里。"""
     root = int(root_pid)
     if os.name != "nt":
         return [(root, None)]
@@ -195,7 +198,11 @@ class PluginSandbox:
     GIVEUP_WINDOW = 600      # 崩溃计数窗口（秒）
     STUCK_MSG_TIMEOUTS = 3   # ready 下连续消息链超时次数 → 杀进程重启
     POOL_SIZE = 3            # 反向请求小池的线程数（并发执行 handler）
-    WQ_MAX = 64              # 单个会话的待写队列上限（宿主不读 stdin 时的积压上限）
+    # 单个会话的待写队列上限（宿主不读 stdin 时的积压上限）。按条数限：64 条 ×
+    # 单条上限 8 MB 的理论最坏约 512 MB，实际到不了——宿主不读时消息链上的调用
+    # 连续 3 次超时（每次 5 秒）就会结束它，队列里最多积几条；定时回调与页面接口
+    # 超时即结束。真要再收紧就改成按字节数限幅
+    WQ_MAX = 64
 
     def __init__(self, log_fn=print, parent_pid=None, stderr_path=None,
                  timing=None, cmd=None):
@@ -414,6 +421,18 @@ class PluginSandbox:
         except SandboxError as e:
             self._last_error = "启动 ping 未应答: %s" % e
             self._on_crash(self._last_error, proc=proc)
+            # 兜底（收口审查应当修-1）：状态已是 stopped / gave_up 时 _on_crash 直接
+            # 返回、不作废会话。stop() 那条路它自己会把进程收掉；别的途径把状态
+            # 置成 gave_up 时刚起的这个进程就没人收了——它还挂在实例上的话在这里收
+            drop = None
+            with self._life:
+                if self._proc is proc:
+                    _, drop = self._detach(proc)
+            if drop is not None:
+                self._log("PLUGIN_SANDBOX_LAUNCH_ABORT",
+                          "reason=%s pid=%d state=%s（启动 ping 未应答：收掉刚起的进程）"
+                          % (why, proc.pid, self._state))
+                self._end_session(drop, "插件宿主会话已更换", "启动 ping 未应答")
             return False
         stale = False
         with self._life:
@@ -470,6 +489,10 @@ class PluginSandbox:
         self._wq = None
         self._gen += 1
         if cur is not None:
+            # 已经退出的旧进程在这里摘掉（收口审查应当修-2）：Popen 对象握着进程
+            # 句柄，列表只增不减的话句柄会随启停次数一直累积；还活着的（正在被
+            # 后台结束）留在表里，等调用方核对
+            self._retired = [p for p in self._retired if p.poll() is None]
             self._retired.append(cur)
         if wq is not None:
             try:

@@ -26,7 +26,8 @@
         协议管道时新会话照常可用且 state()/stop() 不卡（Y-orphan）、
         stop() 与崩满落进重启窗口时拉起被放弃（Y-window）、强杀带走整棵
         进程树且不依赖 taskkill（Y-tree）、杀进程不占调用线程与状态锁
-        （Y-async）、反向错误应答的超长兜底（Y-reserr）。
+        （Y-async）、反向错误应答的超长兜底（Y-reserr）、已交出去结束的
+        进程表不随启停次数累积（Y-retired）。
 
 隔离（照 _smoke_plugin_perms.py 的做法）：QQBOT_DATA_DIR 指一次性临时目录；
 不联网；测试插件全部现写在临时目录；不读生产数据目录与 ~/.zcode；
@@ -1732,6 +1733,46 @@ def y_window():
     sb.stop()
     sb2.stop()
 
+    # ③ 拉起期间状态被置成 gave_up（注入；生产里 gave_up 只会经 _on_crash 设置、
+    # 那条路自己会作废会话）、随后启动 ping 没应答：刚起的进程也要被收掉
+    # （收口审查应当修-1——_on_crash 对 gave_up 态直接返回，没人收它）
+    sb3 = mk_sandbox("slowping", timing_extra=dict(START_TIMEOUT=1))   # ping 要 2.5 秒才答
+    orig_call = sb3._call
+
+    def _call_inject(method, args, timeout, allow_starting=False):
+        if method == "ping":
+            with sb3._life:
+                sb3._state = "gave_up"          # 模拟别的途径把状态置成「已放弃」
+        return orig_call(method, args, timeout, allow_starting=allow_starting)
+
+    sb3._call = _call_inject
+    sb3.start()
+    launched = list(sb3._retired)
+    chk("Y-window-5 ping 没应答且状态已是 gave_up：刚起的进程被收掉（不挂在实例上）",
+        sb3._proc is None and len(launched) == 1,
+        {"还挂在实例上": sb3._proc is not None, "交出去结束的个数": len(launched)})
+    chk("Y-window-6 那个进程 15 秒内退出、状态仍是 gave_up",
+        _retired_dead(sb3, 15) and sb3.state()["state"] == "gave_up", sb3.state())
+    sb3.stop()
+
+
+def y_retired():
+    """Y-retired（收口审查应当修-2）：反复启停同一个实例，「已交出去结束的进程」
+    表不随启停次数累积——已经退出的在下次摘会话时摘掉（Popen 对象握着进程句柄）。"""
+    sb = mk_sandbox("echo")
+    ok = True
+    for _ in range(3):
+        sb.start()
+        wait_state(sb, "ready", timeout=15)
+        sb.stop()
+        if not _retired_dead(sb, 15):
+            ok = False
+            break
+    chk("Y-retired 启停三轮之后表里只剩最近一个（已退出的被摘掉）",
+        ok and sb.state()["state"] == "stopped" and len(sb._retired) == 1
+        and all(p.poll() is not None for p in sb._retired),
+        [(p.pid, p.poll()) for p in sb._retired])
+
 
 def y_orphan():
     """Y-orphan（二轮复审必须修-2）：插件起了继承协议管道两端的长命孙进程
@@ -1931,7 +1972,8 @@ def y_reserr():
 
 
 def group_y():
-    for fn in (y_restart, y_window, y_tree, y_orphan, y_async, y_reserr):
+    for fn in (y_restart, y_window, y_tree, y_orphan, y_async, y_reserr,
+               y_retired):
         try:
             fn()
         except Exception as e:
