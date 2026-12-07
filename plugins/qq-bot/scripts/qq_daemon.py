@@ -691,6 +691,11 @@ def extract_message_info(segments, self_id, chat_ctx=("", "")):
                 # 本身不进文本（at_me 已标记，保持裸@检测的空文本约定）
                 _nm = str(d.get("name") or "").strip()
                 texts.append(("@%s" % _nm) if _nm else ("@QQ:%s" % qq))
+                # 被@的其它人（2026-12-07）：QQ 号与渲染用的名字各记一份——
+                # 名字为空＝这一段渲染成了「@QQ:号码」，_resolve_at_names
+                # 会用群成员列表把它换成群名片/昵称
+                info.setdefault("at_other_qq", []).append(qq)
+                info.setdefault("at_other_name", []).append(_nm)
         elif t == "image":
             info["image_urls"].append(str(d.get("url") or ""))
         elif t == "forward":
@@ -899,6 +904,10 @@ class Daemon:
         self._group_names_ts = 0.0
         self._friend_names = None      # {qq: nickname} 缓存
         self._friend_names_ts = 0.0
+        # 群成员显示名缓存 {群号: (时间戳, {qq: 显示名})}——@了别的群友时把
+        # 「@QQ:号码」换成名字用（2026-12-07 用户反馈：NapCat 的 at 段不带
+        # name，机器人只看到一串号码，看不懂「帮我@某某」）
+        self._at_name_cache = {}
         import qq_common as _qc
         self.ws = WSClient(
             ws_url, token,
@@ -1058,6 +1067,19 @@ class Daemon:
         info = extract_message_info(segments_of(ev.get("message")), self_id,
                                      (str(ev.get("chat_type") or ""),
                                       str(ev.get("chat_id") or "")))
+        # 被@且@了别的群友：把文本里的「@QQ:号码」换成群名片/昵称（机器人要
+        # 知道被@的是谁才看得懂「帮我@某某」）。没@机器人的消息一律不换。
+        # 本群的成员名单缓存是热的就直接换（纯计算）；是冷的则要调接口拉名单
+        # ——那必须在工作线程里做（回包靠 ws 收线程分发，在收线程上同步等
+        # ＝死等到超时），所以这条消息改走 _ingest_with_at_names：见下面
+        # _ingest_message 调用处。
+        _at_names_async = False
+        if chat_type == "group" and self._needs_at_names(info):
+            _table = self._at_name_table(group_id)
+            if _table is None:
+                _at_names_async = True
+            else:
+                self._resolve_at_names(info, _table)
         # QQ 发"图+文字"常被拆成两条消息（先文字条无图/先图条无字）——
         # 用户实测"这个真想买了"+遮光罩图：文字条无图走纯文本链，"这个"
         # 被上文食物顶替或瞎猜"图没加载"。合并（双向）：
@@ -1111,6 +1133,15 @@ class Daemon:
             # 超时，必须换线程拉，拉完再入库（该消息会晚几秒到达大脑）。
             threading.Thread(
                 target=self._ingest_with_forward, daemon=True,
+                args=(ev, chat_type, chat_id, chat_name, user_id,
+                      sender_name, info)).start()
+            return
+        if _at_names_async:
+            # 换 @ 的名字要先拉本群成员名单（缓存冷）：换线程拉、换完再入库。
+            # 这条消息会晚几百毫秒入箱——它本身有「延迟 2.5 秒入箱」的窗口，
+            # 落在这个窗口里
+            threading.Thread(
+                target=self._ingest_with_at_names, daemon=True,
                 args=(ev, chat_type, chat_id, chat_name, user_id,
                       sender_name, info)).start()
             return
@@ -1384,6 +1415,10 @@ class Daemon:
                                                      else ""))),
                 "at_me": info["at_me"],
                 "at_users": info["at_users"][:5],
+                "at_names": (info.get("at_names") or [])[:5],
+                # 被@的其它人（QQ 号，不含机器人自己）：agent 据此拼「@你和某某」，
+                # 不用再猜哪个是机器人
+                "at_others": [str(q) for q in (info.get("at_other_qq") or [])][:5],
                 "image_urls": info["image_urls"][:6],
                 "merged_nearby_image": bool(info.get("merged_nearby_image")),
                 "has_reply": info["has_reply"],
@@ -3457,6 +3492,117 @@ class Daemon:
             if tier:
                 return tier[0]
         return None, "群里没找到叫「%s」的人（可让我按QQ号来）" % w[:20]
+
+    _AT_NAME_TTL = 600          # 群成员显示名缓存有效期（秒）
+    _AT_NAME_RETRY = 60         # 拉取失败后的退避（秒）
+
+    def _at_name_table(self, group_id):
+        """群成员 QQ号→显示名表（群名片优先、昵称其次）——**只查缓存**。
+        缓存新鲜返回 {qq: 显示名}；没有或过期返回 None。不调任何接口：
+        这个函数可以在 ws 收线程上调。
+        返回 {} 表示「缓存里有、但一个人都没解析出来」；调用方据此直接按
+        「@QQ:号码」处理。"""
+        gid = str(group_id or "")
+        if not gid:
+            return None
+        with self.lock:
+            ent = self._at_name_cache.get(gid)
+        if not ent:
+            return None
+        age = time.time() - ent[0]
+        if age >= self._AT_NAME_TTL:
+            return None
+        if age >= self._AT_NAME_TTL - self._AT_NAME_RETRY:
+            return None             # 上次拉取失败的退避条目：当没有
+        return ent[1]
+
+    def _fetch_at_names(self, group_id):
+        """调 get_group_member_list 填充缓存，返回表；失败返回 None。
+        **只能在后台线程里调**：NapCat 的回包由 ws 收线程分发，在收线程上
+        同步等它＝死等到超时（2026-12-07 本单首版就栽在这里：名字换不出来、
+        还每条消息卡住整条收件管线 8 秒）。失败也记一条退避条目，别让每条
+        带 @ 的消息都去敲接口。"""
+        gid = str(group_id or "")
+        if not gid:
+            return None
+        try:
+            data = self._call_action("get_group_member_list",
+                                     {"group_id": int(gid)}, timeout=8)
+        except Exception:
+            with self.lock:
+                self._at_name_cache[gid] = (
+                    time.time() - (self._AT_NAME_TTL - self._AT_NAME_RETRY), {})
+            return None
+        names = {}
+        for m in (data if isinstance(data, list) else []):
+            if not isinstance(m, dict) or not m.get("user_id"):
+                continue
+            disp = str(m.get("card") or m.get("nickname") or "").strip()
+            if disp:
+                names[str(m["user_id"])] = disp[:24]
+        with self.lock:
+            self._at_name_cache[gid] = (time.time(), names)
+            # 条目数设个上限：长期运行、接触过的群很多时不无界增长
+            if len(self._at_name_cache) > 500:
+                for k in sorted(self._at_name_cache,
+                                key=lambda k: self._at_name_cache[k][0])[:100]:
+                    self._at_name_cache.pop(k, None)
+        return names
+
+    def _needs_at_names(self, info):
+        """这条消息是否需要换 @ 的名字：群聊、@了机器人、且 @ 的其它人里有
+        渲染成「@QQ:号码」的（at 段不带 name 的）。没 @ 机器人的消息一律不换
+        ——那是群友之间的对话，机器人不该去读群名片（范围只落在被@的消息上）。"""
+        if not info.get("at_me"):
+            return False
+        names = info.get("at_other_name") or []
+        return any(not str(n or "").strip() for n in names)
+
+    def _resolve_at_names(self, info, table):
+        """把这条消息里被@的「其它群友」从 QQ 号换成显示名（纯计算，不调接口）。
+        extract_message_info 已记下 at_other_qq / at_other_name（渲染用的名字，
+        at 段不带 name 时为空、文本里是「@QQ:号码」）。这里只给缺名字的人在
+        table 里查并替换文本里的占位；at 段自带 name 的原样保留。
+        占位替换带号码边界（后面不能再是数字）：两个号码互为前缀时
+        （10086 与 10086666），短的不会命中长的——否则第二个人会被渲染成
+        「甲乙丙666」这种错名。
+        info["at_names"]：被@的其它人的显示名，**与 at_others（QQ 号）逐位对应、
+        按 @ 的顺序**——查不到名字的那一位留空串；一个名字都没有时不设。
+        触发判定照旧用 info["at_users"]（QQ 号），这里不动它。
+        任何异常都吞掉：这条消息照旧按「@QQ:号码」处理。"""
+        try:
+            qqs = [str(q) for q in (info.get("at_other_qq") or [])]
+            if not qqs:
+                return info
+            names = [str(n or "") for n in (info.get("at_other_name") or [])]
+            names += [""] * (len(qqs) - len(names))       # 长度对齐（防御）
+            names = names[:len(qqs)]
+            table = table if isinstance(table, dict) else {}
+            names = [nm or str(table.get(q, "") or "") for q, nm in zip(qqs, names)]
+            text = str(info.get("text") or "")
+            for q, nm in zip(qqs, names):
+                if nm:
+                    text = re.sub(r"@QQ:%s(?!\d)" % re.escape(q),
+                                  "@" + nm.replace("\\", "\\\\"), text)
+            info["text"] = text
+            if any(names):
+                info["at_names"] = names[:5]
+        except Exception:
+            pass
+        return info
+
+    def _ingest_with_at_names(self, ev, chat_type, chat_id, chat_name,
+                              user_id, sender_name, info):
+        """被@且@了别的群友、而本群的成员名单缓存是冷的：在工作线程里拉名单、
+        换名字、再走常规入库（照合并转发的 _ingest_with_forward 先例）。
+        拉不到就按「@QQ:号码」入库——行为与换名字这个功能上线之前相同。"""
+        try:
+            self._resolve_at_names(info, self._fetch_at_names(chat_id))
+        except Exception as e:
+            out("AGENT_LOG {\"msg\": \"at_names_fetch_fail\", \"detail\": %s}"
+                % json.dumps(repr(e)[:120]))
+        self._ingest_message(ev, chat_type, chat_id, chat_name, user_id,
+                             sender_name, info)
 
     def _gadmin_human_err(self, e):
         """群管接口错误 → 人话（2026-11-13 用户实测：解禁管理员报

@@ -4048,6 +4048,31 @@ _PEER_NOTES = ("\n（对话关系判断：如果最近的对话是其他群友�
                "对话里是不是刚有同样的事、你已回应过：是的话就当调侃/起哄接一句"
                "轻的（或只挂表情回应），绝不再完整演一遍刚才那个情绪）")
 
+# 【现在】这句同时@了你和别的群友时追加的说明（只在被@且@了别人时出现）
+_AT_OTHER_NOTE = ("\n（被@的不止你：TA 这句同时@了你和另一位群友，那位群友的名字就写在上面。"
+                  "「帮我@某某」「@一下某某」「叫某某来」这类话，通常是在让你去艾特/喊那位群友——"
+                  "先看TA具体说了什么再判断是哪一种；如果是在让你找那位群友，要不要照做由你按人设"
+                  "和当时氛围自己决定，但回应的是TA这个请求本身，不要说TA没说要做什么）")
+
+
+def _at_others(msg):
+    """这条消息 @ 的「其它人」QQ 号列表（剔掉机器人自己）。
+    daemon 从 2026-12-07 起直接给出 at_others（它最清楚谁是机器人）；旧 daemon
+    的消息没有这个键，才按老办法剔：msg 自带 bot_qq → 应用配置的 bot_qq →
+    从前写死的那个号（最后兜底；读配置失败不影响这条消息的处理）。"""
+    if isinstance(msg.get("at_others"), list):
+        return [str(q) for q in msg["at_others"] if str(q)]
+    bot = str(msg.get("bot_qq") or "").strip()
+    if not bot:
+        try:
+            import qq_common as C
+            bot = str(C.load_app_config().get("bot_qq") or "").strip()
+        except Exception:
+            bot = ""
+    if not bot:
+        bot = "3126940548"
+    return [str(q) for q in (msg.get("at_users") or []) if str(q) != bot]
+
 # ---------------------------------------------------------------------------
 # 硬性规则整段。两种变体在模块顶层各算成一份完整字符串（含段内「设定安全」
 # 的 %s 占位与 80%% 转义），由 _hard_rules_block 按 (a) 旧标记教学去重开关
@@ -4549,6 +4574,12 @@ def _build_messages_impl(daemon, msg, ctx_k=32, v2=False):
     _topic_note = _same_topic_note(msg)
     if _topic_note:
         hist_note += _topic_note
+    # B·这条消息同时@了你和别的群友（2026-12-07 用户反馈：群友发「@我 帮我@某某」，
+    # 机器人只看到「帮我」＋一串QQ号，回「没说要帮啥」）：【现在】那句里被@的人
+    # 已写成名字（daemon 换的群名片/昵称），这里补一句说明这是在让你去找那个人。
+    # 有条件注入——只在这类消息上出现，其余消息的提示词逐字不变
+    if msg.get("at_me") and msg.get("at_names") and msg["chat_type"] == "group":
+        hist_note += _AT_OTHER_NOTE
 
     rt = msg.get("reply_to") or None
     rt_text = str(msg.get("reply_text") or "").strip()
@@ -4584,12 +4615,23 @@ def _build_messages_impl(daemon, msg, ctx_k=32, v2=False):
         speaker = (str(msg["sender_name"])
                    + ("（主人）" if is_owner(msg) else "") if v2
                    else "%s(QQ:%s)" % (msg["sender_name"], msg["sender_id"]))
-        # 被@列表：at_me 时保留其他人名（群友让她"跟XX聊"需知道XX是谁）
-        others = [str(q) for q in (msg.get("at_users") or [])
-                  if str(q) != str(msg.get("bot_qq") or "3126940548")]
-        if msg.get("at_me") and others:
+        # 被@列表：at_me 时保留其他人名（群友让她"跟XX聊"需知道XX是谁）。
+        # 2026-12-07：daemon 现在把被@的其它人换成群名片/昵称（msg["at_names"]）；
+        # 拿不到名字的才退回 QQ 号。机器人自己的号从 at_users 里剔掉
+        # （_at_others：msg 自带 bot_qq → 应用配置的 bot_qq → 从前写死的号）
+        others = _at_others(msg)
+        # at_names 与 at_others 逐位对应（daemon 保证；查不到名字的那一位是空串）。
+        # 不等长时按短的截、多出来的号码照列——宁可多一个号码也不漏掉人
+        _at_names = [str(n).strip() for n in (msg.get("at_names") or [])]
+        if msg.get("at_me") and (_at_names or others):
+            _shown = []
+            for i, q in enumerate(others):
+                nm = _at_names[i] if i < len(_at_names) else ""
+                _shown.append(nm if nm else "QQ:%s" % q)
+            if not _shown:       # 只有 at_names 没有 at_others（不该出现）：只列名字
+                _shown = [n for n in _at_names if n]
             lead = ("%s @你" % speaker) + (
-                "和QQ:%s" % ",".join(others)) + "说："
+                "和%s" % "、".join(_shown)) + "说："
         elif msg.get("at_me"):
             lead = "%s @你说：" % speaker
         elif rt:

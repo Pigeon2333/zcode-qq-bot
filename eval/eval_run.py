@@ -83,15 +83,22 @@ def load_agent(src_dir):
 
 def build_msg(s):
     m = s["msg"]
-    return {
+    out = {
         "id": "eval", "chat_type": s["chat_type"], "chat_id": s["chat_id"],
         "chat_name": s.get("chat_name") or s["chat_id"],
         "sender_id": m["sender_id"], "sender_name": m["sender_name"],
         "text": m["text"], "trigger_reason": s["trigger"], "message_id": "0",
-        "image_urls": [], "at_me": bool(m.get("at_me")), "at_users": [],
+        "image_urls": [], "at_me": bool(m.get("at_me")),
+        "at_users": [str(x) for x in (m.get("at_users") or [])],
         "has_reply": bool(m.get("has_reply")), "reply_to": None,
         "reply_text": m.get("reply_text") or "", "face_count": 0,
     }
+    # 题库消息带了这几项就原样带上（消息里@了哪些群友、他们的名字）；
+    # 没带的题库行为不变
+    for k in ("at_names", "at_others", "bot_qq"):
+        if m.get(k):
+            out[k] = m[k]
+    return out
 
 
 def sweep_tool_calls(A, reply):
