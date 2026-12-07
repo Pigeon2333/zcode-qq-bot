@@ -334,6 +334,9 @@ def _load_modules():
     A.out = lambda line: CURRENT["logs"].append(str(line))
     A.PLUGIN_HOST.on_message_all = lambda msg: None
     A.PLUGIN_HOST.log = lambda line: None
+    # 评测固定同进程加载插件（WP-16 D4 起内置插件默认进沙箱；沙箱那一拨的加载
+    # 是异步的，评测要的是每条场景的加载时机都确定，见 PluginHost.process_only）
+    A.PLUGIN_HOST.process_only = True
     try:
         A.PLUGIN_HOST.load_all()
     except Exception as e:

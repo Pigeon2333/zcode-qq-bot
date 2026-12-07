@@ -160,6 +160,9 @@ def main():
     A.PLUGIN_HOST.on_message_all = lambda msg: None
     A.PLUGIN_HOST.daemon = ER._NullDaemon()
     A.PLUGIN_HOST.log = lambda line: None
+    # 只同进程加载（与评测工具一致）：否则 D4 之后内置插件进沙箱拨、拉起真宿主，
+    # 它握着隔离目录里的日志文件，收尾就删不掉目录
+    A.PLUGIN_HOST.process_only = True
     if hasattr(A, "PROMPT_V2_FORCE"):
         A.PROMPT_V2_FORCE = True
 

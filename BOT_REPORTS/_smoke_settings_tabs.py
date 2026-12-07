@@ -295,13 +295,39 @@ def call(port, token, method, path, body=None):
         conn.close()
 
 
+def _stderr_tail(err_file, limit=400):
+    """临时实例错误输出的末尾（起不来时带进失败信息；文件可能还没冲下去，取不到就照实说）。"""
+    if err_file is None:
+        return "（没有错误输出文件）"
+    try:
+        err_file.flush()
+        with open(err_file.name, "rb") as f:
+            raw = f.read()[-limit:]
+        txt = raw.decode("utf-8", "replace").strip()
+        return txt if txt else "（错误输出为空）"
+    except Exception as e:
+        return "（错误输出读不到：%r）" % (e,)
+
+
+def _free_port():
+    """现取一个空闲端口。以前用「进程号算出来的固定端口」（49000–58879），正好压在
+    Windows 的临时端口范围（49152 起）里：别的程序一条出站连接恰好占着它，实例
+    就绑定失败、以退出码 1 退出——2026-12-08 全套回归里撞上过一次。"""
+    import socket
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
 def run_ctx_toggle_check():
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="qqbot_ctx_smoke_"))
     proc = None
-    base = 49000 + (os.getpid() % 900) * 11
-    ui_port, daemon_port, agent_port = base, base + 1, base + 2
+    ui_port, daemon_port, agent_port = _free_port(), _free_port(), _free_port()
     env = dict(os.environ, QQBOT_DATA_DIR=str(tmp), PYTHONIOENCODING="utf-8",
                PYTHONDONTWRITEBYTECODE="1")
+    err_file = None
     try:
         resolved = data_dir_under(env)
         if pathlib.Path(resolved).resolve() != tmp.resolve():
@@ -312,10 +338,12 @@ def run_ctx_toggle_check():
             "daemon_port": daemon_port, "agent_admin_port": agent_port,
             "watchdog_enabled": False, "update_check": False, "backup_enabled": False,
             "auto_power_on": False}), encoding="utf-8")
+        # 实例的错误输出落临时文件：起不来时把末尾带进失败信息（不落日志就只剩「退出码 1」）
+        err_file = open(tmp / "ui_stderr.txt", "wb")
         proc = subprocess.Popen([sys.executable, str(SRC), "--port", str(ui_port),
                                  "--daemon-port", str(daemon_port), "--agent-port", str(agent_port)],
                                 cwd=str(SCRIPTS), env=env, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL)
+                                stderr=err_file)
         token_file = tmp / "ui_token"
         token, up = "", False
         for _ in range(60):
@@ -329,7 +357,8 @@ def run_ctx_toggle_check():
                     break
             time.sleep(0.25)
         if not up:
-            chk("临时管理台实例启动", False, "退出码 %r" % proc.poll())
+            chk("临时管理台实例启动", False, "退出码 %r；错误输出末尾：%s"
+                % (proc.poll(), _stderr_tail(err_file)))
             return
         for want in (True, False):
             r = call(ui_port, token, "POST", "/api/ctx-log-toggle", {"on": want})
@@ -345,6 +374,8 @@ def run_ctx_toggle_check():
                 proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 proc.kill()
+        if err_file is not None:
+            err_file.close()
         shutil.rmtree(str(tmp), ignore_errors=True)
 
 

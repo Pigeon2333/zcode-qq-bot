@@ -48,6 +48,8 @@ def main():
     A.PLUGIN_HOST.on_message_all = lambda msg: None
     A.PLUGIN_HOST.daemon = ER._NullDaemon()
     A.PLUGIN_HOST.log = lambda line: None
+    # 评测固定同进程加载插件（WP-16 D4 起内置插件默认进沙箱，见 PluginHost.process_only）
+    A.PLUGIN_HOST.process_only = True
     try:
         A.PLUGIN_HOST.load_all()
     except Exception as e:

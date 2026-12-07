@@ -115,22 +115,26 @@ def _list_host_children(parent_pid):
     「没有残留」；现在按字节取、显式解码，并把「没取到」与「没有」分开）。
     只认 python.exe：筛选条件那段文字就在这条 PowerShell 自己的命令行里，
     不限映像名的话它每轮都会把自己列出来（查到时它已退出，看着像「有个
-    杀不掉的宿主」，其实每轮的号都不一样）。"""
-    try:
-        r = subprocess.run(
-            ["powershell", "-NoProfile", "-Command",
-             "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'python.exe' "
-             "-and $_.CommandLine "
-             "-like '*qq_plugin_host.py*--parent-pid*%d*' } | "
-             "ForEach-Object { $_.ProcessId }" % int(parent_pid)],
-            capture_output=True, timeout=30,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if r.returncode != 0:
-        return None
-    out = (r.stdout or b"").decode("ascii", "replace")
-    return [int(ln.strip()) for ln in out.splitlines() if ln.strip().isdigit()]
+    杀不掉的宿主」，其实每轮的号都不一样）。
+    列举失败先重试：这条查询走 WMI，机器忙时会整段瞬断（2026-12-07 两单并行
+    施工时见过一次：PowerShell 直接报错退出）；三次都失败才算没取到。"""
+    for _attempt in range(3):
+        try:
+            r = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'python.exe' "
+                 "-and $_.CommandLine "
+                 "-like '*qq_plugin_host.py*--parent-pid*%d*' } | "
+                 "ForEach-Object { $_.ProcessId }" % int(parent_pid)],
+                capture_output=True, timeout=30,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except (OSError, subprocess.SubprocessError):
+            r = None
+        if r is not None and r.returncode == 0:
+            out = (r.stdout or b"").decode("ascii", "replace")
+            return [int(ln.strip()) for ln in out.splitlines() if ln.strip().isdigit()]
+        time.sleep(0.7)
+    return None
 
 
 def _proc_exit_code(pid):
@@ -1365,11 +1369,14 @@ def main():
         # 句柄、临时目录要等它退出才删得掉。列举失败也算没清干净（D2 审查
         # 必-3：不能把「没取到」当成「没有残留」悄悄放过）
         left = None
+        list_failed = False
         try:
             for _ in range(10):
                 pids = _list_host_children(os.getpid())
                 if pids is None:
-                    left = "列举宿主进程失败（PowerShell 没返回结果）"
+                    # 没取到≠没有残留：照实报失败，不猜（也不能把这句说明
+                    # 当成进程号列表去迭代——2026-12-07 就这样报过错不对题的错）
+                    list_failed = True
                     break
                 if not pids:
                     left = None
@@ -1378,7 +1385,10 @@ def main():
                     kill_tree(pid)
                 time.sleep(0.3)
                 left = pids
-            if left:
+            if list_failed:
+                left = ("列举宿主进程失败（重试后 PowerShell 仍没返回结果；"
+                        "没取到不算没有残留）")
+            elif left:
                 # 还留在进程表里的逐个看退出码：已经结束、只是在等挂起的读写
                 # 收尾的进程会继续留在进程表里几秒，不算残留
                 info = []
