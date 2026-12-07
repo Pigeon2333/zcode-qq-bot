@@ -6,6 +6,7 @@
 import json
 import os
 import re
+import threading
 import time
 
 DATA_DIR = os.environ.get("QQBOT_DATA_DIR") or os.path.join(
@@ -13,12 +14,38 @@ DATA_DIR = os.environ.get("QQBOT_DATA_DIR") or os.path.join(
 PROFILES_PATH = os.path.join(DATA_DIR, "member_profiles.json")
 _API = None
 
+# 沙箱里定时回调的上限是 15 秒，模型调用要几十秒，放在回调里会被杀掉
+# 宿主；同进程下原先每次调用都拿着 agent 的插件锁，回复链要等它跑完。
+# 所以回调只负责起后台线程，真活儿在线程里干。
+_JOB = {"running": False}
+_JOB_LOCK = threading.Lock()
+
 
 def register(api):
     global _API
     _API = api
-    api.on_tick(api.every(6 * 60, _review))
+    api.on_tick(api.every(6 * 60, _review_tick))
     api.inject_context(_block)
+
+
+def _review_tick(daemon):
+    with _JOB_LOCK:
+        if _JOB["running"]:
+            return
+        _JOB["running"] = True
+    try:
+        threading.Thread(target=_review_job, args=(daemon,), daemon=True).start()
+    except Exception:
+        with _JOB_LOCK:   # 线程没起来：别让「正在复盘」永远占着
+            _JOB["running"] = False
+
+
+def _review_job(daemon):
+    try:
+        _review(daemon)
+    finally:
+        with _JOB_LOCK:
+            _JOB["running"] = False
 
 
 def _load():
@@ -74,10 +101,11 @@ def _block(chat_type, chat_id, sender_id=None, sender_name=None):
 
 def _review(daemon):
     try:
-        import qq_bot_agent as A
         members = _load()
-        wl = A.load_json_const(A.GROUP_WL_PATH, {})
-        gids = [str(g) for g in (wl.get("groups") or [])][:4] if isinstance(wl, dict) else []
+        # 群白名单走 api.enabled_groups()（机器人启用的群）。不能改用
+        # group_names()：那是机器人所在的全部群，会把没启用的群也送去画像。
+        eg = (_API.enabled_groups() if _API else None) or []
+        gids = [str(g) for g in (eg if isinstance(eg, list) else [])][:4]
         today = {}
         for gid in gids:
             try:
@@ -109,9 +137,9 @@ def _review(daemon):
             "和机器人相处注意事项等），只依据给出的事实，不要编造。"
             "输出纯 JSON 对象：{\"QQ号\": {\"name\": \"昵称\", \"note\": \"画像\"}}，"
             "只输出 JSON。\n\n" + "\n\n".join(sample))
-        _m, text = A.call_glm_with_fallback(
+        text = _API.call_model(
             [{"role": "system", "content": "只输出符合要求的 JSON。"},
-             {"role": "user", "content": prompt}], "", route="plugin")
+             {"role": "user", "content": prompt}], route="plugin")
         mm = re.search(r"\{.*\}", text, re.S)
         if not mm:
             return
@@ -141,7 +169,25 @@ def _review(daemon):
 
 
 def _save(members):
+    """整份原子替换：先写临时文件、再 os.replace 顶替。定时复盘在后台线程里
+    （WP-16 D4），注入钩子同时在别的线程读这个文件——直接覆盖写会让恰好读到
+    半截文件的那一次拿到空画像。Windows 上目标文件正被读着时替换会被拒，
+    稍等重试几次；仍不行就删掉临时文件、这一轮不落盘（下一轮复盘再写，
+    旧画像原样保留）。"""
     import pathlib
-    pathlib.Path(PROFILES_PATH).write_text(
+    tmp = pathlib.Path(PROFILES_PATH + ".tmp")
+    tmp.write_text(
         json.dumps({"members": members}, ensure_ascii=False, indent=2),
         encoding="utf-8")
+    for attempt in range(5):
+        try:
+            os.replace(str(tmp), PROFILES_PATH)
+            return
+        except PermissionError:
+            if attempt == 4:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+                return
+            time.sleep(0.05 * (attempt + 1))

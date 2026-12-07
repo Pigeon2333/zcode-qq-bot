@@ -460,6 +460,13 @@ for bname, (enf, adv) in EXPECT_BUILTIN.items():
     allowed = set(P.IMPLIED_METHODS)
     for pid in list(ppb["enforced"]) + list(ppb["advisory"]):
         allowed |= set(P.PERM_TABLE[pid]["methods"])
+    # WP-16：六个新接口不在 PERM_TABLE[权限]["methods"] 里，按 _EXTRA_METHOD_PERM
+    # 反查（值是 None＝不用声明；否则声明的强制或仅告知权限里有它就允许）——
+    # 与 _smoke_plugin_perms 第 7b 节同一套。内置插件迁入沙箱后真的引用了
+    # call_model / enabled_groups / owner_qq，不补这段这两项就会变红
+    for m, pid2 in getattr(P, "_EXTRA_METHOD_PERM", {}).items():
+        if pid2 is None or pid2 in list(ppb["enforced"]) + list(ppb["advisory"]):
+            allowed.add(m)
     chk("D2 内置 %s 引用方法 ⊆ 声明 ∪ 隐含允许" % bname, used <= allowed,
         sorted(used - allowed))
 

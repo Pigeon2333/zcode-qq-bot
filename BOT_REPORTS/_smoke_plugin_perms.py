@@ -547,9 +547,19 @@ for name, (enf, adv) in EXPECT.items():
         sorted(over))
 
 # ============================================================ 8 内置插件真加载真跑钩子
+# WP-16 D4：内置四个插件的 manifest 标了 "sandbox": true，总开关默认开 →
+# 开着时它们会被分到沙箱拨，本节的同进程断言不再成立。加载前把总开关写进
+# 临时数据目录的 app_config.json（qq_plugins 走 qq_common.load_app_config()
+# 读它，该函数没有缓存、每次现读，直接写文件即可生效）。
+(pathlib.Path(_TMP) / "app_config.json").write_text(
+    json.dumps({"owner_qq": "10001", "plugin_sandbox_enabled": False}),
+    encoding="utf-8")
 state_file({n: True for n in EXPECT})
 logs8 = []
 host = P.PluginHost(log_fn=logs8.append)
+# env_pulse 读主人账号走 api.owner_qq()（WP-16 D4），它要宿主注入 owner_qq 能力
+# （生产里由 agent 注入）。不注入的话下面 8e 恒过、采集根本没跑到（D4 审查应-1）
+host.caps.update(owner_qq=lambda: "10001")
 host.load_all()
 bad = [l for l in logs8 if "PLUGIN_LOAD_FAIL" in l or "PLUGIN_PERM_DENY" in l
        or "PLUGIN_PERM_UNKNOWN" in l]
@@ -567,9 +577,11 @@ chk("8c run_ticks 全部钩子跑一遍：无 TICK_FAIL / PERM_DENY", not bad, b
 host.inject_all("group", "20001", sender_id=None)
 bad = [l for l in logs8 if "PLUGIN_INJECT_FAIL" in l or "PLUGIN_PERM_DENY" in l]
 chk("8d 群聊注入：无 INJECT_FAIL / PERM_DENY", not bad, bad)
-host.inject_all("private", "10001", sender_id="10001", sender_name="测试")
+r8e = host.inject_all("private", "10001", sender_id="10001", sender_name="测试")
 bad = [l for l in logs8 if "PLUGIN_INJECT_FAIL" in l or "PLUGIN_PERM_DENY" in l]
 chk("8e 主人私聊注入（env_pulse ctypes 只读采集真跑一遍）：无异常", not bad, bad)
+chk("8e2 主人私聊注入里有 env_pulse 的电脑环境块（采集真的跑到了）",
+    "主人的电脑环境" in str(r8e or ""), str(r8e or "")[:80])
 r = host.routes.get("qq_status", {}).get("statuses", lambda a: {"ok": False})({})
 chk("8f qq_status 的 route 直调可用", r.get("ok") is True, r)
 

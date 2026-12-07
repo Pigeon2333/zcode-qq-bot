@@ -4,11 +4,20 @@
 城市优先取插件设置；为空时回落 app_config.weather_city（兼容旧设置页配置）。"""
 
 import json
+import threading
 import time
 import urllib.parse
 
 _HOSTS = {"api.open-meteo.com", "geocoding-api.open-meteo.com", "wttr.in"}
 _CACHE = {"city": "", "geo": None, "geo_ts": 0.0, "text": "", "text_ts": 0.0}
+# 沙箱模式用的快照与后台刷新状态（WP-16 D4）。沙箱里消息链上的注入上限 5 秒、
+# 超时会把宿主连同里面所有插件一起重启，所以注入绝不联网、绝不等待：
+# _SNAP 存最近一次成功取到的 (城市, 文案, 时间戳)，一次赋值整体替换，读它的
+# 线程不会看到半截；_REFRESH 保证网络不通时最多一分钟试一次，不让每条消息
+# 都去敲网络。同进程模式不碰这些，走 _line() 原路径，行为逐字不变。
+_SNAP = {"v": None}    # None 或 (city, text, ts)
+_REFRESH = {"running": False, "started": 0.0}
+_REFRESH_LOCK = threading.Lock()
 _WMO_ZH = {
     0: "晴", 1: "大部晴", 2: "局部多云", 3: "阴", 45: "雾", 48: "冻雾",
     51: "毛毛雨", 53: "毛毛雨", 55: "毛毛雨", 56: "冻毛毛雨", 57: "冻毛毛雨",
@@ -24,6 +33,8 @@ def register(api):
     global _API
     _API = api
     api.inject_context(lambda ct, cid: _context_block())
+    if _sandboxed():
+        _kick_refresh()   # 宿主一加载就后台预取一次，别让头几条消息都没有天气
 
 
 def _city():
@@ -57,6 +68,7 @@ def _line(api=None):
         return ""
     now = time.time()
     if _CACHE["text"] and _CACHE["city"] == city and now - _CACHE["text_ts"] < 3600:
+        _SNAP["v"] = (city, _CACHE["text"], time.time())   # 成功路径：快照跟上缓存
         return _CACHE["text"]
     try:
         geo = _CACHE["geo"]
@@ -99,12 +111,59 @@ def _line(api=None):
     _CACHE["text"] = text
     _CACHE["text_ts"] = time.time()
     _CACHE["city"] = city
+    _SNAP["v"] = (city, text, time.time())
     return text
 
 
+def _sandboxed():
+    """当前 api 是不是沙箱拨（沙箱里注入不阻塞，见模块顶注释）。"""
+    return bool(_API is not None and getattr(_API, "sandboxed", False))
+
+
+def _line_fast():
+    """沙箱模式的注入文案：绝不联网、绝不等待。
+    有新鲜缓存（1 小时内）直接用；过期不超过 3 小时先用旧文案并后台刷新；
+    没有缓存就返回空串并后台去取。"""
+    city = _city()
+    if not city:
+        return ""
+    v = _SNAP.get("v")
+    if v and v[0] == city and time.time() - v[2] < 3600:
+        return v[1]
+    _kick_refresh()
+    if v and v[0] == city and time.time() - v[2] < 10800:
+        return v[1]
+    return ""
+
+
+def _kick_refresh():
+    """后台刷新去重：正在刷新、或距上次发起不到 60 秒就不重复发起
+    （网络不通时最多一分钟试一次）。"""
+    with _REFRESH_LOCK:
+        if _REFRESH["running"] or time.time() - _REFRESH["started"] < 60:
+            return
+        _REFRESH["running"] = True
+        _REFRESH["started"] = time.time()
+        try:
+            threading.Thread(target=_refresh_job, daemon=True).start()
+        except Exception:
+            _REFRESH["running"] = False   # 线程没起来：别让「正在刷新」永远占着
+
+
+def _refresh_job():
+    try:
+        _line()
+    except Exception:
+        pass
+    finally:
+        with _REFRESH_LOCK:
+            _REFRESH["running"] = False
+
+
 def _context_block():
-    """普通聊天的天气注入块。"""
-    t = _line()
+    """普通聊天的天气注入块。同进程照旧等待联网；沙箱模式永不等待
+    （新鲜缓存直接用 / 过期 3 小时内用旧的并后台刷新 / 没有就空串并后台取）。"""
+    t = _line_fast() if _sandboxed() else _line()
     if not t:
         return ""
     return ("\n\n## 当前天气（所在地实况，可自然引用，不必每次都提）\n- %s" % t)
@@ -112,7 +171,7 @@ def _context_block():
 
 def context_line():
     """主动消息素材行（agent 的 _proactive_compose 调用；AI 自行决定是否提及）。"""
-    t = _line()
+    t = _line_fast() if _sandboxed() else _line()
     if not t:
         return ""
     return ("（你所在地【%s】现在的天气：%s——只是素材，想聊可以自然带一句"

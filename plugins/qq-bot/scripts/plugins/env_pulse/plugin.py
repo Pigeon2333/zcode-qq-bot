@@ -14,10 +14,13 @@ def register(api):
     api.inject_context(lambda ct, cid: _line(ct, cid, api))
 
 
-def _owner_qq():
+def _owner_qq(api):
     try:
-        import qq_bot_agent as A
-        return str(A.owner_qq() or "")
+        if not hasattr(api, "owner_qq"):
+            # 老宿主兼容退路：api 没有 owner_qq 时才退回直接问 agent
+            import qq_bot_agent as A
+            return str(A.owner_qq() or "")
+        return str(api.owner_qq() or "")
     except Exception:
         return ""
 
@@ -158,7 +161,7 @@ def _collect(api):
 
 
 def _line(chat_type, chat_id, api):
-    if chat_type != "private" or str(chat_id) != _owner_qq():
+    if chat_type != "private" or str(chat_id) != _owner_qq(api):
         return ""
     lines = _collect(api)
     if not lines:

@@ -139,10 +139,13 @@ def t_unmarked():
     chk("U1' 任务桥的用量记录带 route=\"task\"",
         len(tcalls) == 1 and 'route="task"' in tcalls[0]
         and '"task"' in tcalls[0], tcalls)
+    # WP-16 D4 起 member_profiles 的模型调用走 api.call_model（沙箱里只能经 api）；
+    # 用途仍是 plugin——钉住调用文本里仍写着 route="plugin"、旧调用不再出现
     pcalls = [_call_text(src_plugin, m.start())
-              for m in re.finditer(r"call_glm_with_fallback\(", src_plugin)]
+              for m in re.finditer(r"\.call_model\(", src_plugin)]
     chk("U1\" member_profiles 的模型调用带 route=\"plugin\"",
-        len(pcalls) == 1 and 'route="plugin"' in pcalls[0], pcalls)
+        len(pcalls) == 1 and 'route="plugin"' in pcalls[0]
+        and "call_glm_with_fallback" not in src_plugin, pcalls)
     # 动态：plugin 是合法 route 值但不进路由点名（跟随主链），记录带 plugin
     write_json(CHAIN_PATH, {"models": ["m1", "m2"], "paused": False})
     write_json(os.path.join(DATA, "api_keys.json"), {"keys": [
@@ -465,5 +468,13 @@ if __name__ == "__main__":
     try:
         main()
     finally:
+        # usage_log 的句柄不关，Windows 下隔离目录删不掉、每跑一次在系统临时目录
+        # 里留一个（照 _smoke_capability_run 的收尾先关句柄再删）
+        try:
+            for _h in list(A._usage_log.handlers):
+                _h.close()
+                A._usage_log.removeHandler(_h)
+        except Exception:
+            pass
         if _SMOKE_OWN_DATA_DIR:
             shutil.rmtree(str(_SMOKE_OWN_DATA_DIR), ignore_errors=True)

@@ -64,14 +64,23 @@ def _write_app_cfg_key(key, val):
     os.replace(str(p), APP_CFG_PATH)
 
 
+def _host_ok(api):
+    """宿主支持不支持 set_qq_status（页面据此提示）。沙箱里的 api 没有 _host（访问即 AttributeError）：
+    沙箱 api 一定提供这个方法，真不支持时调用会返回可读错误，所以算支持。"""
+    try:
+        host_daemon = getattr(api._host, "daemon", None)
+    except AttributeError:
+        return True
+    return bool(host_daemon and hasattr(host_daemon, "set_qq_status"))
+
+
 def _load_cfg(api):
     c = _cfg(api)
     # 上下线自动的真值在 app_config.qq_status_auto（daemon 直读它）
     c["auto_enabled"] = bool(_read_app_cfg().get("qq_status_auto", False))
-    host_daemon = getattr(api._host, "daemon", None)
     return {"ok": True, "cfg": c,
             "statuses": [{"id": k, "label": v} for k, v in STATUSES],
-            "host_ok": bool(host_daemon and hasattr(host_daemon, "set_qq_status"))}
+            "host_ok": _host_ok(api)}
 
 
 def _save_cfg(api, args):
