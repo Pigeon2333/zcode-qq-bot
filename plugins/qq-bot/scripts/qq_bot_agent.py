@@ -11378,6 +11378,25 @@ class AdminHandler(BaseHTTPRequestHandler):
             except Exception as _qe:
                 return self._reply(200, {"ok": False, "error": repr(_qe)[:200]})
             return self._reply(200, {"ok": True, **data})
+        if u.path == "/admin/plugins/sandbox":
+            # 插件沙箱只读状态（WP-16 D3；管理台插件页透传用）：总开关、宿主
+            # 状态机、每个插件一行（分拨 / 启停 / 加载成败）。数据全部来自
+            # PLUGIN_HOST 的内存态与现读的应用配置——这里不调 ping / load、
+            # 不新开任何会阻塞的调用。
+            try:
+                st = PLUGIN_HOST.sandbox_state()
+                plugins = PLUGIN_HOST.sandbox_plugins()
+            except Exception as _se:
+                return self._reply(200, {"ok": False, "error": repr(_se)[:200]})
+            return self._reply(200, {"ok": True,
+                                     "enabled": bool(st.get("enabled")),
+                                     "state": st.get("state"),
+                                     "pid": st.get("pid"),
+                                     "crashes": st.get("crashes"),
+                                     "restarts": st.get("restarts"),
+                                     "started_at": st.get("started_at"),
+                                     "last_error": str(st.get("last_error") or "")[:200],
+                                     "plugins": plugins})
         return self._reply(404, {"ok": False, "error": "not found"})
 
     def do_POST(self):

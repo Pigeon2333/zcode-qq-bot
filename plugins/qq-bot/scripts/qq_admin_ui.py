@@ -3782,10 +3782,41 @@ function plCatBar(cats,cur,fn){
 }
 async function vPlugins(){
  if(_plTab==='market'){await vMarket();return}
- const [r,mk]=await Promise.all([
+ const [r,mk,psb,cfg]=await Promise.all([
   pwApi('/api/plugins',{plugins:[]}),
-  pwApi('/api/plugins/market',{ok:false})]);
+  pwApi('/api/plugins/market',{ok:false}),
+  // 插件沙箱状态（WP-16 D3）：与拉列表并行；agent 答不上来时页面按
+  // 「未知/未隔离」兜底显示，不弹错、不影响列表其余部分
+  pwApi('/api/plugins/sandbox',{ok:false}),
+  pwApi('/api/app-config',{})]);
  const sbOn=true;
+ // 总开关显示值取管理台自己的应用配置（agent 不在也能显示真实状态）；
+ // 缺键＝开，存成 0 / 1 也按真假显示（agent 读的是「缺键或读失败都当开」）
+ const psbOk=!!(psb&&psb.ok);
+ const _mv=cfg?cfg.plugin_sandbox_enabled:undefined;
+ const masterOn=(_mv===undefined||_mv===null)?true:!!_mv;
+ const psbHost=(psbOk&&{ready:'运行中',off:'未运行',stopped:'未运行',starting:'启动中',backoff:'重启中',gave_up:'已停用：反复崩溃'}[psb.state])||'未知';
+ const psbHostCls=psbOk&&psb.state==='ready'?'b-ok':(psbOk&&psb.state==='gave_up'?'b-bad':'');
+ // 启用插件的状态标：文案对应 agent 侧 sandbox_plugins() 的 state；
+ // 「未隔离」带悬浮说明、「加载失败」的说明是 agent 给的 error 详情
+ function psbBadge(p){
+  const NO='这个插件的清单没有声明支持隔离，在主进程里运行';
+  // 清单声明了支持隔离却显示「未隔离」＝总开关关着：说明不能说反
+  const procTitle=p.sandbox?(masterOn?'':'插件沙箱总开关已关闭：所有插件都在主进程里运行'):NO;
+  if(!p.enabled)return '';
+  let st='未隔离',title=procTitle;
+  if(psbOk){
+   const row=(psb.plugins||[]).find(x=>x.name===p.name);
+   const map={isolated:['已隔离',''],process:['未隔离',procTitle],host_down:['宿主未运行',''],gave_up:['已停用：反复崩溃',''],load_failed:['加载失败',row&&row.error||''],unknown:['未知','']};
+   const m=row?(map[row.state]||['未知','']):['未隔离',procTitle];
+   st=m[0];title=m[1];
+  }else if(p.sandbox&&masterOn){st='未知';title=''}
+  let cls='badge',sty=' style="background:var(--tint);color:var(--dim)"';
+  if(st==='已隔离'){cls='badge b-ok';sty=''}
+  else if(st==='已停用：反复崩溃'||st==='加载失败'){cls='badge b-bad';sty=''}
+  else if(st==='未知'||st==='宿主未运行'){cls='badge b-warn';sty=''}
+  return '<span class="'+cls+'"'+sty+(title?' title="'+esc(title)+'"':'')+'>'+esc(st)+'</span>';
+ }
  const all=r.plugins||[];
  const mkt={};((mk&&mk.plugins)||[]).forEach(p=>{mkt[p.name]=p});
  window._mktMap=mkt;
@@ -3819,7 +3850,7 @@ async function vPlugins(){
    +(pl.advisory||[]).map(it=>'<span class="badge" style="background:var(--tint);color:var(--dim);opacity:.65" title="'+esc(it.desc||'')+'（仅告知，宿主不强制）">'+esc(it.id)+'</span>').join('')
    +((pl.unknown||[]).length?'<span class="badge" style="background:#ffe9e9;color:#b03030" title="清单里有宿主不认识的权限名：'+esc(pl.unknown.join('、'))+'">未知权限</span>':'')
    +(!pl.declared?'<span class="badge" style="background:#fff4e0;color:#b25e09" title="清单没有 permissions 字段：宿主不拦它的任何插件接口">未声明权限</span>':'')):'';
-  return '<div class="card" style="margin-bottom:12px;cursor:pointer" onclick="if(!event.target.closest(\'button,label,input\'))plPage(\''+esc(p.name)+'\')"><div class="k" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b style="font-size:14px">'+esc(p.title||p.name)+'</b>'+(p.version?'<span class="badge" style="background:var(--tint);color:var(--dim)">v'+esc(p.version)+'</span>':'')+'<span class="badge" style="background:var(--tint);color:var(--dim)">'+esc(p.category||'其他')+'</span>'+(p.builtin?'<span class="badge" style="background:var(--tint);color:var(--dim)">内置</span>':'<span class="badge" style="background:var(--tint);color:var(--dim)">已安装</span>')+permTags+(costByName[p.name]?plCostBadge(costByName[p.name]):'')+'<span style="margin-left:auto;display:flex;gap:8px;align-items:center">'+updbtn+setBtn+uninstall+st+'</span></div>'+
+  return '<div class="card" style="margin-bottom:12px;cursor:pointer" onclick="if(!event.target.closest(\'button,label,input\'))plPage(\''+esc(p.name)+'\')"><div class="k" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b style="font-size:14px">'+esc(p.title||p.name)+'</b>'+psbBadge(p)+(p.version?'<span class="badge" style="background:var(--tint);color:var(--dim)">v'+esc(p.version)+'</span>':'')+'<span class="badge" style="background:var(--tint);color:var(--dim)">'+esc(p.category||'其他')+'</span>'+(p.builtin?'<span class="badge" style="background:var(--tint);color:var(--dim)">内置</span>':'<span class="badge" style="background:var(--tint);color:var(--dim)">已安装</span>')+permTags+(costByName[p.name]?plCostBadge(costByName[p.name]):'')+'<span style="margin-left:auto;display:flex;gap:8px;align-items:center">'+updbtn+setBtn+uninstall+st+'</span></div>'+
    '<div class="k" style="margin-top:6px">'+esc(p.description||'')+'</div>'+
    '<div class="k" style="margin-top:6px;opacity:.7">点「⚙ 设置」或本卡片进入该插件的专属设置页 →</div></div>';
  }).join('');
@@ -3829,7 +3860,8 @@ async function vPlugins(){
  +'<div class="k" style="margin-top:4px">已装过该插件的会在升级时自动停用（配置共用，「语音消息」页里所有设置原样生效），可在下方直接卸载残留文件。</div></div>')+
  '<div style="display:flex;gap:8px;margin-bottom:14px"><button class="act" style="margin:0" onclick="plTab(\'mine\')">我的插件</button><button class="act ghost" style="margin:0" onclick="plTab(\'market\')">🌐 插件市场</button><span style="flex:1"></span><button class="act ghost" style="margin:0" onclick="plInstall()">从 zip 安装…</button></div>'+
  '<div id="plnote" class="k" style="display:none;margin:-6px 0 12px;color:#b25e09"></div>'+
- '<div class="card" style="margin-bottom:12px"><div class="k"><b>插件页面在隔离环境里运行</b><div class="k" style="margin-top:2px">插件的页面脚本拿不到管理台的令牌和其它全局变量</div><div class="k" style="margin-top:4px">权限声明只约束插件接口；插件代码与主程序在同一进程里运行。</div></div></div>'+
+ '<div class="card" style="margin-bottom:12px"><div class="k" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><label class="master" style="margin:0"><input type="checkbox" '+(masterOn?'checked':'')+' onchange="psbMaster(this)"><b>插件沙箱（进程隔离）</b></label><span class="badge'+(psbHostCls?' '+psbHostCls:'')+'"'+(psbHostCls?'':' style="background:var(--tint);color:var(--dim)"')+' title="插件宿主进程当前状态">'+esc(psbHost)+'</span></div><div class="k" style="margin-top:4px">开了之后，清单里声明支持隔离的插件会在独立进程里运行：插件卡死或崩溃不会拖住回复，它能用的能力按它声明的权限放行。关掉＝所有插件都和以前一样在主进程里运行。</div></div>'+
+ '<div class="card" style="margin-bottom:12px"><div class="k"><b>插件页面在隔离环境里运行</b><div class="k" style="margin-top:2px">插件的页面脚本拿不到管理台的令牌和其它全局变量</div><div class="k" style="margin-top:4px">权限声明只约束插件接口；没进沙箱的插件，代码与主程序在同一进程里运行。</div></div></div>'+
  (cats.length>1?plCatBar(cats,_plCat,'plCatSel'):'')+
  (totalPct>0?'<div class="card" style="margin-bottom:12px"><div class="k" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b>消耗总览</b>'+plCostBadge(totalPct)+'<span class="k">按启用插件各自声明的估算口径汇总；点开插件卡片可看单项明细与口径说明</span></div></div>':'')+
  (shown.length?'<div style="margin-top:4px">'+rows+'</div>':'<div class="card">该分类暂无插件</div>');
@@ -3879,8 +3911,8 @@ async function vMarket(){
  '<div class="card" style="margin-top:4px"><div class="k">把自己写的插件发上来？开发与上架流程见仓库 <b>PLUGINS.md</b>（github.com/Pigeon2333/zcode-qq-bot）</div></div>';
 }
 function mktCatSel(c){_mktCat=c;load()}
-const _PL_INSTALL_WARN='插件代码会在机器人进程里运行，能读到机器人的配置和密钥。只安装你信任的来源。';
-const _PL_PERM_BOUNDARY='权限声明只约束插件接口；插件代码与主程序在同一进程里运行。';
+const _PL_INSTALL_WARN='插件代码会在机器人进程里运行（声明了支持隔离且开了插件沙箱的，在它的插件宿主进程里运行），都读得到机器人的配置和密钥。只安装你信任的来源。';
+const _PL_PERM_BOUNDARY='权限声明只约束插件接口；没进沙箱的插件，代码与主程序在同一进程里运行。';
 /* 安装/更新确认弹窗正文（PP-1）：名称版本 + 受强制权限逐条（更新新增的排最前、
    标「比当前版本多要的」）+ 仅告知行为单列 + 未声明醒目警告 + 如实边界句。
    would_reject（未知权限/类型不对）不进弹窗——入口处直接拒绝，装不了不给确认键。 */
@@ -4244,6 +4276,22 @@ async function pbUidSave(){
 async function plToggle(name,on){
  const r=await saveKV('/api/plugins/toggle',{name:name,enabled:on},'插件已'+(on?'启用':'停用')+'（即时生效）');
  if(r.ok!==false)load()}
+// 插件沙箱总开关（WP-16 D3）：保存进应用配置后由服务端顺手更新插件状态
+// 文件的修改时间（agent 按修改时间热加载、重新分拨）；成功后重拉列表与
+// 沙箱状态，状态标即时换挡。服务端没能通知到 agent 时回包里带
+// plugin_sandbox_reload=false——那种情况它不会热加载，就不说「即时生效」
+async function psbMaster(box){
+ const on=!!(box&&box.checked);
+ let r;
+ try{
+  r=await api('/api/app-config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({plugin_sandbox_enabled:on})});
+ }catch(e){
+  toast('保存失败：网络错误',false);if(box)box.checked=!on;return}
+ if(r.ok===false){toast('保存失败: '+(r.error||''),false);if(box)box.checked=!on;return}
+ toast(r.plugin_sandbox_reload===false
+  ?'插件沙箱已'+(on?'开启':'关闭')+'，但没能通知大脑组件：下次插件启停或大脑组件重启后生效'
+  :'插件沙箱已'+(on?'开启':'关闭')+'（即时生效）');
+ load()}
 async function plSet(name,key,value){
  try{
   const r=await api('/api/plugins/setting',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:name,key:key,value:value})});
@@ -6351,6 +6399,16 @@ class UiHandler(BaseHTTPRequestHandler):
             return self._reply(200, r if r.get("ok") else
                                {"ok": False, "workers": 0, "busy": 0,
                                 "sessions": []})
+        if u.path == "/api/plugins/sandbox":
+            # 插件沙箱只读状态（WP-16 D3；agent 的 /admin/plugins/sandbox 只读
+            # 透传）：总开关、宿主状态、每个插件一行。agent 答不上来时回
+            # ok=False，页面按「未知 / 未隔离」兜底显示、不影响插件列表本身
+            r = proxy_get("127.0.0.1", _agent_port(),
+                          "/admin/plugins/sandbox",
+                          read_const(TOKEN_PATH), timeout=3)
+            return self._reply(200, r if r.get("ok") else
+                               {"ok": False,
+                                "error": str(r.get("error") or "agent 未应答")[:200]})
         if u.path == "/api/power/status":
             _boot_state_load()
             with _boot_lock:
@@ -6682,6 +6740,9 @@ class UiHandler(BaseHTTPRequestHandler):
                             "description": str(mf.get("description") or ""),
                             "version": str(mf.get("version") or ""),
                             "builtin": builtin,
+                            # 清单是否声明支持隔离（WP-16 D3）：页面用它决定
+                            # agent 答不上来时状态标显示「未知」还是「未隔离」
+                            "sandbox": mf.get("sandbox") is True,
                             "default_enabled": bool(mf.get("default_enabled", False)),
                             "enabled": host.enabled(name, bool(mf.get("default_enabled", False))),
                             "settings": mf.get("settings") or [],
@@ -8997,6 +9058,14 @@ class UiHandler(BaseHTTPRequestHandler):
                     cleaned["watchdog_interval"] = max(60, min(600, int(cfg_in["watchdog_interval"])))
                 except (TypeError, ValueError):
                     pass
+            if "plugin_sandbox_enabled" in cfg_in:
+                # 插件沙箱总开关（WP-16 D3）：一律转成 bool，只认 True/False/1/0
+                #（其它值不动这个键）；键不在请求体里就不动它
+                _v = cfg_in["plugin_sandbox_enabled"]
+                if isinstance(_v, bool) or (isinstance(_v, int)
+                                            and not isinstance(_v, bool)
+                                            and _v in (0, 1)):
+                    cleaned["plugin_sandbox_enabled"] = bool(_v)
             if "auto_power_on" in cfg_in:
                 cleaned["auto_power_on"] = bool(cfg_in["auto_power_on"])
             if "close_action" in cfg_in:
@@ -9004,11 +9073,29 @@ class UiHandler(BaseHTTPRequestHandler):
                     return self._reply(400, {"ok": False, "error": "close_action 非法"})
                 cleaned["close_action"] = cfg_in["close_action"]
             merged = C.save_app_config(cleaned)
+            _sb_reload = True
+            if "plugin_sandbox_enabled" in cleaned:
+                # 让 agent 的热加载感知到开关变了（qq_plugins.load_all_if_changed
+                # 按状态文件的修改时间判断）：文件已存在只更新修改时间——不读出
+                # 再写回，避免和同一瞬间的插件启停互相覆盖；不存在才落一份空状态
+                #（与「启停插件」那条路径同一写法）
+                try:
+                    import qq_plugins as _qp
+                    if os.path.isfile(_qp.STATE_PATH):
+                        os.utime(_qp.STATE_PATH, None)
+                    else:
+                        write_const(_qp.STATE_PATH, "{}")
+                except OSError:
+                    # 没能通知到 agent（它就不会热加载）：如实回给页面，页面不写
+                    # 「即时生效」——说了而实际没触发等于说假话
+                    _sb_reload = False
             # 回包同样不回密钥原值（与 GET 同一套打码规则）
             pub = dict(merged)
             pub.pop("update_token", None)
             pub["update_token_set"] = _secret_set(merged.get("update_token"))
             pub["api_proxy"] = _mask_url_cred(merged.get("api_proxy"))
+            if "plugin_sandbox_enabled" in cleaned:
+                pub["plugin_sandbox_reload"] = _sb_reload
             if _zc_ctx_note:
                 pub["note"] = _zc_ctx_note   # 第 1 轮修补 D：忽略了未识别来源的键
             return self._reply(200, {"ok": True, **pub})

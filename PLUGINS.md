@@ -245,6 +245,82 @@ manifest 加可选字段 `permissions`（字符串列表，词表里的 ID）：
 - 安装/更新前管理台会先弹窗列出这个包声明的权限（与已装版本相比新增的排最前），
   你确认了才安装；市场安装走「预览 → 确认 → 再装」两步，装进去的就是你预览确认过的那份包。
 
+### 插件沙箱（进程隔离）
+
+manifest.json 加 `"sandbox": true`，声明这个插件支持在独立进程里运行。含义：这个插件只用
+`register(api)` 给你的 api 接口（含下面六个新方法）与 tick 参数上的 daemon 代理，能在宿主
+进程里跑；实际跑在哪里由管理台插件页的总开关决定（关掉＝所有插件回主进程）。
+
+**能用什么**：api 的全部方法不变，另有六个新方法：
+
+| 方法 | 所需权限 | 说明 |
+| --- | --- | --- |
+| `api.owner_qq()` | 不用声明 | 机器人主人的 QQ 号。如实说明：任何启用的插件不声明权限就能读到主人账号（两种运行方式都一样），装插件的人应当知道这一点 |
+| `api.call_model(messages, route="plugin", budget_sec=None)` | `model.call` | 调用模型链；route 只接受 `"plugin"`，单次最多 110 秒 |
+| `api.history(chat_type, chat_id, limit=30)` | `history.read` | 读会话历史 |
+| `api.group_names()` | `history.read` | 群名表 |
+| `api.search_web(query)` | `network` | 联网搜索 |
+| `api.enabled_groups()` | `history.read` | 机器人启用的群号列表（str） |
+
+tick 回调收到的 daemon 只有白名单里的方法：`history / send / send_image / send_voice /
+send_record / set_msg_reaction / get_voice_file / set_qq_status / set_typing / group_names`。
+
+**钩子里不要做耗时的事（最重要的一条）**：宿主调用插件的每个钩子都带超时——消息链上的注入
+与观察 5 秒、定时回调 15 秒、页面接口 55 秒；超时会把宿主进程连同里面所有插件一起重启。
+联网、调用模型、批量导入这类工作要放到插件自己开的线程里做，钩子与页面接口的处理器立即
+返回（页面需要结果就轮询）。同进程运行时没有这个限制，所以进沙箱前要自查。
+
+**宿主是单线程顺序执行**：一个插件的钩子慢，其余沙箱插件的调用会排队；消息链上的调用连续
+3 次超时（每次 5 秒）会把宿主连同里面的插件一起重启——哪怕它只是忙、没有死。重活放后台
+线程（见上一条）。
+
+**同一份代码怎么兼顾两种模式**：`api.sandboxed` 在沙箱里是 `True`、在主进程里是 `False`，
+用它选择做法，例如 `if getattr(api, "sandboxed", False): …`。
+
+**哪些变成真拦截**：同进程时「仅告知」的三类，在沙箱里经 api 调用就要声明——`call_model`
+要 `model.call`，`history / group_names / daemon.history / daemon.group_names` 要
+`history.read`，`search_web` 要 `network`。没声明就调用会抛 `PermissionError` 的子类
+（同进程下没声明权限也是这个异常类型，插件两种模式可以用同一套 except）。
+
+**必须声明权限**：清单不写 `permissions` 的插件在沙箱里什么受强制接口都用不了（注册钩子
+也算：少声明一项，整个插件加载失败）。同进程的旧插件不写 `permissions` 是全放行的——
+两种模式在这一点上不同，进沙箱前把权限逐项补齐。
+
+**不能 import 宿主内部模块**：除 `qq_common` 外所有 `qq_` 开头的模块都会 `ImportError`
+（含函数里的延迟 import、`importlib.import_module`）。需要宿主的能力请走 api。如实说明：
+`qq_common` 能拿到常量与路径、`load_app_config()`（读应用配置）、`save_app_config()`
+（写应用配置）、`gen_auth_code()`（生成授权码的随机数函数）等——所以它是护栏不是围墙。
+
+**超时与重启**：宿主→插件的调用带超时（消息链上的注入与观察 5 秒、定时回调 15 秒、
+页面接口 55 秒）；超时或崩溃会重启宿主进程（退避 1、2、4、8、16、32、60 秒；10 分钟内崩
+5 次停用，等下次插件启停或设置变化再试）。宿主重启后插件会重新加载，`every()` 的窗口从头算
+（首个节拍立即执行）。宿主重启或设置变化后崩溃计数会清零：改一次插件启停或设置就会再试
+（这是恢复途径）。
+
+**一次调用的时间上界**：`api.call_model` 单次最多 110 秒；api 的任何调用最多等 120 秒；
+`call_model` 的 route 只接受 `"plugin"`。
+
+**异常与返回值在沙箱里的差别（如实，不软化）**：只有 `PermissionError` 原样抛到插件里
+（没声明权限时就是它）；其它异常在沙箱里都是同一个远程异常类型——插件 import 不到它的
+类名，用实例的 `.etype` / `.msg` 判断（例如 `e.etype == "denied"`）。跨进程的值都过一遍
+JSON：`api.load` 的默认值是元组时回来的是列表；`on_message` 收到的消息对象是副本（元组变
+列表、字节串变字符串、整数键变字符串键）。
+
+**起子进程的注意事项**：在沙箱里起子进程要显式写 `stdin=subprocess.DEVNULL`（或给它自己
+的输入），不要让子进程继承宿主的标准输入——继承了标准输入的 Python 子进程会卡在启动阶段；
+不要用 `close_fds=False` 把宿主的管道句柄传给子进程。宿主被结束时只会带走当时还连得上的
+后代进程；父进程已经退出的孤儿进程不会被结束，长命的子进程要自己管好生命周期。
+
+**信任边界（如实，不软化）**：插件之间不隔离：标了 sandbox 的插件共用一个宿主进程，一个
+插件崩溃，其余的一起重新加载。宿主进程里发出的请求带的插件名是未经认证的声明——按权限
+清单检查能防写错、防不住蓄意伪造。这不是操作系统级沙箱：插件进程仍能自己联网、读写本用户
+有权读写的文件、起子进程。只装你信得过的插件。
+
+**怎么回退**：管理台插件页的总开关，关掉＝所有插件回主进程。
+
+**怎么自测**：写法与 `BOT_REPORTS/_smoke_plugin_sandbox_rpc.py` 的 E 组相同（临时插件目录＋
+脚本模式拉起 `qq_plugin_host.py`）。
+
 ## 二、环境与安全红线
 
 - 运行环境是 Python 3.10+（发布版为冻结解释器），只用标准库 + 已随附的第三方库
@@ -257,27 +333,26 @@ manifest 加可选字段 `permissions`（字符串列表，词表里的 ID）：
 ## 三、本地开发与测试
 
 1. Fork 并克隆本仓库；插件放 `plugins/qq-bot/scripts/plugins/<name>/`（内置目录）或 `~/.zcode-qq-bot/plugins/<name>/`（用户目录，同名覆盖内置的启停）
-2. 启动机器人 → 插件页能看到你的插件；改动 `plugin.py` 需重启大脑组件（启停与设置是热加载，代码不是）
+2. 启动机器人 → 插件页能看到你的插件；插件目录里的 `plugin.py` / `manifest.json` 被改动后会自动热加载（按文件改动检测，改完稍等片刻即生效），启停与设置同样即时生效
 3. 用「插件页 → ⚙ 设置」验证 settings 读写；运行日志页看 `api.log` 输出
 4. 参考 `plugins/qq-bot/scripts/plugins/` 下的内置插件（weather 是最简范例，bili_scroll 展示了管理页/分享/LLM 调用的进阶用法）
 
 ## 四、打包
 
-zip 结构必须是一层插件目录在根：
+zip 结构：`manifest.json`、`plugin.py` 等文件直接放在 zip 根下（实际发布的包都是这个形状；安装器也接受恰好一层子目录的包）：
 
 ```
 my_plugin.zip
-└── my_plugin/
-    ├── manifest.json
-    └── plugin.py
+├── manifest.json
+└── plugin.py
 ```
 
 仓库内的**纯市场插件**源码放 `market/<name>/`（不进应用内置目录；例：bili_scroll）。内置插件源码在 `plugins/qq-bot/scripts/plugins/<name>/`（随应用打包，仅保留基础设施类）。
 
-打包示例（在插件上级目录）：
+打包示例（在插件目录里）：
 
 ```
-python -m zipfile -c my_plugin.zip my_plugin
+python -m zipfile -c my_plugin.zip manifest.json plugin.py
 ```
 
 同名安装=更新覆盖（用户装过的设置保留）。

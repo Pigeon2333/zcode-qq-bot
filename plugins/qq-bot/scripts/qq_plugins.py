@@ -417,6 +417,11 @@ class PluginHost:
         self.caps = {"model": None, "search": None, "owner_qq": None,
                      "groups": None}
         self.sandbox = None      # 惰性创建的 PluginSandbox
+        # 进程内开关（评测 / 工具进程用，agent 不动它）：置 True 后 load_all 一律
+        # 同进程加载、不拉宿主——沙箱那一拨的加载是异步的（只交名单就返回、宿主
+        # 在后台起），短命进程里既拿不到确定的加载时机，又会留下一个握着隔离
+        # 目录里日志文件的宿主子进程（评测跑完自删会失败）
+        self.process_only = False
         self._pp = {}            # 插件名 → parse_permissions 结果（两拨都记）
         self._sb_list = []       # 最近一次分拨到沙箱的名单 [{"name","pp"}]
         self._sb_hooks = {}      # 名 → {"tick","inject","on_message","observe"} 子集
@@ -631,7 +636,9 @@ class PluginHost:
             if not os.path.isfile(pyp):
                 continue  # 纯声明型（仅设置卡）也允许
             # 沙箱拨判定：标了 sandbox 且总开关开 → 不进同进程加载
-            if mf.get("sandbox") is True and _sandbox_enabled():
+            # （process_only＝评测 / 工具进程要求只同进程加载，见 __init__）
+            if mf.get("sandbox") is True and not self.process_only \
+                    and _sandbox_enabled():
                 sb_list.append({"name": name, "pp": pp})
                 continue
             try:
@@ -1085,6 +1092,55 @@ class PluginHost:
         out["process"] = sorted(self._loaded_names)
         return out
 
+    def sandbox_plugins(self):
+        """给管理台用的每插件一行（只读；WP-16 D3）。数据全部来自内存成员
+        （manifests / enabled / _sb_list / _sb_loaded / _sb_failed / 宿主状态），
+        不调 ping / load、不新开任何会阻塞的调用。state 判定顺序（命中即停）：
+        ① 总开关关 / 清单没标 sandbox / 本次 load_all 没分到沙箱拨 → "process"
+        ② 宿主 gave_up → "gave_up"（优先于加载成败：反复崩溃的宿主不该把
+           插件显示成「加载失败」）
+        ③ 宿主不在 ready（off / stopped / starting / backoff）→ "host_down"
+           （同理，宿主没起来时不算「加载失败」）
+        ④ ready 且名字在失败名单 → "load_failed"（error 给详情，截 200 字）
+        ⑤ ready 且名字在已加载名单 → "isolated"
+        ⑥ 其余（ready 但这一批还在加载、名单里还没有它）→ "unknown"
+        页面把六种 state 显示成：已隔离 / 未隔离 / 宿主未运行 / 已停用：反复
+        崩溃 / 加载失败 / 未知。"""
+        try:
+            st = self.sandbox.state().get("state") \
+                if self.sandbox is not None else "off"
+        except Exception:
+            st = "off"
+        master = _sandbox_enabled()
+        sb_names = {e.get("name") for e in self._sb_list}
+        rows = []
+        for name, mf in self.manifests.items():
+            sb_flag = mf.get("sandbox") is True
+            enabled = self.enabled(name, bool(mf.get("default_enabled", False)))
+            # 总开关关是独立的一档判定（不依赖 _sb_list 是否恰好已清空）
+            in_sb = master and sb_flag and enabled and name in sb_names
+            if not in_sb:
+                state, error = "process", ""
+            elif st == "gave_up":
+                state, error = "gave_up", ""
+            elif st != "ready":
+                state, error = "host_down", ""
+            elif name in self._sb_failed:
+                state, error = "load_failed", \
+                    str(self._sb_failed.get(name, ""))[:200]
+            elif name in self._sb_loaded:
+                state, error = "isolated", ""
+            else:
+                state, error = "unknown", ""
+            rows.append({"name": name,
+                         "title": str(mf.get("title") or name),
+                         "sandbox": sb_flag,
+                         "mode": "sandbox" if state != "process" else "process",
+                         "enabled": enabled,
+                         "state": state,
+                         "error": error})
+        return rows
+
     # ---- 运行时钩子 ----
 
     def run_ticks(self, daemon):
@@ -1277,7 +1333,7 @@ def _unzip_to_temp(zip_path, tmp):
         if len(subs) == 1 and (subs[0] / "manifest.json").is_file():
             base = subs[0]
         else:
-            return ("包里找不到 manifest.json（应为一个插件文件夹打包）", None)
+            return ("包里找不到 manifest.json（文件应直接放在 zip 根下，或把整个插件文件夹打成一个子目录）", None)
     return (None, base)
 
 
