@@ -32,6 +32,7 @@ import ctypes
 import glob
 
 import qq_common as C
+import qq_proctree
 
 CREATE_NO_WINDOW = 0x08000000
 RUN_KEY = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
@@ -320,16 +321,14 @@ def _proc_cmdlines(pids):
 
 
 def _kill_pid(pid, tree=False):
-    """结束单个进程；tree=True 时连子进程一起（worker 等）。返回是否成功。"""
-    args = ["taskkill", "/PID", str(int(pid))]
-    if tree:
-        args.append("/T")
-    args.append("/F")
+    """结束单个进程；tree=True 时连子进程一起（worker 等）。
+    tree=True 返回根进程本身是否发出过结束信号；tree=False 返回是否发出过结束信号。"""
     try:
-        r = subprocess.run(args, capture_output=True, timeout=15,
-                           creationflags=CREATE_NO_WINDOW)
-        return r.returncode == 0
-    except (OSError, subprocess.SubprocessError):
+        p = int(pid)
+        if tree:
+            return p in qq_proctree.kill_tree(p)
+        return bool(qq_proctree.kill_pid(p))
+    except Exception:
         return False
 
 
@@ -676,10 +675,23 @@ def _llonebot_fingerprint_pids(data, cfg):
     return pids
 
 
+def _log_stop_tree_fail(pid, hit, still):
+    """按 stop_tree 返回的 (hit, still) 记 LLONEBOT_STOP_FAIL 失败日志（不提工具名）。"""
+    p = int(pid)
+    if p in still:
+        if p in hit:
+            _llonebot_stop_fail("结束进程 %d 失败（等待退出超时）" % p)
+        else:
+            _llonebot_stop_fail("结束进程 %d 失败" % p)
+    else:
+        _llonebot_stop_fail("结束进程 %d 的子进程失败（%d 个到最后仍在运行）"
+                            % (p, len(still)))
+
+
 def stop_llonebot(cfg=None):
-    """停止 LLOneBot 进程。优先直接结束本程序拉起的 Popen（taskkill /T /F
-    连子树一起）；没有句柄时用 PowerShell CIM（Win32_Process）按安装目录/
-    命令行特征筛 PID，逐个 taskkill /PID <pid> /T /F——不按映像名乱杀
+    """停止 LLOneBot 进程。优先直接结束本程序拉起的 Popen（按 PID 连子树
+    一起结束并等待退出）；没有句柄时用 PowerShell CIM（Win32_Process）按
+    安装目录/命令行特征筛 PID，逐个按 PID 结束整棵进程树——不按映像名乱杀
     node.exe。不再依赖 wmic（Win11 24H2 起默认不存在）；PowerShell 不可用/
     超时/没筛到时不杀任何进程。任何一步失败记 LLONEBOT_STOP_FAIL 日志。
     返回文案（与 stop_agent 等一致，由 power_off 放进 message 展示；失败
@@ -690,14 +702,10 @@ def stop_llonebot(cfg=None):
         cfg = C.load_app_config()
     if proc is not None and proc.poll() is None:
         try:
-            r = subprocess.run(
-                ["taskkill", "/PID", str(int(proc.pid)), "/T", "/F"],
-                capture_output=True, timeout=10, shell=False,
-                creationflags=CREATE_NO_WINDOW)
-            if r.returncode == 0:
+            hit, still = qq_proctree.stop_tree(proc.pid, 5)
+            if not still:
                 return "LLOneBot 已停止"
-            _llonebot_stop_fail("taskkill /PID %s 返回码 %d"
-                                % (proc.pid, r.returncode))
+            _log_stop_tree_fail(proc.pid, hit, still)
         except Exception as e:
             _llonebot_stop_fail("直接结束拉起进程失败：%r" % (e,))
     try:
@@ -730,19 +738,15 @@ def stop_llonebot(cfg=None):
     killed = failed = 0
     for pid in pids:
         try:
-            rk = subprocess.run(
-                ["taskkill", "/PID", str(pid), "/T", "/F"],
-                capture_output=True, timeout=10, shell=False,
-                creationflags=CREATE_NO_WINDOW)
-            if rk.returncode == 0:
+            hit, still = qq_proctree.stop_tree(pid, 5)
+            if not still:
                 killed += 1
             else:
                 failed += 1
-                _llonebot_stop_fail("taskkill /PID %d 返回码 %d"
-                                    % (pid, rk.returncode))
+                _log_stop_tree_fail(pid, hit, still)
         except Exception as e:
             failed += 1
-            _llonebot_stop_fail("taskkill /PID %d 异常：%r" % (pid, e))
+            _llonebot_stop_fail("结束进程 %d 异常：%r" % (pid, e))
     if failed:
         return ("LLOneBot 停止失败：%d/%d 个进程未结束"
                 "（详见 logs/llonebot.log）" % (failed, killed + failed))

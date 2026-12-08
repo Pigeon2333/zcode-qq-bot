@@ -33,6 +33,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import qq_common as C
 import qq_evolved
 import qq_memory
+import qq_proctree
 import qq_services as S
 
 DATA_DIR = C.DATA_DIR
@@ -7372,15 +7373,7 @@ class UiHandler(BaseHTTPRequestHandler):
                 "napcat_installed": napcat_on,
                 "version_lock_cfg": bool(cfg.get("qq_version_lock", True))})
         if u.path == "/api/zcode-status":
-            import subprocess as _sp
-            running = False
-            try:
-                chk = _sp.run(["tasklist", "/FI", "IMAGENAME eq ZCode.exe", "/NH"],
-                              capture_output=True, text=True, timeout=8,
-                              creationflags=0x08000000)
-                running = "zcode.exe" in (chk.stdout or "").lower()
-            except (OSError, _sp.SubprocessError):
-                pass
+            running = qq_proctree.is_running("ZCode.exe")
             cfg = C.load_app_config()
             return self._reply(200, {"ok": True,
                                      "installed": C.zcode_installed(),

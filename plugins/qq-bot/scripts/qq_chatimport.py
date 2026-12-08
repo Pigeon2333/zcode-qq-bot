@@ -21,6 +21,7 @@ import sys
 import time
 
 import qq_common as C
+import qq_proctree
 
 BASE_DIR = os.path.join(C.DATA_DIR, "chat_import")
 SOURCES = {
@@ -98,14 +99,7 @@ def probe(source):
     """环境探测：客户端进程 + 常见聊天数据目录候选（供向导展示）。"""
     src = source if source in SOURCES else "qq"
     exe = {"qq": "QQ.exe", "wx": "Weixin.exe"}.get(src, "")
-    running = False
-    try:
-        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq %s" % exe,
-                              "/NH"], capture_output=True, timeout=15,
-                             creationflags=CREATE_NO_WINDOW)
-        running = exe.lower() in out.stdout.decode("gbk", "replace").lower()
-    except (OSError, subprocess.TimeoutExpired):
-        pass
+    running = qq_proctree.is_running(exe) if exe else False
     user = os.environ.get("USERPROFILE", "")
     appdata = os.environ.get("APPDATA", "")
     docs_tf = os.path.join(user, "Documents", "Tencent Files")

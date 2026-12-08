@@ -45,6 +45,7 @@ import qq_commands
 import qq_common as C
 import qq_evolved
 import qq_memory
+import qq_proctree
 import qq_scheduler
 import qq_tools
 import qq_tools_builtin
@@ -86,10 +87,10 @@ def _unregister_worker(p):
 def _kill_tree(pid):
     """结束进程树（worker 自己还会派生子进程）。"""
     try:
-        subprocess.run(["taskkill", "/PID", str(int(pid)), "/T", "/F"],
-                       capture_output=True, timeout=10,
-                       creationflags=CREATE_NO_WINDOW)
-    except (OSError, subprocess.SubprocessError):
+        p = int(pid)
+        if p in qq_proctree.kill_tree(p):
+            qq_proctree.wait_gone(p, 5)
+    except Exception:
         pass
 
 
@@ -7399,26 +7400,38 @@ def _devctrl_step(daemon, reply_to, action, arg):
         if name.lower() in _SYS_PROC_BLOCK:
             return "close 拒绝：%s 是系统关键进程，不允许关闭" % name
 
-        def _proc_running(nm):
-            try:
-                chk = subprocess.run(
-                    ["tasklist", "/FI", "IMAGENAME eq " + nm, "/NH"],
-                    capture_output=True, timeout=10,
-                    creationflags=CREATE_NO_WINDOW)
-                return nm.lower().encode() in (chk.stdout or b"").lower()
-            except OSError:
-                return False
+        def _proc_state(nm):
+            return qq_proctree.image_state(nm)      # True 在运行 / False 不在 / None 答不了
         try:
-            if not _proc_running(name):
+            st0 = _proc_state(name)
+            if st0 is False:
                 return "close：%s 当前没有在运行" % name
-            subprocess.run(
-                ["taskkill", "/IM", name],
-                capture_output=True, timeout=10,
-                creationflags=CREATE_NO_WINDOW)  # 优雅关闭，不 /F
+            if st0 is None:
+                return ("close 失败：查不出 %s 在不在运行"
+                        "（系统的进程快照没有响应），没有发关闭请求" % name)
+            try:
+                rk = subprocess.run(
+                    ["taskkill", "/IM", name],
+                    capture_output=True, timeout=10,
+                    creationflags=CREATE_NO_WINDOW)  # 优雅关闭，不 /F
+                sent_ok = (rk.returncode == 0)
+            except subprocess.TimeoutExpired:
+                sent_ok = False
+            if not sent_ok:
+                # 请求没发出去：直接如实说，不看后面的「在不在运行」——那一刻查不出来
+                # 会被当成已经关了。发不出去有两种常见原因：这个程序没有能接收关闭
+                # 消息的窗口（命令行程序就是这样，系统工具会直接拒绝），或者系统工具卡住了。
+                return ("close 失败：%s 的关闭请求没能发出"
+                        "（它可能没有能接收关闭消息的窗口、只能强行结束；"
+                        "也可能是系统的进程工具没有响应）" % name)
             time.sleep(1.5)
-            if not _proc_running(name):
+            st1 = _proc_state(name)
+            if st1 is False:
                 out("AGENT_DEVCTRL_CLOSE %s" % name)
                 return "close 成功：%s 已关闭" % name
+            if st1 is None:
+                return ("close 部分成功：已发送关闭请求，但没能确认 %s 是否已经关闭"
+                        "（系统的进程快照没有响应）" % name)
             return ("close 部分成功：已发送关闭请求但 %s 仍在运行"
                     "（可能有未保存内容弹窗挡着），建议主人手动确认" % name)
         except OSError as e:

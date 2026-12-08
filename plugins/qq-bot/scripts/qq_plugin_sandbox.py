@@ -17,7 +17,7 @@
 
 线程安全：agent 里有三个线程会同时调（回复链、定时器、HTTP 处理线程）。
 
-只 import qq_plugin_proto 与标准库。
+只 import qq_plugin_proto、qq_proctree 与标准库。
 """
 
 import os
@@ -28,6 +28,7 @@ import threading
 import time
 
 import qq_plugin_proto as proto
+from qq_proctree import kill_tree, list_tree
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -63,122 +64,9 @@ class SandboxRemote(SandboxError):
         self.msg = msg
 
 
-# ---------------- 进程树（只读快照，不依赖 WMI） ----------------
-
-def list_tree(root_pid):
-    """root_pid 及其后代进程的创建时刻：返回 [(进程号, 创建时刻秒), ...]，
-    根在首位、父先于子。非 Windows 或取不到快照时返回 [(root_pid, None)]。
-    只用只读的进程快照（Toolhelp），不走 taskkill：taskkill 要先加载 WMI
-    提供程序，实测 2–5 秒，而且加载失败的那一刻连普通子进程都杀不掉、
-    直接返回 1（更新脚本的注释里记着同一个坑，见 qq_update.py）。
-    只认「创建时刻不早于父进程」的父子关系：快照里的父进程号可能已被别的
-    进程重用，光看它会把无关进程算成后代。
-    能找到哪些后代：顺着「父进程号」一路连得上的。父进程刚退出、进程对象还没
-    被收割的那一小段时间里它仍在快照里，后代照样连得上、也会被带走；父进程
-    对象被收割（最后一个句柄关掉）之后，它的后代就成了找不到的孤儿，不在
-    结果里。"""
-    root = int(root_pid)
-    if os.name != "nt":
-        return [(root, None)]
-    import ctypes
-    from ctypes import wintypes
-
-    class _PE(ctypes.Structure):       # PROCESSENTRY32W
-        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
-                    ("th32ProcessID", wintypes.DWORD),
-                    ("th32DefaultHeapID", ctypes.c_size_t),
-                    ("th32ModuleID", wintypes.DWORD),
-                    ("cntThreads", wintypes.DWORD),
-                    ("th32ParentProcessID", wintypes.DWORD),
-                    ("pcPriClassBase", wintypes.LONG),
-                    ("dwFlags", wintypes.DWORD),
-                    ("szExeFile", wintypes.WCHAR * 260)]
-
-    class _FT(ctypes.Structure):       # FILETIME
-        _fields_ = [("lo", wintypes.DWORD), ("hi", wintypes.DWORD)]
-
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    snap_fn, first_fn, next_fn = (k32.CreateToolhelp32Snapshot,
-                                  k32.Process32FirstW, k32.Process32NextW)
-    open_fn, times_fn, close_fn = (k32.OpenProcess, k32.GetProcessTimes,
-                                   k32.CloseHandle)
-    snap_fn.restype = wintypes.HANDLE
-    snap_fn.argtypes = [wintypes.DWORD, wintypes.DWORD]
-    first_fn.restype = next_fn.restype = wintypes.BOOL
-    first_fn.argtypes = next_fn.argtypes = [wintypes.HANDLE,
-                                            ctypes.POINTER(_PE)]
-    open_fn.restype = wintypes.HANDLE
-    open_fn.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    times_fn.restype = wintypes.BOOL
-    times_fn.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(_FT)] * 4
-    close_fn.argtypes = [wintypes.HANDLE]
-
-    def _ctime(pid):
-        """进程创建时刻（秒）；打不开（已退出 / 没权限）返回 None。"""
-        h = open_fn(0x1000, False, pid)     # PROCESS_QUERY_LIMITED_INFORMATION
-        if not h:
-            return None
-        try:
-            buf = [_FT() for _ in range(4)]
-            if not times_fn(h, *[ctypes.byref(b) for b in buf]):
-                return None
-            return float((buf[0].hi << 32) | buf[0].lo) / 1e7
-        finally:
-            close_fn(h)
-
-    root_ct = _ctime(root)
-    if root_ct is None:
-        return [(root, None)]
-    snap = snap_fn(0x2, 0)                 # TH32CS_SNAPPROCESS
-    if not snap or snap == wintypes.HANDLE(-1).value:
-        return [(root, root_ct)]
-    kids = {}
-    try:
-        pe = _PE()
-        pe.dwSize = ctypes.sizeof(_PE)
-        more = first_fn(snap, ctypes.byref(pe))
-        while more:
-            kids.setdefault(int(pe.th32ParentProcessID), []).append(
-                int(pe.th32ProcessID))
-            more = next_fn(snap, ctypes.byref(pe))
-    finally:
-        close_fn(snap)
-    out = [(root, root_ct)]
-    stack = [(root, root_ct)]
-    seen = {root}
-    while stack:
-        parent, pct = stack.pop()
-        for pid in kids.get(parent, ()):
-            if pid in seen or pid in (0, 4, os.getpid()):
-                continue
-            seen.add(pid)
-            ct = _ctime(pid)
-            if ct is None or ct < pct:
-                continue    # 打不开，或它比「父进程」创建得还早（父进程号被重用）
-            out.append((pid, ct))
-            stack.append((pid, ct))
-    return out
-
-
-def kill_tree(root_pid):
-    """结束 root_pid 及其后代：后代先于父进程，逐个 os.kill（Windows 上就是
-    TerminateProcess）。本进程自己、系统空闲进程与 System 永不在名单里；
-    结束不了的（已退出 / 没权限）跳过。返回发出过结束信号的进程号。"""
-    try:
-        nodes = list_tree(int(root_pid))
-    except Exception:
-        nodes = [(int(root_pid), None)]
-    mine = os.getpid()
-    hit = []
-    for pid, _ct in reversed(nodes):
-        if pid in (0, 4, mine):
-            continue
-        try:
-            os.kill(pid, 9)
-        except OSError:
-            continue
-        hit.append(pid)
-    return hit
+# ---------------- 进程树（已迁至 qq_proctree，由本模块重新导出） ----------------
+# list_tree / kill_tree 见 qq_proctree.py（Toolhelp 只读进程快照，不依赖 WMI）；
+# 本模块在顶部 `from qq_proctree import kill_tree, list_tree` 保持原导出名不变。
 
 
 class PluginSandbox:
