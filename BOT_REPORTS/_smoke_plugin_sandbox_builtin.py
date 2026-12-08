@@ -6,7 +6,7 @@ r"""内置四插件迁沙箱冒烟（WP-16 D4：weather / qq_status / member_pro
         member_profiles / env_pulse 不再 import qq_bot_agent（env_pulse 的
         老宿主兼容退路必须包在「api 没有 owner_qq 属性」的分支里）；
         member_profiles 不再出现 GROUP_WL_PATH 与 call_glm_with_fallback；
-        四个文件行尾与 HEAD 一致（字节级分类：纯 LF / 纯 CRLF）；四个插件
+        四个文件行尾与改动前一致（字节级分类：纯 LF / 纯 CRLF）；四个插件
         里每处 subprocess.run / Popen 都带 stdin=…，os.system / os.popen /
         close_fds=False 不出现（迁移前普查：四个插件都没有起子进程的地方，
         本断言恒过）。另钉主会话的修补：weather 的 register 在沙箱里调用
@@ -17,12 +17,12 @@ r"""内置四插件迁沙箱冒烟（WP-16 D4：weather / qq_status / member_pro
         拼出来的一致；过期 2 小时先用旧文案并发起刷新、4 小时返回空串；
         _kick_refresh 一分钟只发起一次；sandboxed=False 时照旧等待；两种
         模式下 context_line() 与 _context_block() 行为一致。
-  M 组  member_profiles（进程内）：_block 输出与 HEAD 导出版逐字节相同；
+  M 组  member_profiles（进程内）：_block 输出与 改动前基线（提交 88041ca）导出版逐字节相同；
         _review_tick 0.5 秒内返回、10 秒内画像文件多出一个成员、call_model
         收到的 route 与消息列表和改动前 call_glm_with_fallback 收到的一致、
         history 只问白名单里的群；上一轮没跑完时再调不再起线程；_save
         成功后不留 .tmp、替换一直被拒时不抛异常且旧画像原样保留（M-8）。
-  E 组  env_pulse（进程内）：主人私聊出块（与 HEAD 导出版逐字节相同）、
+  E 组  env_pulse（进程内）：主人私聊出块（与 改动前基线（提交 88041ca）导出版逐字节相同）、
         别人与群聊都是空串且群聊不问 owner_qq。
   Q 组  qq_status（进程内）：api._host 访问即抛 AttributeError → host_ok
         True；daemon 有 set_qq_status → True；daemon 是 None → False。
@@ -49,7 +49,7 @@ import 被测模块之前把 QQBOT_DATA_DIR 指到一次性临时目录（%TEMP%
 _https_json 一律替换掉，绝不联网）；真沙箱用例的宿主子进程在 finally 里
 杀干净（kill 用被测模块的 qq_plugin_sandbox.kill_tree，不走 taskkill）；
 跑完删临时目录、仓库里不留 __pycache__。改动前基线用
-git archive HEAD plugins/qq-bot/scripts/plugins 导出到临时目录对比。
+git archive <改动前基线提交> plugins/qq-bot/scripts/plugins 导出到临时目录对比（基线钉在提交 88041ca，不跟 HEAD 走）。
 
 用法：python BOT_REPORTS/_smoke_plugin_sandbox_builtin.py
 """
@@ -90,13 +90,20 @@ except Exception:
     pass
 
 DATA = os.path.join(_TMP, "data")
+# 改动前基线钉在迁移之前的那个提交，不跟着 HEAD 走：提交之后再拿 HEAD 当基线，
+# 对比的就是 D4 自己——M① 的模型调用对照会直接变红（旧代码已是新写法，不再调
+# 模型），其余对比则恒过、等于白测（2026-12-08 入库当晚就红过）。以后要是有人
+# 有意改了这四个插件的行为，把这里的提交号往前挪或改掉对应断言。
+BASELINE_COMMIT = "88041ca"
 HEAD_PLUGINS = os.path.join(_TMP, "head", "plugins", "qq-bot", "scripts",
                             "plugins")
 FOUR = ("weather", "qq_status", "member_profiles", "env_pulse")
 
-# HEAD 导出（只导出 plugins 目录）：改动前基线（行尾对比、M① / E 逐字节对比）
+# 基线导出（只导出 plugins 目录）：改动前基线（行尾对比、M① / E 逐字节对比）。
+# 找不到这个提交（比如浅克隆）时下面 M-1 / E-1 会红并写明原因，不悄悄跳过。
 r_arch = subprocess.run(
-    ["git", "archive", "HEAD", "plugins/qq-bot/scripts/plugins"],
+    ["git", "--no-optional-locks", "archive", BASELINE_COMMIT,
+     "plugins/qq-bot/scripts/plugins"],
     cwd=str(REPO), capture_output=True)
 if r_arch.returncode == 0:
     with tarfile.open(fileobj=io.BytesIO(r_arch.stdout)) as tf:
@@ -114,8 +121,8 @@ os.makedirs(P.BUILTIN_DIR, exist_ok=True)
 os.makedirs(P.USER_DIR, exist_ok=True)
 
 # ---- 假 qq_bot_agent 全程预置在 sys.modules 里 ----
-# 用途一：M 组里跑 HEAD 导出版的 member_profiles._review（旧代码要 import 它、
-# 读群白名单并调 call_glm_with_fallback）；用途二：E 组里 HEAD 导出版的
+# 用途一：M 组里跑 改动前基线（提交 88041ca）导出版的 member_profiles._review（旧代码要 import 它、
+# 读群白名单并调 call_glm_with_fallback）；用途二：E 组里 改动前基线（提交 88041ca）导出版的
 # env_pulse._owner_qq() 旧签名（无参）会 import 它。必须预置的另一个原因：
 # 真 qq_bot_agent 一被 import 就会打开 usage_log.jsonl 的 FileHandler，句柄
 # 不关 Windows 删不掉临时目录（隔离铁律：绝不真导入它）。
@@ -186,7 +193,7 @@ def wt(name):
 
 
 def head(name):
-    """HEAD 导出版插件的 plugin.py 路径（导出失败返回 None）。"""
+    """改动前基线（提交 88041ca）导出版插件的 plugin.py 路径（导出失败返回 None）。"""
     p = pathlib.Path(HEAD_PLUGINS) / name / "plugin.py"
     return p if p.is_file() else None
 
@@ -609,7 +616,7 @@ def group_m():
     mod_new = load_plugin_mod("p16d4_member_new", wt("member_profiles"))
     hp = head("member_profiles")
     if hp is None:
-        chk("M-1 HEAD 导出版存在（git archive）", False, HEAD_PLUGINS)
+        chk("M-1 改动前基线（提交 88041ca）导出版存在（git archive）", False, HEAD_PLUGINS)
         return
     mod_old = load_plugin_mod("p16d4_member_old", hp)
 
@@ -628,7 +635,7 @@ def group_m():
             det1.append((ct, cid, repr(a)[:60], repr(b)[:60]))
     nonempty = mod_new._block("private", "10086", sender_id="10086",
                               sender_name="测试主人") != ""
-    chk("M-1 _block 输出与 HEAD 导出版逐字节相同（4 组场景）",
+    chk("M-1 _block 输出与 改动前基线（提交 88041ca）导出版逐字节相同（4 组场景）",
         ok1 and nonempty, det1)
 
     # ② 定时回调只起后台线程；模型调用走 api.call_model
@@ -744,7 +751,7 @@ def group_e():
     mod_new = load_plugin_mod("p16d4_env_new", wt("env_pulse"))
     hp = head("env_pulse")
     if hp is None:
-        chk("E-1 HEAD 导出版存在（git archive）", False, HEAD_PLUGINS)
+        chk("E-1 改动前基线（提交 88041ca）导出版存在（git archive）", False, HEAD_PLUGINS)
         return
     mod_old = load_plugin_mod("p16d4_env_old", hp)
     fixed = [("fx", lambda: "固定采集项一"), ("fy", lambda: "固定采集项二")]
@@ -754,7 +761,7 @@ def group_e():
 
     a = mod_old._line("private", "10086", api_old)
     b = mod_new._line("private", "10086", api_new)
-    chk("E-1 主人私聊出块：与 HEAD 导出版逐字节相同",
+    chk("E-1 主人私聊出块：与 改动前基线（提交 88041ca）导出版逐字节相同",
         a == b and a.startswith("\n\n## 主人的电脑环境")
         and "固定采集项一" in a and "固定采集项二" in a,
         (repr(a)[:80], repr(b)[:80]))
