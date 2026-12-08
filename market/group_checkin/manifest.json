@@ -2,6 +2,7 @@
   "name": "group_checkin",
   "version": "1.0.1",
   "permissions": ["hooks.message", "http.route"],
+  "sandbox": true,
   "title": "群签到",
   "category": "娱乐",
   "default_enabled": false,

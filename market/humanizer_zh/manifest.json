@@ -3,6 +3,7 @@
   "title": "中文去AI味",
   "version": "1.0.1",
   "permissions": ["context.inject"],
+  "sandbox": true,
   "category": "风格",
   "description": "把 SkillHub 上的 @user_c160f2b7/humanizer-zh 方法论提炼为聊天的风格约束：具体压倒抽象、展示压倒告知、节奏压倒工整、允许不完美、口癖停看清单——让她说话少一点AI味、多一点活人感。装完默认启用，不想用可停用。",
   "default_enabled": true,

@@ -357,6 +357,8 @@ with patched(A, call_glm_with_fallback=lambda msgs, s, **k: (None, ""),
      patched(http.client, HTTPConnection=_NoNetConn,
              HTTPSConnection=_NoNetConn):
     host = P.PluginHost(log_fn=logs.append)
+    # D5 起四个市场插件标了 sandbox，不置 process_only 这里会拉起真宿主（沙箱拨异步加载、宿主握着隔离目录里的日志文件删不掉临时目录）；本冒烟要的是同进程同步加载
+    host.process_only = True
     host.daemon = daemon
     host.load_all()
     bad = [l for l in logs if "PLUGIN_LOAD_FAIL" in l or "PLUGIN_PERM_DENY" in l
@@ -474,6 +476,16 @@ for bname, (enf, adv) in EXPECT_BUILTIN.items():
 for mod_name in list(sys.modules):
     if mod_name.startswith("qqplugin_"):
         sys.modules.pop(mod_name, None)
+# agent 的 usage_log 句柄不关，Windows 下隔离目录删不掉、每跑一次在系统临时目录里
+# 留一个（2026-12-08 清理时已经积了 14 个）——先关句柄再删
+_lg = getattr(sys.modules.get("qq_bot_agent"), "_usage_log", None)
+if _lg is not None:
+    for _h in list(_lg.handlers):
+        try:
+            _h.close()
+        except Exception:
+            pass
+        _lg.removeHandler(_h)
 shutil.rmtree(_TMP, ignore_errors=True)
 for k, v in _OLD_ENV.items():
     if v is None:
