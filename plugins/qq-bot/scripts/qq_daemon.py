@@ -24,6 +24,7 @@
 
 import argparse
 import base64
+import errno
 import hmac
 import http.server
 import ipaddress
@@ -4251,7 +4252,15 @@ def main():
     }
 
     d = Daemon(args.ws_url, args.ws_token, cfg, ctl_port=args.port, ctl_token=args.ctl_token)
-    ctl = CtlServer(("127.0.0.1", args.port), CtlHandler)
+    # 控制端口被占（两处同时拉起同一组件、抢端口失败的分身）：立刻以退出码
+    # 3 退出，绝不做没端口的僵尸进程（此前只打回溯、进程一直挂着）。
+    try:
+        ctl = CtlServer(("127.0.0.1", args.port), CtlHandler)
+    except OSError as e:
+        if getattr(e, "winerror", None) == 10048 or e.errno == errno.EADDRINUSE:
+            out("SERVICE_PORT_BUSY port=%d action=exit" % args.port)
+            os._exit(3)   # 此时尚无任何线程/子进程在跑，退出不留东西
+        raise
     ctl.daemon = d
     out(json.dumps({"daemon_ready": True, "pid": os.getpid(), "ctl_port": args.port,
                     "ws_url": args.ws_url, "data_dir": DATA_DIR}, ensure_ascii=False))

@@ -122,9 +122,57 @@ def ensure_ws_token(path=None):
     return t
 
 
+# ---------------- 启动路径：组件不等协议端、系统查询限时、拉起互斥 ----------------
+#
+# 2026-12-08 部署 0.5.28 那晚，「打开应用自动启动机器人」走了约 150 秒才
+# 拉起 daemon/agent：当时协议端还没就绪，start_napcat 的等待循环走满
+# （wait_sec=150），而两个组件排在它后面干等；其间另一次手动启动又各拉了
+# 一套，抢端口失败的分身留着不退。三条对策：
+#   1. power_on 改序：预检 → 组件 → 协议端启动与等待（组件自带断线重连，
+#      不必等协议端）；协议端 WS 端口通着时连预检也跳过（在服务就说明
+#      QQ 与 NapCat 正配合着跑）；
+#   2. 必须查的限时：QQNT 目录解析（含注册表兜底）最多等
+#      _QQNT_DIR_QUERY_TIMEOUT 秒，超时按「不知道」继续往下走，组件照常
+#      拉起，QQNT_DIR_TIMEOUT 一行日志留给排障；
+#   3. 组件拉起段跨进程互斥（_component_lock，见「组件启停」一节）。
+
+
+def _svc_log(line):
+    """qq_services 自己的生命周期日志行：打给调用方的 stdout（桌面应用 /
+    管理台各自的启动日志），不落新文件。"""
+    print("[%s] %s" % (time.strftime("%m-%d %H:%M:%S"), line), flush=True)
+
+
+_QQNT_DIR_QUERY_TIMEOUT = 8   # QQNT 目录解析（含注册表兜底）最多等 8 秒
+
+
+def _qqnt_dir_capped(cfg=None):
+    """C.qqnt_dir_resolved 的限时版：结果与原实现一致，只是包在助手线程里
+    最多等 _QQNT_DIR_QUERY_TIMEOUT 秒。注册表 API 本身没有超时参数，只能
+    这么闸；超时按「不知道」返回空串（沿原实现的「未找到 QQNT 目录」语义，
+    调用方各有兜底文案），不阻塞组件启动。"""
+    box = []
+
+    def _probe():
+        try:
+            box.append(C.qqnt_dir_resolved(cfg))
+        except Exception as e:
+            _svc_log("QQNT_DIR_QUERY_FAIL %r" % (e,))
+            box.append("")
+
+    t = threading.Thread(target=_probe, daemon=True)
+    t.start()
+    t.join(_QQNT_DIR_QUERY_TIMEOUT)
+    if t.is_alive():
+        _svc_log("QQNT_DIR_TIMEOUT waited=%d action=continue"
+                 % _QQNT_DIR_QUERY_TIMEOUT)
+        return ""
+    return box[0] if box else ""
+
+
 def napcat_config_dir(cfg):
     """QQNT 目录下 NapCat 的 config 目录（不存在返回空串）。"""
-    qqnt = C.qqnt_dir_resolved(cfg)
+    qqnt = _qqnt_dir_capped(cfg)
     if not qqnt:
         return ""
     d = os.path.realpath(os.path.join(qqnt, "config"))
@@ -384,35 +432,119 @@ def stop_ui(cfg=None, timeout=8):
 
 # ---------------- 组件启停 ----------------
 
+# 「打开应用自动启动」（应用里的线程）与管理台界面上的「启动」按钮是两条
+# 并发路径：此前两边都看到端口没开就各拉一套，起了双份分身（抢端口失败的
+# 那只从此变成没端口的僵尸进程）。这里的跨进程互斥让同一组件的拉起段
+# （查端口 → _spawn → 等端口）一次只有一处在做：后到的一处等先到的拉完
+# （最多 45 秒），等锁超时后再查一次端口决定「已在运行」还是照旧放行拉起。
+
+_COMPONENT_LOCK_PREFIX = "ZCodeQQBot::ensure-"
+
+
+class _ComponentMutex:
+    """Windows 命名互斥量的上下文管理器（ctypes，只用标准库）。"""
+
+    def __init__(self, name, wait_sec):
+        self._name = _COMPONENT_LOCK_PREFIX + str(name)
+        self._wait_ms = max(0, int(wait_sec * 1000))
+        self._k32 = None
+        self._handle = None
+
+    def __enter__(self):
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateMutexW.restype = wintypes.HANDLE
+            k32.CreateMutexW.argtypes = [wintypes.LPCWSTR, wintypes.BOOL,
+                                         wintypes.LPCWSTR]
+            k32.WaitForSingleObject.restype = wintypes.DWORD
+            k32.WaitForSingleObject.argtypes = [wintypes.HANDLE,
+                                                wintypes.DWORD]
+            k32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            self._k32 = k32
+            h = k32.CreateMutexW(None, False, self._name)
+            if not h:
+                # 互斥量建不出来=锁机制坏了：按「拿到」处理，不因为锁起不了组件
+                return True
+            rc = k32.WaitForSingleObject(h, self._wait_ms)
+            if rc in (0, 0x80):        # WAIT_OBJECT_0 / 原持有者死了被遗弃（接手）
+                self._handle = h
+                return True
+            k32.CloseHandle(h)         # 等锁超时（或未知返回值）：按没拿到走
+            return False
+        except Exception:
+            # 互斥量机制本身出异常：按「拿到」处理
+            return True
+
+    def __exit__(self, *exc):
+        h, self._handle = self._handle, None
+        if h is not None:
+            try:
+                self._k32.ReleaseMutex(h)
+            except Exception:
+                pass
+            try:
+                self._k32.CloseHandle(h)
+            except Exception:
+                pass
+        return False
+
+
+def _component_lock(name, wait_sec=45):
+    """组件拉起段的跨进程互斥。返回上下文管理器；with 里拿到返回真、
+    等锁超时返回假（另一处正在拉起同一组件），非 Windows 恒为真。"""
+    if os.name != "nt":
+        class _Always:
+            def __enter__(self):
+                return True
+
+            def __exit__(self, *exc):
+                return False
+        return _Always()
+    return _ComponentMutex(name, wait_sec)
+
+
 def ensure_ui(cfg, parent_pid=None):
     port = cfg["ui_port"]
-    if port_open(port):
-        return "管理台已在运行"
-    args = ["--port", str(port)]
-    if parent_pid:
-        # 父进程（桌面窗口）异常消失时，控制台自愈退出，避免变成无主残留进程。
-        args += ["--parent-pid", str(int(parent_pid))]
-    _spawn("qq_admin_ui.py", args, "ui.log")
-    return "管理台已启动" if wait_port(port, 12) else "管理台启动失败（看 logs/ui.log）"
+    with _component_lock("ui") as got:
+        if not got:
+            if port_open(port):
+                return "管理台已在运行"
+            _svc_log("COMPONENT_LOCK_TIMEOUT name=ui action=proceed")
+        elif port_open(port):
+            return "管理台已在运行"
+        args = ["--port", str(port)]
+        if parent_pid:
+            # 父进程（桌面窗口）异常消失时，控制台自愈退出，避免变成无主残留进程。
+            args += ["--parent-pid", str(int(parent_pid))]
+        _spawn("qq_admin_ui.py", args, "ui.log")
+        return "管理台已启动" if wait_port(port, 12) else "管理台启动失败（看 logs/ui.log）"
 
 
 def ensure_daemon(cfg):
     port = cfg["daemon_port"]
-    if port_open(port):
-        return "daemon 已在运行"
-    ws_token = ensure_ws_token()
-    ctl_token = read_token_file("token")
-    if not ctl_token:
-        return "daemon 未启动：缺少控制 token（首次请用控制台初始化）"
-    # 协议框架分发：daemon 是标准 OneBot 11 WS 客户端——只换连接地址，
-    # 框架本身（NapCat/LLOneBot/…）对 daemon 完全透明
-    ws_port = protocol_ws_port(cfg)
-    _spawn("qq_daemon.py", [
-        "--ws-url", "ws://127.0.0.1:%d" % ws_port,
-        "--ws-token", ws_token,
-        "--port", str(port),
-        "--ctl-token", ctl_token], "daemon.log")
-    return "daemon 已启动" if wait_port(port, 20) else "daemon 启动失败（看 logs/daemon.log）"
+    with _component_lock("daemon") as got:
+        if not got:
+            if port_open(port):
+                return "daemon 已在运行"
+            _svc_log("COMPONENT_LOCK_TIMEOUT name=daemon action=proceed")
+        elif port_open(port):
+            return "daemon 已在运行"
+        ws_token = ensure_ws_token()
+        ctl_token = read_token_file("token")
+        if not ctl_token:
+            return "daemon 未启动：缺少控制 token（首次请用控制台初始化）"
+        # 协议框架分发：daemon 是标准 OneBot 11 WS 客户端——只换连接地址，
+        # 框架本身（NapCat/LLOneBot/…）对 daemon 完全透明
+        ws_port = protocol_ws_port(cfg)
+        _spawn("qq_daemon.py", [
+            "--ws-url", "ws://127.0.0.1:%d" % ws_port,
+            "--ws-token", ws_token,
+            "--port", str(port),
+            "--ctl-token", ctl_token], "daemon.log")
+        return "daemon 已启动" if wait_port(port, 20) else "daemon 启动失败（看 logs/daemon.log）"
 
 
 # ======================= 协议框架注册表（多后端架构） =======================
@@ -755,12 +887,17 @@ def stop_llonebot(cfg=None):
 
 def ensure_agent(cfg):
     port = cfg["agent_admin_port"]
-    if port_open(port):
-        return "agent 已在运行"
-    _spawn("qq_bot_agent.py", [
-        "--port", str(cfg["daemon_port"]),
-        "--admin-port", str(port)], "agent.log")
-    return "agent 已启动" if wait_port(port, 20) else "agent 启动失败（看 logs/agent.log）"
+    with _component_lock("agent") as got:
+        if not got:
+            if port_open(port):
+                return "agent 已在运行"
+            _svc_log("COMPONENT_LOCK_TIMEOUT name=agent action=proceed")
+        elif port_open(port):
+            return "agent 已在运行"
+        _spawn("qq_bot_agent.py", [
+            "--port", str(cfg["daemon_port"]),
+            "--admin-port", str(port)], "agent.log")
+        return "agent 已启动" if wait_port(port, 20) else "agent 启动失败（看 logs/agent.log）"
 
 
 def stop_agent(cfg):
@@ -869,7 +1006,7 @@ def stop_napcat():
 
 def napcat_ws_config_path(cfg):
     qq = str(cfg.get("bot_qq") or "").strip()
-    qqnt = C.qqnt_dir_resolved(cfg)
+    qqnt = _qqnt_dir_capped(cfg)
     if not qq or not qqnt:
         return ""
     return os.path.join(qqnt, "config", "onebot11_%s.json" % qq)
@@ -887,7 +1024,7 @@ def install_napcat_zip(cfg, zip_path):
     import shutil
     import zipfile
     zp = str(zip_path or "").strip()
-    qqnt = C.qqnt_dir_resolved(cfg)
+    qqnt = _qqnt_dir_capped(cfg)
     if not zp or not os.path.isfile(zp) or not zp.lower().endswith(".zip"):
         return False, "请选择 NapCat Shell 的 zip 压缩包"
     if not qqnt or not os.path.isfile(os.path.join(qqnt, "QQ.exe")):
@@ -1145,7 +1282,7 @@ def ensure_napcat_config(cfg):
             except OSError:
                 pass
         return True, "NapCat 配置已存在"
-    qqnt = C.qqnt_dir_resolved(cfg)
+    qqnt = _qqnt_dir_capped(cfg)
     config_dir = os.path.realpath(os.path.join(qqnt, "config"))
     if os.path.realpath(os.path.dirname(path)) != config_dir:
         return False, "配置路径异常，拒绝写入"
@@ -1189,7 +1326,7 @@ def start_napcat(cfg, wait_sec=150, on_progress=None):
                 pass
 
     qq = str(cfg.get("bot_qq") or "").strip()
-    qqnt = C.qqnt_dir_resolved(cfg)
+    qqnt = _qqnt_dir_capped(cfg)
     if not qq:
         return False, "未设置机器人 QQ 号（控制台 → 设置）"
     if not qqnt or not os.path.isfile(os.path.join(qqnt, "QQ.exe")):
@@ -1293,7 +1430,7 @@ def napcat_compat_check(cfg=None):
             return "ok", ""
         except Exception:
             return "ok", ""
-    qqnt = C.qqnt_dir_resolved(cfg)
+    qqnt = _qqnt_dir_capped(cfg)
     if not qqnt or not os.path.isfile(os.path.join(qqnt, "NapCatWinBootMain.exe")):
         return "ok", ""
     cur = C.qq_current_version(qqnt)
@@ -1324,19 +1461,20 @@ def power_on(cfg, on_note=None):
             except Exception:
                 pass
 
-    # 启动预检与协议端启动按框架分发（napcat=QQ 注入预检+启动；
-    # llonebot=独立进程，无需 QQ 版本检查）
-    if protocol_backend(cfg) == "llonebot":
-        if not llonebot_installed(cfg):
-            _emit({"component": "llonebot", "ok": False,
-                   "message": "LLOneBot 未安装：请到「框架管理」页安装",
-                   "progress": False})
-            return notes
-        ok, msg = start_llonebot(cfg, on_progress=lambda m: _emit(
-            {"component": "llonebot", "ok": None, "message": m,
-             "progress": True}))
-        _emit({"component": "llonebot", "ok": ok, "message": msg})
-    else:
+    # 没装框架：仍然不拉任何组件（提前返回留在最前面，行为不变）
+    if protocol_backend(cfg) == "llonebot" and not llonebot_installed(cfg):
+        _emit({"component": "llonebot", "ok": False,
+               "message": "LLOneBot 未安装：请到「框架管理」页安装",
+               "progress": False})
+        return notes
+
+    # napcat 启动前预检是「要启动 NapCat 之前」的检查，只读文件（毫秒级；
+    # 注册表兜底也有 8 秒上限），放在组件前面没有代价：danger =「别启动」，
+    # 立刻返回、什么都不拉（语义与从前一致）。协议端 WS 端口通着就跳过
+    # 预检——QQ 与 NapCat 正配合着在跑，系统查询失灵时不再把启动拖住。
+    # start_napcat 照旧调用：它里面的 ensure_napcat_config 带着 token 采纳
+    # 自愈，协议端在跑时也要走到（既有设计，不许去掉）。
+    if protocol_backend(cfg) == "napcat" and not port_open(cfg["napcat_ws_port"]):
         lvl, cmsg = napcat_compat_check(cfg)
         if lvl == "danger":
             _emit({"component": "napcat", "ok": False, "message": cmsg,
@@ -1345,16 +1483,27 @@ def power_on(cfg, on_note=None):
         if lvl == "warn":
             _emit({"component": "napcat", "ok": None, "message": cmsg,
                    "progress": False})
-        ok, msg = start_napcat(cfg, on_progress=lambda m: _emit(
-            {"component": "napcat", "ok": None, "message": m, "progress": True}))
-        _emit({"component": "napcat", "ok": ok, "message": msg})
 
+    # 组件先拉：daemon 自带断线重连（协议端晚一点就绪它会自己连上），
+    # agent 没消息时是空转；慢的只有 start_napcat 的等待循环（协议端可能
+    # 要扫码登录，最长 wait_sec=150 秒），只有它排在组件后面。
     def _ok_note(m):
         # ensure_* 失败时返回文案含「失败/未启动」——据此标红，不再一律打绿勾
         return ("失败" not in str(m)) and ("未启动" not in str(m))
     dmsg, amsg = ensure_daemon(cfg), ensure_agent(cfg)
     _emit({"component": "daemon", "ok": _ok_note(dmsg), "message": dmsg})
     _emit({"component": "agent", "ok": _ok_note(amsg), "message": amsg})
+
+    # 协议端启动按框架分发（napcat=启动 QQ 注入；llonebot=独立进程）
+    if protocol_backend(cfg) == "llonebot":
+        ok, msg = start_llonebot(cfg, on_progress=lambda m: _emit(
+            {"component": "llonebot", "ok": None, "message": m,
+             "progress": True}))
+        _emit({"component": "llonebot", "ok": ok, "message": msg})
+    else:
+        ok, msg = start_napcat(cfg, on_progress=lambda m: _emit(
+            {"component": "napcat", "ok": None, "message": m, "progress": True}))
+        _emit({"component": "napcat", "ok": ok, "message": msg})
     return notes
 
 

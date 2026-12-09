@@ -24,6 +24,7 @@ v2 新增：
 import argparse
 import bisect
 import collections
+import errno
 import hmac
 import http.client
 import json
@@ -12380,7 +12381,18 @@ def start_admin_server(port, daemon=None):
     if daemon is not None:
         _ADMIN_DAEMON["d"] = daemon
         _ADMIN_TOKEN["t"] = str(getattr(daemon, "token", "") or "")
-    srv = AdminServer((DAEMON_HOST, int(port)), AdminHandler)
+    # 管理端口被占（两处同时拉起同一组件、抢端口失败的分身）：立刻以退出码
+    # 3 退出，绝不做没端口的僵尸进程（此前只打回溯、进程一直挂着）。此刻
+    # 收件循环 / 定时器线程还没起（它们在 main 里 start_admin_server 之后），
+    # 已加载的插件宿主子进程有 --parent-pid 看护（父进程没了自行退出），
+    # os._exit 不会留下任何东西。
+    try:
+        srv = AdminServer((DAEMON_HOST, int(port)), AdminHandler)
+    except OSError as e:
+        if getattr(e, "winerror", None) == 10048 or e.errno == errno.EADDRINUSE:
+            out("SERVICE_PORT_BUSY port=%d action=exit" % int(port))
+            os._exit(3)
+        raise
     threading.Thread(target=srv.serve_forever, daemon=True).start()
 
 
