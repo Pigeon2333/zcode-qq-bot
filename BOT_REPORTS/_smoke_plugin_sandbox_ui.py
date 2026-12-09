@@ -9,7 +9,9 @@ r"""插件沙箱·管理台开关与状态标冒烟（WP-16 D3；离线：不联
     sandbox 布尔（用户级临时插件标了 / 没标各一例）；GET /api/plugins/sandbox
     的 proxy_get 桩成功 / 失败两态各回什么。
   P 组·页面：总开关复选框与固定说明文案、宿主状态小标词（运行中/未运行/
-    启动中/重启中/已停用：反复崩溃/未知）、五种状态标文案＋未知、悬浮说明
+    启动中/重启中/已停用：反复崩溃/未知）、状态标全量显示（WP-17 B：启用五档＋
+    清单没声明的「主进程运行」＋总开关关＋停用的「已停用」，各带悬浮说明；
+    「未隔离」写法不再出现）、悬浮说明
     title、「加载失败」的 title 取 agent 的 error；psbMaster 的保存路径与
     服务端 os.utime 触碰调用都在；没能通知到 agent 时回包带
     plugin_sandbox_reload=false、页面不说「即时生效」；保存失败复选框回弹；
@@ -271,6 +273,9 @@ ui_norm = ui_src.replace("\r\n", "\n")
 i0 = ui_norm.find("const [r,mk,psb,cfg]=await Promise.all([")
 i1 = ui_norm.find("const all=r.plugins||[];")
 seg_a = ui_norm[i0:i1] if 0 <= i0 < i1 else ""
+k0 = ui_norm.find("function psbMasterOn(v)")
+k1 = ui_norm.find("async function vPlugins(){")
+seg_badge = ui_norm[k0:k1] if 0 <= k0 < k1 else ""
 line_master = next((ln for ln in ui_norm.splitlines()
                     if "插件沙箱（进程隔离）</b>" in ln), "")
 line_row = next((ln for ln in ui_norm.splitlines()
@@ -292,20 +297,22 @@ chk("P2 页面加载与列表并行拉 /api/plugins/sandbox",
     "pwApi('/api/plugins/sandbox'" in seg_a and "Promise.all" in ui_norm)
 for w in ("运行中", "未运行", "启动中", "重启中", "已停用：反复崩溃", "未知"):
     chk("P3 宿主状态小标词「%s」" % w, w in seg_a)
-for w in ("已隔离", "未隔离", "宿主未运行", "已停用：反复崩溃", "加载失败", "未知"):
-    chk("P4 状态标文案「%s」" % w, w in seg_a)
-chk("P5 「未隔离」的悬浮说明 title", NO_TITLE in seg_a)
-chk("P5b 清单声明了支持隔离却显示「未隔离」时说明不照搬（按 p.sandbox 分）",
-    "const procTitle=p.sandbox?" in seg_a and OFF_TITLE in seg_a
-    and "process:['未隔离',procTitle]" in seg_a
-    and "['未隔离',procTitle]" in seg_a and "let st='未隔离',title=procTitle" in seg_a
-    and "['未隔离',NO]" not in seg_a)
-chk("P6 「加载失败」的 title 取 agent 的 error", "row&&row.error" in seg_a)
-chk("P7 停用的插件不显示状态标", "if(!p.enabled)return ''" in seg_a)
-chk("P8 agent 答不上来：标了 sandbox 且总开关开 → 未知",
-    "p.sandbox&&masterOn" in seg_a)
-chk("P9 agent 答得上来但名单里没有 → 未隔离",
-    "['未隔离',procTitle]" in seg_a)
+for w in ("已隔离", "主进程运行", "宿主未运行", "已停用：反复崩溃",
+          "加载失败", "未知", "已停用"):
+    chk("P4 状态标文案「%s」" % w, w in seg_badge)
+chk("P5 「主进程运行」（清单没声明）的悬浮说明 title", NO_TITLE in seg_badge)
+chk("P5b 总开关关优先于「没声明」：两档各用各的说明，不再有旧 procTitle 拼接",
+    "if(!masterOn)" in seg_badge and OFF_TITLE in seg_badge
+    and "if(!p.sandbox)" in seg_badge and "procTitle" not in seg_badge)
+chk("P6 「加载失败」的 title 取 agent 的 error", "row&&row.error" in seg_badge)
+chk("P7 停用的插件显示「已停用」，说明按清单分两样（WP-17 B）",
+    "'已停用'" in seg_badge and "启用后在插件宿主里运行（已声明支持隔离）" in seg_badge
+    and "启用后在主进程里运行" in seg_badge
+    and "return ''" not in seg_badge)
+chk("P8 agent 答不上来：声明了隔离的 → 未知（总开关关／没声明的先判）",
+    "else if(!psbOk){st='未知'}" in seg_badge)
+chk("P9 agent 答得上来但名单里没有 → 未知",
+    seg_badge.count("['未知','','b-warn']") >= 2)
 chk("P10 插件行名字旁边调用状态标", "psbBadge(p)+" in line_row)
 chk("P11 psbMaster：POST /api/app-config 带 plugin_sandbox_enabled",
     "JSON.stringify({plugin_sandbox_enabled:on})" in seg_m
@@ -321,19 +328,22 @@ chk("P12c 保存失败时复选框回弹（审查应-2）",
 chk("P13 服务端触碰状态文件的调用在（os.utime / 兜底写 {}）",
     "os.utime(_qp.STATE_PATH, None)" in ui_norm
     and "write_const(_qp.STATE_PATH, \"{}\")" in ui_norm)
-chk("P16 总开关显示值：缺键＝开，非布尔的存储值按真假显示（与 agent 读法一致）",
-    "!!_mv" in seg_a and "cfg.plugin_sandbox_enabled===false" not in seg_a)
+chk("P16 总开关显示值：缺键＝开，非布尔的存储值按真假显示（helper 两处共用）",
+    "function psbMasterOn(v){return (v===undefined||v===null)?true:!!v}" in ui_norm
+    and "psbMasterOn(cfg?cfg.plugin_sandbox_enabled:undefined)" in seg_a
+    and "cfg.plugin_sandbox_enabled===false" not in seg_a)
 OLD_BOUNDARY = "权限声明只约束插件接口；插件代码与主程序在同一进程里运行"
 NEW_BOUNDARY = "权限声明只约束插件接口；没进沙箱的插件，代码与主程序在同一进程里运行"
-chk("P17 旧边界句在开了沙箱后不准：插件页卡片与弹窗常量都改准",
-    OLD_BOUNDARY not in ui_norm and ui_norm.count(NEW_BOUNDARY) >= 2)
+chk("P17 旧边界句在开了沙箱后不准：常量改准，弹窗与「权限管理」页共用这一份",
+    OLD_BOUNDARY not in ui_norm and NEW_BOUNDARY in ui_norm
+    and ui_norm.count("esc(_PL_PERM_BOUNDARY)") >= 2)
 chk("P17b 安装警示句仍含「在机器人进程里运行」「只安装你信任的来源」并补了宿主进程的说法",
     "插件代码会在机器人进程里运行" in ui_norm
     and "只安装你信任的来源" in ui_norm
     and "在它的插件宿主进程里运行" in ui_norm)
 VENDORS = ("glm", "zhipu", "anthropic", "openai", "claude", "deepseek",
            "kimi", "qwen", "gemini", "gpt")
-new_segs = seg_a + line_master + line_row + seg_m
+new_segs = seg_a + seg_badge + line_master + line_row + seg_m
 hits = [v for v in VENDORS if v in new_segs.lower()]
 chk("P14 新增文案段落无厂商/模型名", bool(new_segs) and not hits, hits)
 node_ok = shutil.which("node") is not None

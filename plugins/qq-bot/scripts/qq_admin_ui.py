@@ -14,6 +14,7 @@
 """
 
 import argparse
+import errno
 import hmac
 import http.client
 import json
@@ -2627,6 +2628,7 @@ const _ST_TABS=[
  ['model','模型与消耗','用哪家的 Key、每次带多少上下文、高峰时段怎么省'],
  ['style','聊天风格','说话长不长、看不看图、接话的时机；多爱说话在「群消息」「私聊消息」两页里调'],
  ['safe','安全与隐私','防滥用、黑名单、账号风控，以及哪些数据会离开本机'],
+ ['perms','权限管理','每个插件声明要用哪些能力、在主进程还是沙箱里运行；只读汇总，启停仍在插件页'],
  ['maint','自动化与维护','自动复盘、备份、缓存清理、看门狗'],
 ];
 // 记住上次停在哪个分页：刷新页面或从别的页面回来时不用重新找。
@@ -2665,6 +2667,8 @@ async function vSettings(){
   ?stSec('防滥用')+stAbuse(rv)+stBlack(c)
   +stSec('账号风控')+stRisk(rv)
   +stSec('隐私与数据')+stPrivacy(rv)+stUicors(c)
+  :__ST_TAB==='perms'
+  ?await stPermsBody(c)
   :__ST_TAB==='maint'
   ?stSec('自动化')+stReview(c,rv)+stBackup(c)
   +stSec('维护')+stCache()+stWatchdog(c)
@@ -2672,7 +2676,7 @@ async function vSettings(){
   +stSec('运行环境')+stEnv(c)
   +stSec('功能开关')+stWebSearch(rv)+stOwnerFeatures(rv)
   +stSec('应用行为')+stApp(c);
- $('#view').innerHTML=__stTabBar()+head('机器人设置')+saveHint(_SAVE_HINT)+body;
+ $('#view').innerHTML=__stTabBar()+head('机器人设置')+saveHint(__ST_TAB==='perms'?_PERMS_HINT:_SAVE_HINT)+body;
  if(__ST_TAB==='maint')bkGroupsRender();
  if(__ST_TAB==='style'||__ST_TAB==='model')visionStatePaint();
  if(__ST_TAB==='model')routesPaint();
@@ -3092,6 +3096,38 @@ function stPrivacy(rv){return `
 function stUicors(c){return `
  <div class="card"><label class="master"><input type="checkbox" ${c.ui_allow_sandbox_cors?'checked':''} onchange="saveKVLoad('/api/app-config',{ui_allow_sandbox_cors:this.checked?1:0},'允许 ZCode 侧栏面板调用：已'+(this.checked?'开启':'关闭'))">
   <span><b>允许 ZCode 侧栏面板调用</b><div class="k" style="margin-top:3px">开着时，ZCode 插件面板里的这份控制台可以调用管理台接口。默认开启；不需要侧栏面板时可以在这里关掉。</div></span></label></div>`}
+// 权限管理（WP-17 C）：设置页新分页，按插件分组汇总能力声明与隔离状态。
+// 数据只用现有 /api/plugins 与 /api/plugins/sandbox，不新增后端端点、不预热；
+// 状态标复用插件页的 psbBadgeHtml（B 项的同一份实现）。启用的排前、停用的排后。
+// 这一页只看不改，提示句不用设置页通用的「即时生效」那句（走查 W1）。
+const _PERMS_HINT='这一页只看不改：启停插件、改插件设置仍在插件页。';
+async function stPermsBody(c){
+ const [r,psb]=await Promise.all([
+  pwApi('/api/plugins',{plugins:[]}),
+  pwApi('/api/plugins/sandbox',{ok:false})]);
+ const psbOk=!!(psb&&psb.ok);
+ const masterOn=psbMasterOn(c?c.plugin_sandbox_enabled:undefined);
+ const cap=it=>'<span class="badge" style="background:var(--tint);color:var(--dim)" title="'+esc(it.desc||'')+'">'+esc(it.id)+'</span>';
+ const blocks=(r.plugins||[]).slice().sort((a,b)=>(a.enabled===b.enabled)?0:(a.enabled?-1:1)).map(p=>{
+  const pl=p.permissions||null;
+  const en=(pl&&pl.enforced)||[],ad=(pl&&pl.advisory)||[],unk=(pl&&pl.unknown)||[];
+  let h='<div class="card" style="margin-bottom:12px">'
+   +'<div class="k" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b style="font-size:14px">'+esc(p.title||p.name)+'</b>'
+   +(p.version?'<span class="badge" style="background:var(--tint);color:var(--dim)">v'+esc(p.version)+'</span>':'')
+   +psbBadgeHtml(p,psb,psbOk,masterOn)
+   +(p.builtin?'<span class="badge" style="background:var(--tint);color:var(--dim)">内置</span>':'')
+   +'<span style="margin-left:auto"><button class="act" style="margin:0;padding:5px 16px;font-size:12.5px" onclick="plGoPage(\''+esc(p.name)+'\')">前往插件页</button></span></div>';
+  if(pl&&pl.declared===false){
+   h+='<div class="card" style="border-color:#f0c36d;background:#fffcf0;margin-top:10px"><div class="k"><b>这个插件没有声明权限：安装后它能使用全部插件接口。</b></div></div>';
+  }else{
+   h+='<div style="margin-top:10px"><b>受强制（宿主按声明拦截）</b>：'+(en.length?en.map(cap).join(' '):'<span class="k">没有声明受强制的接口</span>')+'</div>';
+   h+='<div style="margin-top:10px"><b>仅告知（宿主不强制）</b>：'+(ad.length?ad.map(cap).join(' '):'<span class="k">没有声明仅告知的行为</span>')+'</div>';
+   if(unk.length)h+='<div class="k" style="margin-top:8px;color:#b03030">清单里有宿主不认识的权限名：'+esc(unk.join('、'))+'</div>';
+  }
+  return h+'</div>';
+ }).join('');
+ return '<div class="card" style="margin-bottom:12px"><div class="k">'+esc(_PL_PERM_BOUNDARY)+'</div></div>'+blocks;
+}
 // ---- 按用途选模型（model_routes.json）：回复/该不该接话/判定/记忆四类活
 // 各自可点名模型链里的一个条目，默认全部跟随主链；看图/识图不在这里——
 // 它就是上面的「识图模型」格。下拉选项只来自用户自己的模型链（不预置任何模型名）。
@@ -3781,43 +3817,49 @@ function plCatBar(cats,cur,fn){
  return '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px" id="plcats">'+
   [''].concat(cats).map(c=>'<button class="act '+(c===cur?'':'ghost')+'" style="margin:0;padding:4px 14px;font-size:12.5px" onclick="'+fn+'(\''+esc(c)+'\')">'+esc(c||'全部')+'</button>').join('')+'</div>';
 }
+// 总开关显示值（WP-16 D3 口径，设置页「权限管理」共用）：缺键＝开，
+// 存成 0 / 1 也按真假显示（agent 读的是「缺键或读失败都当开」）
+function psbMasterOn(v){return (v===undefined||v===null)?true:!!v}
+// 状态标（WP-17 B）：每个插件卡都显示一块，不再只显示启用中的。
+//  · 启用＋清单声明支持隔离：按 agent 报的六档显示（已隔离/主进程运行/宿主未运行/
+//    加载失败/已停用：反复崩溃/未知），文案与 agent 侧 sandbox_plugins() 的 state
+//    对应——process＝这次加载没把它分进插件宿主，也如实写「主进程运行」不写含糊话；
+//  · 启用＋清单没声明：「主进程运行」（中性灰），悬浮说明如实写原因；
+//  · 总开关关：所有启用插件都显示「主进程运行」，说明写总开关已关；
+//  · 停用：「已停用」（中性灰），说明按清单写启用后跑在哪里；
+//  · 状态接口取不到（psbOk 为假）：声明了的显示「未知」，其余照上面规则。
+function psbBadgeHtml(p,psb,psbOk,masterOn){
+ let st,title='',cls='';
+ if(!p.enabled){st='已停用';title=p.sandbox?'启用后在插件宿主里运行（已声明支持隔离）':'启用后在主进程里运行'}
+ else if(!masterOn){st='主进程运行';title='插件沙箱总开关已关闭：所有插件都在主进程里运行'}
+ else if(!p.sandbox){st='主进程运行';title='这个插件的清单没有声明支持隔离，在主进程里运行'}
+ else if(!psbOk){st='未知'}
+ else{
+  const row=(psb.plugins||[]).find(x=>x.name===p.name);
+  const map={isolated:['已隔离','','b-ok'],process:['主进程运行','大脑组件这次加载时没有把它放进插件宿主，它在主进程里运行；改一次插件启停或重启大脑组件后会再试',''],host_down:['宿主未运行','','b-warn'],gave_up:['已停用：反复崩溃','','b-bad'],load_failed:['加载失败',row&&row.error||'','b-bad'],unknown:['未知','','b-warn']};
+  const m=row?(map[row.state]||['未知','','b-warn']):['未知','','b-warn'];
+  st=m[0];title=m[1];cls=m[2];
+ }
+ const inline=cls?'':' style="background:var(--tint);color:var(--dim)"';
+ return '<span class="badge'+(cls?' '+cls:'')+'"'+inline+(title?' title="'+esc(title)+'"':'')+'>'+esc(st)+'</span>';
+}
 async function vPlugins(){
  if(_plTab==='market'){await vMarket();return}
  const [r,mk,psb,cfg]=await Promise.all([
   pwApi('/api/plugins',{plugins:[]}),
   pwApi('/api/plugins/market',{ok:false}),
   // 插件沙箱状态（WP-16 D3）：与拉列表并行；agent 答不上来时页面按
-  // 「未知/未隔离」兜底显示，不弹错、不影响列表其余部分
+  // 「未知/主进程运行」兜底显示，不弹错、不影响列表其余部分
   pwApi('/api/plugins/sandbox',{ok:false}),
   pwApi('/api/app-config',{})]);
  const sbOn=true;
- // 总开关显示值取管理台自己的应用配置（agent 不在也能显示真实状态）；
- // 缺键＝开，存成 0 / 1 也按真假显示（agent 读的是「缺键或读失败都当开」）
+ // 总开关显示值取管理台自己的应用配置（agent 不在也能显示真实状态）
  const psbOk=!!(psb&&psb.ok);
- const _mv=cfg?cfg.plugin_sandbox_enabled:undefined;
- const masterOn=(_mv===undefined||_mv===null)?true:!!_mv;
+ const masterOn=psbMasterOn(cfg?cfg.plugin_sandbox_enabled:undefined);
  const psbHost=(psbOk&&{ready:'运行中',off:'未运行',stopped:'未运行',starting:'启动中',backoff:'重启中',gave_up:'已停用：反复崩溃'}[psb.state])||'未知';
  const psbHostCls=psbOk&&psb.state==='ready'?'b-ok':(psbOk&&psb.state==='gave_up'?'b-bad':'');
- // 启用插件的状态标：文案对应 agent 侧 sandbox_plugins() 的 state；
- // 「未隔离」带悬浮说明、「加载失败」的说明是 agent 给的 error 详情
- function psbBadge(p){
-  const NO='这个插件的清单没有声明支持隔离，在主进程里运行';
-  // 清单声明了支持隔离却显示「未隔离」＝总开关关着：说明不能说反
-  const procTitle=p.sandbox?(masterOn?'':'插件沙箱总开关已关闭：所有插件都在主进程里运行'):NO;
-  if(!p.enabled)return '';
-  let st='未隔离',title=procTitle;
-  if(psbOk){
-   const row=(psb.plugins||[]).find(x=>x.name===p.name);
-   const map={isolated:['已隔离',''],process:['未隔离',procTitle],host_down:['宿主未运行',''],gave_up:['已停用：反复崩溃',''],load_failed:['加载失败',row&&row.error||''],unknown:['未知','']};
-   const m=row?(map[row.state]||['未知','']):['未隔离',procTitle];
-   st=m[0];title=m[1];
-  }else if(p.sandbox&&masterOn){st='未知';title=''}
-  let cls='badge',sty=' style="background:var(--tint);color:var(--dim)"';
-  if(st==='已隔离'){cls='badge b-ok';sty=''}
-  else if(st==='已停用：反复崩溃'||st==='加载失败'){cls='badge b-bad';sty=''}
-  else if(st==='未知'||st==='宿主未运行'){cls='badge b-warn';sty=''}
-  return '<span class="'+cls+'"'+sty+(title?' title="'+esc(title)+'"':'')+'>'+esc(st)+'</span>';
- }
+ // 状态标（WP-17 B）：实现在顶层 psbBadgeHtml（设置页「权限管理」复用同一份）
+ function psbBadge(p){return psbBadgeHtml(p,psb,psbOk,masterOn)}
  const all=r.plugins||[];
  const mkt={};((mk&&mk.plugins)||[]).forEach(p=>{mkt[p.name]=p});
  window._mktMap=mkt;
@@ -3837,32 +3879,31 @@ async function vPlugins(){
   }
   return false;
  }
+ // 待更新判定（WP-17 D）：单个卡片的「更新」按钮与「更新全部待更新插件」
+ // 共用这一份 isUpd，不写第二份
+ const isUpd=p=>{const m=mkt[p.name];return !!(m&&m.version&&p.version&&verGt(m.version,p.version))};
  const rows=shown.map(p=>{
   const on=!!p.enabled;
   const m=mkt[p.name];
-  const hasUpd=m&&m.version&&p.version&&verGt(m.version,p.version);
   const st='<label style="display:flex;gap:6px;align-items:center;flex:none"><input type="checkbox" '+(on?'checked':'')+' onchange="plToggle(\''+esc(p.name)+'\',this.checked)"> '+(on?'已启用':'已停用')+'</label>';
   const setBtn=(p.page||p.settings&&p.settings.length)?'<button class="act" style="margin:0;padding:5px 16px;font-size:12.5px" onclick="plPage(\''+esc(p.name)+'\')">⚙ 设置</button>':'';
   const uninstall=p.builtin?'':'<button class="act ghost danger" style="margin:0;padding:5px 12px;font-size:12px" onclick="plUninstall(\''+esc(p.name)+'\')">卸载</button>';
-  const updbtn=hasUpd?'<button class="act" style="margin:0;padding:5px 12px;font-size:12px" onclick="mktInstall(\''+esc(p.name)+'\',true)">⬆ 更新到 v'+esc(m.version)+'</button>':'';
-  // 权限小标签（PP-1）：受强制的照常显示、仅告知的半透明、未知/未声明给警示色
-  const pl=p.permissions||null;
-  const permTags=pl?((pl.enforced||[]).map(it=>'<span class="badge" style="background:var(--tint);color:var(--dim)" title="'+esc(it.desc||'')+'">'+esc(it.id)+'</span>').join('')
-   +(pl.advisory||[]).map(it=>'<span class="badge" style="background:var(--tint);color:var(--dim);opacity:.65" title="'+esc(it.desc||'')+'（仅告知，宿主不强制）">'+esc(it.id)+'</span>').join('')
-   +((pl.unknown||[]).length?'<span class="badge" style="background:#ffe9e9;color:#b03030" title="清单里有宿主不认识的权限名：'+esc(pl.unknown.join('、'))+'">未知权限</span>':'')
-   +(!pl.declared?'<span class="badge" style="background:#fff4e0;color:#b25e09" title="清单没有 permissions 字段：宿主不拦它的任何插件接口">未声明权限</span>':'')):'';
-  return '<div class="card" style="margin-bottom:12px;cursor:pointer" onclick="if(!event.target.closest(\'button,label,input\'))plPage(\''+esc(p.name)+'\')"><div class="k" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b style="font-size:14px">'+esc(p.title||p.name)+'</b>'+psbBadge(p)+(p.version?'<span class="badge" style="background:var(--tint);color:var(--dim)">v'+esc(p.version)+'</span>':'')+'<span class="badge" style="background:var(--tint);color:var(--dim)">'+esc(p.category||'其他')+'</span>'+(p.builtin?'<span class="badge" style="background:var(--tint);color:var(--dim)">内置</span>':'<span class="badge" style="background:var(--tint);color:var(--dim)">已安装</span>')+permTags+(costByName[p.name]?plCostBadge(costByName[p.name]):'')+'<span style="margin-left:auto;display:flex;gap:8px;align-items:center">'+updbtn+setBtn+uninstall+st+'</span></div>'+
+  const updbtn=isUpd(p)?'<button class="act" style="margin:0;padding:5px 12px;font-size:12px" onclick="mktInstall(\''+esc(p.name)+'\',true)">⬆ 更新到 v'+esc(m.version)+'</button>':'';
+  return '<div class="card" style="margin-bottom:12px;cursor:pointer" onclick="if(!event.target.closest(\'button,label,input\'))plPage(\''+esc(p.name)+'\')"><div class="k" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b style="font-size:14px">'+esc(p.title||p.name)+'</b>'+psbBadge(p)+(p.version?'<span class="badge" style="background:var(--tint);color:var(--dim)">v'+esc(p.version)+'</span>':'')+'<span class="badge" style="background:var(--tint);color:var(--dim)">'+esc(p.category||'其他')+'</span>'+(p.builtin?'<span class="badge" style="background:var(--tint);color:var(--dim)">内置</span>':'<span class="badge" style="background:var(--tint);color:var(--dim)">已安装</span>')+(costByName[p.name]?plCostBadge(costByName[p.name]):'')+'<span style="margin-left:auto;display:flex;gap:8px;align-items:center">'+updbtn+setBtn+uninstall+st+'</span></div>'+
    '<div class="k" style="margin-top:6px">'+esc(p.description||'')+'</div>'+
    '<div class="k" style="margin-top:6px;opacity:.7">点「⚙ 设置」或本卡片进入该插件的专属设置页 →</div></div>';
  }).join('');
+ // 一键更新（WP-17 D）：N 与卡片上的「更新」按钮同一份 isUpd 算出，0 时不出按钮
+ const updNames=all.filter(isUpd).map(p=>p.name);
+ window._plUpdAll=updNames;
  $('#view').innerHTML=head('插件（可按需启停的功能模块）')+saveHint('启停即时生效；每个插件的全部设置在其专属设置页里（点卡片或 ⚙ 设置进入）。')
  +((window.__pj_voice_reply||'')!==''?'':'')
  +('<div class="card" style="border-color:#f0c36d;background:#fffcf0"><div class="k"><b>📢 语音回复功能已内置</b>——0.5.0 起搬到侧边栏「<a href="#" onclick="goTab(\'voice\');return false">语音消息</a>」页（新增免费本地引擎 GPT-SoVITS）。</div>'
  +'<div class="k" style="margin-top:4px">已装过该插件的会在升级时自动停用（配置共用，「语音消息」页里所有设置原样生效），可在下方直接卸载残留文件。</div></div>')+
- '<div style="display:flex;gap:8px;margin-bottom:14px"><button class="act" style="margin:0" onclick="plTab(\'mine\')">我的插件</button><button class="act ghost" style="margin:0" onclick="plTab(\'market\')">🌐 插件市场</button><span style="flex:1"></span><button class="act ghost" style="margin:0" onclick="plInstall()">从 zip 安装…</button></div>'+
+ '<div style="display:flex;gap:8px;margin-bottom:14px"><button class="act" style="margin:0" onclick="plTab(\'mine\')">我的插件</button><button class="act ghost" style="margin:0" onclick="plTab(\'market\')">🌐 插件市场</button><span style="flex:1"></span>'+(updNames.length?'<button class="act" id="plupdall" style="margin:0" onclick="plUpdateAll()">⬆ 更新全部待更新插件（'+updNames.length+'）</button>':'')+'<button class="act ghost" style="margin:0" onclick="plInstall()">从 zip 安装…</button></div>'+
  '<div id="plnote" class="k" style="display:none;margin:-6px 0 12px;color:#b25e09"></div>'+
  '<div class="card" style="margin-bottom:12px"><div class="k" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><label class="master" style="margin:0"><input type="checkbox" '+(masterOn?'checked':'')+' onchange="psbMaster(this)"><b>插件沙箱（进程隔离）</b></label><span class="badge'+(psbHostCls?' '+psbHostCls:'')+'"'+(psbHostCls?'':' style="background:var(--tint);color:var(--dim)"')+' title="插件宿主进程当前状态">'+esc(psbHost)+'</span></div><div class="k" style="margin-top:4px">开了之后，清单里声明支持隔离的插件会在独立进程里运行：插件卡死或崩溃不会拖住回复，它能用的能力按它声明的权限放行。关掉＝所有插件都和以前一样在主进程里运行。</div></div>'+
- '<div class="card" style="margin-bottom:12px"><div class="k"><b>插件页面在隔离环境里运行</b><div class="k" style="margin-top:2px">插件的页面脚本拿不到管理台的令牌和其它全局变量</div><div class="k" style="margin-top:4px">权限声明只约束插件接口；没进沙箱的插件，代码与主程序在同一进程里运行。</div></div></div>'+
+ '<div class="k" style="margin:-4px 0 12px">权限声明统一在 <a href="#" onclick="goSettings(\'perms\');return false">设置 → 权限管理</a>（每个插件要用哪些能力、隔离状态都在那里看）</div>'+
  (cats.length>1?plCatBar(cats,_plCat,'plCatSel'):'')+
  (totalPct>0?'<div class="card" style="margin-bottom:12px"><div class="k" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b>消耗总览</b>'+plCostBadge(totalPct)+'<span class="k">按启用插件各自声明的估算口径汇总；点开插件卡片可看单项明细与口径说明</span></div></div>':'')+
  (shown.length?'<div style="margin-top:4px">'+rows+'</div>':'<div class="card">该分类暂无插件</div>');
@@ -3914,18 +3955,28 @@ async function vMarket(){
 function mktCatSel(c){_mktCat=c;load()}
 const _PL_INSTALL_WARN='插件代码会在机器人进程里运行（声明了支持隔离且开了插件沙箱的，在它的插件宿主进程里运行），都读得到机器人的配置和密钥。只安装你信任的来源。';
 const _PL_PERM_BOUNDARY='权限声明只约束插件接口；没进沙箱的插件，代码与主程序在同一进程里运行。';
-/* 安装/更新确认弹窗正文（PP-1）：名称版本 + 受强制权限逐条（更新新增的排最前、
-   标「比当前版本多要的」）+ 仅告知行为单列 + 未声明醒目警告 + 如实边界句。
-   would_reject（未知权限/类型不对）不进弹窗——入口处直接拒绝，装不了不给确认键。 */
-function plPermBody(pv,updating){
+// 管理台内置页面函数白名单（WP-17 A）：插件包不带 page.js 时，专属页改由主程序
+// 内置的页面函数渲染（不再塞进沙箱报「页面脚本出错了」）。只有白名单里的入口名
+// 允许走内置路径；清单指定其它名字、或函数不在时一律按「缺少 X()」兜底。
+const _PL_BUILTIN_PAGES=['qqChatImpPage','wxChatImpPage'];
+/* 安装/更新确认弹窗的能力清单部分（PP-1，WP-17 D 一键更新复用同一份渲染）：
+   受强制权限逐条（更新新增的排最前、标「比当前版本多要的」）+ 仅告知行为单列
+   + 没写 permissions 字段时的醒目警告。would_reject（权限名宿主不认识/类型不对）
+   不进弹窗——入口处直接拒绝。 */
+function _plPermRows(pv){
  const row=(it,isNew)=>'<li style="margin:2px 0"><code>'+esc(it.id)+'</code> — '+esc(it.desc||'')+(isNew?' <b style="color:#b25e09">（比当前版本多要的）</b>':'')+'</li>';
  const en=(pv.enforced||[]),ad=(pv.advisory||[]),news=pv.new_perms||[];
  const isNew=id=>news.indexOf(id)>=0;
  const enSorted=en.slice().sort((a,b)=>(isNew(b.id)?1:0)-(isNew(a.id)?1:0));
- let h='<div class="k"><b>'+esc(pv.title||pv.name||'')+'</b>'+(pv.version?' <span class="badge" style="background:var(--tint);color:var(--dim)">v'+esc(pv.version)+'</span>':'')+(updating&&pv.installed_version?' <span class="k">当前已装 v'+esc(pv.installed_version)+'</span>':'')+'</div>';
- h+='<div style="margin-top:10px"><b>它要用的能力</b>（宿主按声明拦截）：'+(en.length?'<ul style="margin:6px 0 0 18px">'+enSorted.map(it=>row(it,isNew(it.id))).join('')+'</ul>':'<span class="k">没有声明受强制的接口权限</span>')+'</div>';
+ let h='<div style="margin-top:10px"><b>它要用的能力</b>（宿主按声明拦截）：'+(en.length?'<ul style="margin:6px 0 0 18px">'+enSorted.map(it=>row(it,isNew(it.id))).join('')+'</ul>':'<span class="k">没有声明受强制的接口权限</span>')+'</div>';
  if(ad.length)h+='<div style="margin-top:10px"><b>它自己声明的行为</b>（仅告知，宿主不强制）：<ul style="margin:6px 0 0 18px">'+ad.map(it=>row(it,false)).join('')+'</ul></div>';
  if(pv.declared===false)h+='<div class="card" style="border-color:#f0c36d;background:#fffcf0;margin-top:10px"><div class="k"><b>这个插件没有声明权限：安装后它能使用全部插件接口。</b></div></div>';
+ return h;
+}
+/* 安装/更新确认弹窗正文（PP-1）：名称版本 + 上面的能力清单 + 如实边界句。 */
+function plPermBody(pv,updating){
+ let h='<div class="k"><b>'+esc(pv.title||pv.name||'')+'</b>'+(pv.version?' <span class="badge" style="background:var(--tint);color:var(--dim)">v'+esc(pv.version)+'</span>':'')+(updating&&pv.installed_version?' <span class="k">当前已装 v'+esc(pv.installed_version)+'</span>':'')+'</div>';
+ h+=_plPermRows(pv);
  if(updating)h+='<div class="k" style="margin-top:10px">这是更新：将用市场版本覆盖本机已装的这一份。</div>';
  h+='<div class="k" style="margin-top:12px">'+esc(_PL_PERM_BOUNDARY)+'</div>';
  h+='<div class="k" style="margin-top:6px">'+esc(_PL_INSTALL_WARN)+'</div>';
@@ -3940,6 +3991,59 @@ async function mktInstall(name,updating){
  if(r.ok===false){toast('失败：'+(r.error||''),false);return}
  toast((r.updated?'已更新':(updating?'已更新':'已安装'))+'「'+(r.title||name)+'」'+(r.updated?'':'（默认停用，可在我的插件里启用）'));
  load();
+}
+/* 一键更新全部待更新插件（WP-17 D；走查 W2 补重入守卫与点击反馈）：对
+   window._plUpdAll 名单（与卡片「更新」按钮同一份 isUpd 算出）并发发 preview，
+   单个失败不影响其余 → 只弹一个确认框（标题「更新 N 个插件」，预览不过/
+   would_reject 的列在最前「不能更新」、不进安装；末尾边界句与安装警示句各一次）
+   → danger 红键确认后逐个顺序安装（沿用 market-install，参数与单个更新相同；
+   进度框 label 带 i/N；单个失败不中断）→ 结束弹结果框「成功 N 个、失败 M 个」
+   并列出失败原因（全部失败也如实显示），然后刷新列表。确认框取消时零安装调用。
+   重入守卫：从点击起 _plUpdAllBusy 保持为真直到整个流程结束（含弹窗期间），
+   try/finally 复位、抛异常也复位——连点只算一次；按钮点击即置灰换成「正在准备
+   N 个插件的更新预览…」，取消／不能更新／完成（finally 里恢复，防重画失败时
+   一直灰着）都恢复可点与原文案。 */
+async function plUpdateAll(){
+ const btn=document.getElementById('plupdall');
+ if(window._plUpdAllBusy)return;
+ window._plUpdAllBusy=true;
+ const txt0=btn?btn.textContent:'';
+ const btnSet=(dis,txt)=>{if(btn){btn.disabled=dis;btn.textContent=txt}};
+ try{
+  btnSet(true,'正在准备 '+((window._plUpdAll||[]).length)+' 个插件的更新预览…');
+  const names=(window._plUpdAll||[]).slice();
+  if(!names.length)return;
+  const pvs=await Promise.all(names.map(n=>
+   api('/api/plugins/preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:n})})
+    .then(v=>({name:n,pv:v})).catch(()=>({name:n,pv:null}))));
+  const bad=[],todo=[];
+  pvs.forEach(x=>{
+   const pv=x.pv;
+   if(!pv||pv.ok===false){bad.push({name:x.name,reason:(pv&&pv.error)||'请求失败'});return}
+   if(pv.would_reject){bad.push({name:x.name,reason:pv.would_reject});return}
+   todo.push(x)});
+  let body='';
+  if(bad.length)body+='<div class="k"><b>不能更新</b><ul style="margin:6px 0 0 18px">'+bad.map(b=>'<li style="margin:2px 0">'+esc(b.name)+'：'+esc(b.reason||'')+'</li>').join('')+'</ul></div>';
+  todo.forEach(x=>{const pv=x.pv;
+   body+='<div style="margin-top:10px;padding-top:8px;border-top:1px solid var(--line)"><div class="k"><b>'+esc(pv.title||x.name)+'</b>'+(pv.installed_version?' <span class="k">当前 v'+esc(pv.installed_version)+' → v'+esc(pv.version||'')+'</span>':'')+'</div>'+_plPermRows(pv)+'</div>'});
+  body+='<div class="k" style="margin-top:12px">'+esc(_PL_PERM_BOUNDARY)+'</div><div class="k" style="margin-top:6px">'+esc(_PL_INSTALL_WARN)+'</div>';
+  if(!todo.length){await dlgConfirm({title:'这些插件现在不能更新',body:body,okText:'知道了'});return}
+  if(!await dlgConfirm({title:'更新 '+todo.length+' 个插件',body:body,okText:'继续更新',danger:true}))return;
+  const total=todo.length;let good=0;const failed=[];
+  for(let i=0;i<total;i++){
+   const x=todo[i],pv=x.pv;
+   const r=await runTask('正在更新 '+(i+1)+'/'+total+'：'+(pv.title||x.name),'/api/plugins/market-install',{name:x.name,preview_file:pv.preview_file});
+   if(r&&r.ok!==false)good+=1;
+   else failed.push({name:x.name,reason:(r&&r.error)||'请求失败'});
+  }
+  let rb='<div class="k">成功 '+good+' 个、失败 '+failed.length+' 个</div>';
+  if(failed.length)rb+='<ul style="margin:6px 0 0 18px">'+failed.map(f=>'<li style="margin:2px 0">'+esc(f.name)+'：'+esc(f.reason||'')+'</li>').join('')+'</ul>';
+  await dlgConfirm({title:'一键更新完成',body:rb,okText:'知道了'});
+  load();
+ }finally{
+  window._plUpdAllBusy=false;
+  btnSet(false,txt0);
+ }
 }
 /* SBX-START 插件页面脚本沙箱（0.5.23 WP-06）——page.js 不再进宿主全局作用域，
    放进 sandbox="allow-scripts" 的 srcdoc iframe；宿主与它只走 postMessage 白名单
@@ -4165,8 +4269,13 @@ async function plPage(name){
  }else if(!verChanged&&window['__pjText_'+name]){pjText=window['__pjText_'+name]}
  let data={};
  if(p.page&&p.page.data){data=await api(p.page.data).catch(()=>({}))}
- // 停用时不取页面函数：即便脚本早前已注入过（本会话内），也不再执行
- const fn=(p.enabled&&p.page)?window[p.page.js]:null;
+ // 页面函数只认两处（WP-17 A 分派按「页面脚本是谁的」）：
+ //  · 沙箱开着：只有「没自带 page.js 且入口名在 _PL_BUILTIN_PAGES 白名单里」的
+ //    插件才允许执行管理台内置页面函数（QQ/微信聊天记录导入两个插件；带 page.js
+ //    的插件其函数属于它自己的脚本，沙箱开着时不进宿主作用域）；
+ //  · 沙箱关（排查兼容性用）：照旧允许 window[p.page.js]。
+ // 停用的插件照旧不执行页面函数；白名单以外的名字一律落下面的「缺少 X()」卡。
+ const fn=(p.enabled&&p.page&&(sbOn?(!p.page_js&&_PL_BUILTIN_PAGES.indexOf(p.page.js)>=0):true))?window[p.page.js]:null;
  // 消耗徽标（可选）：详情页头部显示该插件自己的估算
  let costBadge='';
  if(p.enabled&&p.cost_route){
@@ -4176,12 +4285,14 @@ async function plPage(name){
   if(pct>0)costBadge=plCostBadge(pct);
  }
  $('#view').innerHTML=head('插件 · '+esc(p.title||name)+'  '+costBadge)+'<div style="margin-top:10px"><button class="act ghost" onclick="goTab(\'plugins\')">← 返回插件列表</button></div>'+(p.enabled?'':'<div class="card" style="border-color:#f0c36d;background:#fffcf0;margin-top:10px">插件已停用：设置可以先改，启用后生效</div>')+'<div id="plpage" style="margin-top:12px"></div>';
- // 沙箱模式：page.js 在 srcdoc iframe 里跑（声明式 settings 卡仍由宿主渲染在
- // iframe 外面，保存走宿主的 plSet，不经沙箱通道）
- if(sbOn&&p.enabled&&p.page){_sbRender(p,pjText,data);return}
+ // 沙箱模式（WP-17 A）：只给「插件自带的页面脚本」——page_js 为真且脚本文本取到
+ // 了才进 srcdoc iframe；文本没取到的走下面的「缺少 X()」兜底卡，不再在沙箱里
+ // 报「页面脚本出错了」；管理台内置页面函数的两个导入插件也不再进沙箱
+ if(sbOn&&p.enabled&&p.page&&p.page_js&&pjText){_sbRender(p,pjText,data);return}
  // —— plugin_page_sandbox 关闭时的旧路径：注入宿主全局作用域执行（排查兼容性用）——
- // 版本变了要重新注入；版本没变但入口函数不在（中途才把沙箱关掉的情景）也补注入
- if(p.enabled&&p.page&&pjText&&(verChanged||typeof window[p.page.js]!=='function')){
+ // 版本变了要重新注入；版本没变但入口函数不在（中途才把沙箱关掉的情景）也补注入；
+ // 注入仍只认自带的 page.js（防本会话早前的旧缓存给没带脚本的插件注入）
+ if(p.enabled&&p.page&&p.page_js&&pjText&&(verChanged||typeof window[p.page.js]!=='function')){
   // 必须用 <script> 注入：new Function 内的 function 声明是局部作用域，
   // 挂不到 window，宿主后续 window[p.page.js] 会找不到（页面"缺少 xx()"）
   try{
@@ -4208,9 +4319,18 @@ async function plPage(name){
  document.getElementById('plpage').innerHTML=inner||'<div class="card">该插件没有可配置项</div>';
  if(typeof fn==='function'&&typeof window[p.page.js+'Init']==='function'){try{window[p.page.js+'Init'](data,p)}catch(e){}}
 }
+// 权限管理页的「前往插件页」（WP-17 C；走查 W1）：与点左侧导航同款——先把导航
+// 高亮切到「插件」、TAB 设成 plugins，再渲染专属页；否则内容是插件页、大标题和
+// 导航还停在「设置」。不要用「先点导航再进专属页」的做法：那会先重画列表、
+// 和专属页抢同一块区域。
+async function plGoPage(name){
+ document.querySelectorAll('#nav button').forEach(x=>x.classList.toggle('on',x.dataset.t==='plugins'));
+ TAB='plugins';
+ await plPage(name);
+}
 async function plInstall(){
  // 两步制（PP-1）：先让服务端开文件对话框并只解包读清单（不安装）→ 弹窗列权限
- // → 确认后再装选中的那份 zip（安装端点对未知权限/类型不对仍会再拒一次）
+ // → 确认后再装选中的那份 zip（安装端点对权限名宿主不认识/类型不对仍会再拒一次）
  const pv=await api('/api/plugins/preview-zip',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({})}).catch(e=>({ok:false,error:'请求失败'}));
  if(pv.ok===false){toast(pv.error||'未选择文件',false);return}
  if(pv.would_reject){toast('不能安装：'+pv.would_reject,false);return}
@@ -10534,12 +10654,18 @@ def main():
     try:
         srv = UiServer(("127.0.0.1", args.port), UiHandler)
     except OSError as e:
-        print(json.dumps({"admin_ui_ready": False,
-                          "error": "端口 %d 被占用（多半是旧版本残留进程仍在"
-                                   "运行）：%r。请在任务管理器结束所有 "
-                                   "ZCodeQQBot.exe 后重开。" % (args.port, e)},
-                         ensure_ascii=False), flush=True)
-        sys.exit(1)
+        # 分身抢端口（WP-17 E，与 daemon/agent 的两处同口径）：绑定失败多半是
+        # 旧实例还在或另一个分身正在起——先往日志（qq_services 起管理台时把本
+        # 进程 stdout/stderr 重定向进 logs/ui.log）写一行程序可读的标记，再照原样
+        # 写给用户看的排查提示（ui.log 里唯一能看懂「管理台为什么没起来」的一句话，
+        # 普通日志文字即可），然后以退出码 3 退出，不挂着当第二个管理台。
+        # 其它异常照旧抛（保留原回溯）。
+        if getattr(e, "winerror", None) == 10048 or e.errno == errno.EADDRINUSE:
+            print("SERVICE_PORT_BUSY port=%d action=exit" % args.port, flush=True)
+            print("端口 %d 被占用（多半是旧版本残留进程仍在运行）：%r。请在任务管理器结束所有 "
+                  "ZCodeQQBot.exe 后重开。" % (args.port, e), flush=True)
+            os._exit(3)
+        raise
     ui_token()  # 启动即生成令牌文件（不等首个请求；配合 qq_app 的 ensure_ui_token）
     if args.parent_pid:
         threading.Thread(target=_watch_parent, args=(args.parent_pid,),
