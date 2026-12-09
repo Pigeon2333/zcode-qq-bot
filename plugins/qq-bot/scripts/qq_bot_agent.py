@@ -4084,6 +4084,66 @@ _AT_OTHER_NOTE = ("\n（被@的不止你：TA 这句同时@了你和另一位群
                   "先看TA具体说了什么再判断是哪一种；如果是在让你找那位群友，要不要照做由你按人设"
                   "和当时氛围自己决定，但回应的是TA这个请求本身，不要说TA没说要做什么）")
 
+# 「引用别人的消息＋@机器人」时追加的说明（WP-20，2026-12-09 用户反馈：群友引用
+# 另一位群友的消息并 @机器人、自己没说别的，机器人把它当成一次普通 @ 顺着别的话题
+# 接了一句——被引原文其实早就给了（rt_note），缺的是「这是引用回复、要回应的是
+# 被引用的那条」这句点破）。有条件注入——只在这类消息上出现，其余消息的提示词
+# 逐字不变。引用机器人自己的话不走这条（那条由 _rt_bot_note 处理）；旁观判定
+# 照旧走自己的「引用回复他人」规则，不受影响。
+_QUOTE_REPLY_INTENT_NOTE = ("（TA 这条是引用回复：TA 引用了上面这条消息来跟你说话——TA 是要你"
+                            "对这条被引用的消息作出回应，文字、图都算。TA 自己补的那几个字只是"
+                            "引子，不是话题本身；别把被引用的内容当成 TA 自己说的，也别当成"
+                            "没头没尾的 @。TA 同时 @ 了别人时也一样。）")
+
+# 「引用别人的消息＋@机器人」走到「必须回应」重问时的提示（WP-20）：原
+# _MUST_REPLY_NOTE 只把这条当成普通点名，不提引用——模型第二遍还是顺着别的话题回。
+# 只在 _quote_reply_at_hit 命中的那条重问上替换，其余情形的重问提示一字不变。
+_MUST_REPLY_QUOTE_NOTE = ("（系统提示：对方这条是在直接跟你说话——TA 引用了一条消息并 @你，"
+                          "是想让你对那条被引用的消息作出回应。就那条被引用的消息（文字或图）"
+                          "用你的口吻回 TA 一句；不要不回应，也不要只挂表情。）")
+
+
+def _quote_reply_at_hit(msg):
+    """「引用别人的消息＋@机器人」命中判定（WP-20）：群聊＋这条带引用＋被引的
+    不是机器人自己的话（reply_to 不存在或 is_bot 为假）＋这条被直接 @（at_me，
+    或 trigger_reason == "at"）。四个条件全成立才 True——决定三处有条件注入
+    （rt_note 的引用意图说明与「没取到」行、「现在」只 @ 没说话的改写、
+    必须回应重问提示的替换）。"""
+    if msg.get("chat_type") != "group":
+        return False
+    if not msg.get("has_reply"):
+        return False
+    rt = msg.get("reply_to") or None
+    if rt and rt.get("is_bot"):
+        return False
+    return bool(msg.get("at_me")) or msg.get("trigger_reason") == "at"
+
+
+def _quote_only_at_others(msg):
+    """「现在」正文改写判定（WP-20 条款二，2026-12-09 细化）：TA 自己的话去掉
+    对别人的 @ 之后是否一个字不剩（只 @ 了人、没说别的）。用 daemon 换好的
+    at_names 逐个去掉「@名字」；去完还剩 @（有没换到名字的 @、或裸 QQ 号 @）
+    ＝拿不准，返回 False 维持原样。
+    带图不算「说了别的」：被引用消息的图会被 daemon 并进本条 image_urls
+    （daemon 的回捞与 reply 段两处，各最多 2 张），本条有没有自己另发的图在这层
+    分不清——被引用的消息带图＋只 @ 没说话正是真实报告的形态，不能挡在外面。
+    代价（如实记）：引用＋只 @ 没说话＋自己另外还发了图这种很少见的情形会按
+    「没说别的」处理——图照样并进视觉输入给模型看（说明照旧），只是「说：」那行
+    的措辞不完整。has_record 照旧拦：语音不会被并进来，是本条自己的内容。
+    本函数只在 _quote_reply_at_hit 命中的消息上被调用，其余消息不受影响。"""
+    t = str(msg.get("text") or "")
+    for n in (msg.get("at_names") or []):
+        n = str(n).strip()
+        if n:
+            t = t.replace("@" + n, "")
+    if "@" in t:            # 有对不上名字的 @：拿不准，维持原样
+        return False
+    if msg.get("has_record"):
+        return False
+    if msg.get("image_urls") and not msg.get("has_reply"):
+        return False        # 没引用、图是本条自己发的：那是「说了别的」（发了图）
+    return not t.strip()
+
 
 def _at_others(msg):
     """这条消息 @ 的「其它人」QQ 号列表（剔掉机器人自己）。
@@ -4607,8 +4667,14 @@ def _build_messages_impl(daemon, msg, ctx_k=32, v2=False):
     # B·这条消息同时@了你和别的群友（2026-12-07 用户反馈：群友发「@我 帮我@某某」，
     # 机器人只看到「帮我」＋一串QQ号，回「没说要帮啥」）：【现在】那句里被@的人
     # 已写成名字（daemon 换的群名片/昵称），这里补一句说明这是在让你去找那个人。
-    # 有条件注入——只在这类消息上出现，其余消息的提示词逐字不变
-    if msg.get("at_me") and msg.get("at_names") and msg["chat_type"] == "group":
+    # 有条件注入——只在这类消息上出现，其余消息的提示词逐字不变。
+    # WP-20 细化（2026-12-09 真实提示词分格回放）：「引用别人的消息＋@机器人」
+    # 且 TA 自己的话去掉 @ 后一个字不剩时不再追加——TA 没说话，就不存在「去找
+    # 那位群友」的请求，留着它模型会往「是不是在让我去喊人」上想，实测第一次
+    # 调用就沉默的次数翻倍（沉默 8→4、冲着被引内容 12→20）。不引用、或引用但
+    # TA 说了话（「帮我@某某」）：条件不成立，本说明照旧追加，12-07 的行为不变。
+    if (msg.get("at_me") and msg.get("at_names") and msg["chat_type"] == "group"
+            and not (_quote_reply_at_hit(msg) and _quote_only_at_others(msg))):
         hist_note += _AT_OTHER_NOTE
 
     rt = msg.get("reply_to") or None
@@ -4640,6 +4706,20 @@ def _build_messages_impl(daemon, msg, ctx_k=32, v2=False):
                    % ((rt or {}).get("sender_name") or "对方",
                       "内容就是上面「图：…」那句速写" if msg.get("_vcap")
                       else "图已附在下方", _rt_bot_note))
+    # 引用别人的消息＋@机器人（WP-20，条件见 _quote_reply_at_hit）：点破
+    # 「这是引用回复、要回应的是被引用的那条」——紧跟在被引原文那一行之后。
+    # 命中时 rt 必非机器人（条件排除），_rt_bot_note 必为空串，说明句直接
+    # 接在原文行后面。其余消息 rt_note 与改前逐字节相同。
+    if _quote_reply_at_hit(msg):
+        if rt_note:
+            rt_note += "\n" + _QUOTE_REPLY_INTENT_NOTE
+        elif msg.get("has_reply"):
+            # 有引用但原文取不到（reply_text 空、也没图）：此前提示词里连
+            # 「这是引用回复」都没有，模型当成空 @ 去接别的话题——如实告知
+            # 看不到，再给意图说明
+            rt_note = ("\n【被引用的原文】%s：没取到（已经不在最近的聊天记录里）\n%s"
+                       % ((rt or {}).get("sender_name") or "对方",
+                          _QUOTE_REPLY_INTENT_NOTE))
     if msg["chat_type"] == "group":
         # v2：说话人行不带 QQ（QQ 在历史块后面给一行对照表），主人显式标出
         speaker = (str(msg["sender_name"])
@@ -4678,7 +4758,13 @@ def _build_messages_impl(daemon, msg, ctx_k=32, v2=False):
         _bap = msg.get("bare_at_prev") or {}
         _bare_at = (msg.get("at_me") and not (msg.get("text") or "").strip()
                     and not msg.get("image_urls"))
-        if _bap.get("text") and _bap["text"] != "[图片]":
+        # 引用别人的消息＋@机器人、TA 自己的话去掉对别人的 @ 后一个字不剩
+        # （WP-20 条款二）：「@甲 @乙」不再当成 TA 说的话——写明 TA 只是引用
+        # 了上面那条并 @ 了你。名字对不上（还剩 @）/ 本条带语音＝拿不准或另有
+        # 内容，维持原样（带图不算说了别的；判定与代价见 _quote_only_at_others）。
+        if _quote_reply_at_hit(msg) and _quote_only_at_others(msg):
+            _now_body = "（没说别的，只引用了上面那条并 @ 了你）"
+        elif _bap.get("text") and _bap["text"] != "[图片]":
             _now_body = ("只@了你、这条没写正文。TA 刚发的上一条消息是「%s」"
                          "——TA 这个时候@你多半就是在说这条，直接结合它回应"
                          "（那条带的图也已附在下方）；除非那条也没有实质内容，"
@@ -10027,7 +10113,12 @@ def _generate_reply_v2(daemon, msg, messages, gate="", *, vision=None):
         if silent or (only_react and not trivial):
             out("AGENT_MUST_REPLY_RETRY msg_id=%s why=%s"
                 % (msg["id"], "wait" if is_wait else ("silent" if silent else "react-only")))
-            _r3 = _retry(_with_note(_MUST_REPLY_NOTE))
+            # 「引用别人的消息＋@机器人」（WP-20）：重问提示换成贴合引用情形的
+            # 一句——原句只把这条当成普通点名，不提引用，模型重试还是顺着别的
+            # 话题回。其余情形的重问提示一字不变。
+            _r3 = _retry(_with_note(
+                _MUST_REPLY_QUOTE_NOTE if _quote_reply_at_hit(msg)
+                else _MUST_REPLY_NOTE))
             if _r3 is not None:
                 _m2, raw3 = _r3
                 reply3 = _understand(raw3)
