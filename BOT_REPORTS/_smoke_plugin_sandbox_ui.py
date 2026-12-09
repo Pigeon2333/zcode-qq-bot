@@ -273,8 +273,8 @@ ui_norm = ui_src.replace("\r\n", "\n")
 i0 = ui_norm.find("const [r,mk,psb,cfg]=await Promise.all([")
 i1 = ui_norm.find("const all=r.plugins||[];")
 seg_a = ui_norm[i0:i1] if 0 <= i0 < i1 else ""
-k0 = ui_norm.find("function psbMasterOn(v)")
-k1 = ui_norm.find("async function vPlugins(){")
+k0 = ui_norm.find("function psbBadgeHtml(")
+k1 = ui_norm.find("/* SBX-START")
 seg_badge = ui_norm[k0:k1] if 0 <= k0 < k1 else ""
 line_master = next((ln for ln in ui_norm.splitlines()
                     if "插件沙箱（进程隔离）</b>" in ln), "")

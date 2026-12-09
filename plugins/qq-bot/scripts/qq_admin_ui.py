@@ -2628,7 +2628,6 @@ const _ST_TABS=[
  ['model','模型与消耗','用哪家的 Key、每次带多少上下文、高峰时段怎么省'],
  ['style','聊天风格','说话长不长、看不看图、接话的时机；多爱说话在「群消息」「私聊消息」两页里调'],
  ['safe','安全与隐私','防滥用、黑名单、账号风控，以及哪些数据会离开本机'],
- ['perms','权限管理','每个插件声明要用哪些能力、在主进程还是沙箱里运行；只读汇总，启停仍在插件页'],
  ['maint','自动化与维护','自动复盘、备份、缓存清理、看门狗'],
 ];
 // 记住上次停在哪个分页：刷新页面或从别的页面回来时不用重新找。
@@ -2667,8 +2666,6 @@ async function vSettings(){
   ?stSec('防滥用')+stAbuse(rv)+stBlack(c)
   +stSec('账号风控')+stRisk(rv)
   +stSec('隐私与数据')+stPrivacy(rv)+stUicors(c)
-  :__ST_TAB==='perms'
-  ?await stPermsBody(c)
   :__ST_TAB==='maint'
   ?stSec('自动化')+stReview(c,rv)+stBackup(c)
   +stSec('维护')+stCache()+stWatchdog(c)
@@ -2676,7 +2673,7 @@ async function vSettings(){
   +stSec('运行环境')+stEnv(c)
   +stSec('功能开关')+stWebSearch(rv)+stOwnerFeatures(rv)
   +stSec('应用行为')+stApp(c);
- $('#view').innerHTML=__stTabBar()+head('机器人设置')+saveHint(__ST_TAB==='perms'?_PERMS_HINT:_SAVE_HINT)+body;
+ $('#view').innerHTML=__stTabBar()+head('机器人设置')+saveHint(_SAVE_HINT)+body;
  if(__ST_TAB==='maint')bkGroupsRender();
  if(__ST_TAB==='style'||__ST_TAB==='model')visionStatePaint();
  if(__ST_TAB==='model')routesPaint();
@@ -3096,38 +3093,6 @@ function stPrivacy(rv){return `
 function stUicors(c){return `
  <div class="card"><label class="master"><input type="checkbox" ${c.ui_allow_sandbox_cors?'checked':''} onchange="saveKVLoad('/api/app-config',{ui_allow_sandbox_cors:this.checked?1:0},'允许 ZCode 侧栏面板调用：已'+(this.checked?'开启':'关闭'))">
   <span><b>允许 ZCode 侧栏面板调用</b><div class="k" style="margin-top:3px">开着时，ZCode 插件面板里的这份控制台可以调用管理台接口。默认开启；不需要侧栏面板时可以在这里关掉。</div></span></label></div>`}
-// 权限管理（WP-17 C）：设置页新分页，按插件分组汇总能力声明与隔离状态。
-// 数据只用现有 /api/plugins 与 /api/plugins/sandbox，不新增后端端点、不预热；
-// 状态标复用插件页的 psbBadgeHtml（B 项的同一份实现）。启用的排前、停用的排后。
-// 这一页只看不改，提示句不用设置页通用的「即时生效」那句（走查 W1）。
-const _PERMS_HINT='这一页只看不改：启停插件、改插件设置仍在插件页。';
-async function stPermsBody(c){
- const [r,psb]=await Promise.all([
-  pwApi('/api/plugins',{plugins:[]}),
-  pwApi('/api/plugins/sandbox',{ok:false})]);
- const psbOk=!!(psb&&psb.ok);
- const masterOn=psbMasterOn(c?c.plugin_sandbox_enabled:undefined);
- const cap=it=>'<span class="badge" style="background:var(--tint);color:var(--dim)" title="'+esc(it.desc||'')+'">'+esc(it.id)+'</span>';
- const blocks=(r.plugins||[]).slice().sort((a,b)=>(a.enabled===b.enabled)?0:(a.enabled?-1:1)).map(p=>{
-  const pl=p.permissions||null;
-  const en=(pl&&pl.enforced)||[],ad=(pl&&pl.advisory)||[],unk=(pl&&pl.unknown)||[];
-  let h='<div class="card" style="margin-bottom:12px">'
-   +'<div class="k" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b style="font-size:14px">'+esc(p.title||p.name)+'</b>'
-   +(p.version?'<span class="badge" style="background:var(--tint);color:var(--dim)">v'+esc(p.version)+'</span>':'')
-   +psbBadgeHtml(p,psb,psbOk,masterOn)
-   +(p.builtin?'<span class="badge" style="background:var(--tint);color:var(--dim)">内置</span>':'')
-   +'<span style="margin-left:auto"><button class="act" style="margin:0;padding:5px 16px;font-size:12.5px" onclick="plGoPage(\''+esc(p.name)+'\')">前往插件页</button></span></div>';
-  if(pl&&pl.declared===false){
-   h+='<div class="card" style="border-color:#f0c36d;background:#fffcf0;margin-top:10px"><div class="k"><b>这个插件没有声明权限：安装后它能使用全部插件接口。</b></div></div>';
-  }else{
-   h+='<div style="margin-top:10px"><b>受强制（宿主按声明拦截）</b>：'+(en.length?en.map(cap).join(' '):'<span class="k">没有声明受强制的接口</span>')+'</div>';
-   h+='<div style="margin-top:10px"><b>仅告知（宿主不强制）</b>：'+(ad.length?ad.map(cap).join(' '):'<span class="k">没有声明仅告知的行为</span>')+'</div>';
-   if(unk.length)h+='<div class="k" style="margin-top:8px;color:#b03030">清单里有宿主不认识的权限名：'+esc(unk.join('、'))+'</div>';
-  }
-  return h+'</div>';
- }).join('');
- return '<div class="card" style="margin-bottom:12px"><div class="k">'+esc(_PL_PERM_BOUNDARY)+'</div></div>'+blocks;
-}
 // ---- 按用途选模型（model_routes.json）：回复/该不该接话/判定/记忆四类活
 // 各自可点名模型链里的一个条目，默认全部跟随主链；看图/识图不在这里——
 // 它就是上面的「识图模型」格。下拉选项只来自用户自己的模型链（不预置任何模型名）。
@@ -3817,32 +3782,6 @@ function plCatBar(cats,cur,fn){
  return '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px" id="plcats">'+
   [''].concat(cats).map(c=>'<button class="act '+(c===cur?'':'ghost')+'" style="margin:0;padding:4px 14px;font-size:12.5px" onclick="'+fn+'(\''+esc(c)+'\')">'+esc(c||'全部')+'</button>').join('')+'</div>';
 }
-// 总开关显示值（WP-16 D3 口径，设置页「权限管理」共用）：缺键＝开，
-// 存成 0 / 1 也按真假显示（agent 读的是「缺键或读失败都当开」）
-function psbMasterOn(v){return (v===undefined||v===null)?true:!!v}
-// 状态标（WP-17 B）：每个插件卡都显示一块，不再只显示启用中的。
-//  · 启用＋清单声明支持隔离：按 agent 报的六档显示（已隔离/主进程运行/宿主未运行/
-//    加载失败/已停用：反复崩溃/未知），文案与 agent 侧 sandbox_plugins() 的 state
-//    对应——process＝这次加载没把它分进插件宿主，也如实写「主进程运行」不写含糊话；
-//  · 启用＋清单没声明：「主进程运行」（中性灰），悬浮说明如实写原因；
-//  · 总开关关：所有启用插件都显示「主进程运行」，说明写总开关已关；
-//  · 停用：「已停用」（中性灰），说明按清单写启用后跑在哪里；
-//  · 状态接口取不到（psbOk 为假）：声明了的显示「未知」，其余照上面规则。
-function psbBadgeHtml(p,psb,psbOk,masterOn){
- let st,title='',cls='';
- if(!p.enabled){st='已停用';title=p.sandbox?'启用后在插件宿主里运行（已声明支持隔离）':'启用后在主进程里运行'}
- else if(!masterOn){st='主进程运行';title='插件沙箱总开关已关闭：所有插件都在主进程里运行'}
- else if(!p.sandbox){st='主进程运行';title='这个插件的清单没有声明支持隔离，在主进程里运行'}
- else if(!psbOk){st='未知'}
- else{
-  const row=(psb.plugins||[]).find(x=>x.name===p.name);
-  const map={isolated:['已隔离','','b-ok'],process:['主进程运行','大脑组件这次加载时没有把它放进插件宿主，它在主进程里运行；改一次插件启停或重启大脑组件后会再试',''],host_down:['宿主未运行','','b-warn'],gave_up:['已停用：反复崩溃','','b-bad'],load_failed:['加载失败',row&&row.error||'','b-bad'],unknown:['未知','','b-warn']};
-  const m=row?(map[row.state]||['未知','','b-warn']):['未知','','b-warn'];
-  st=m[0];title=m[1];cls=m[2];
- }
- const inline=cls?'':' style="background:var(--tint);color:var(--dim)"';
- return '<span class="badge'+(cls?' '+cls:'')+'"'+inline+(title?' title="'+esc(title)+'"':'')+'>'+esc(st)+'</span>';
-}
 async function vPlugins(){
  if(_plTab==='market'){await vMarket();return}
  const [r,mk,psb,cfg]=await Promise.all([
@@ -3858,8 +3797,11 @@ async function vPlugins(){
  const masterOn=psbMasterOn(cfg?cfg.plugin_sandbox_enabled:undefined);
  const psbHost=(psbOk&&{ready:'运行中',off:'未运行',stopped:'未运行',starting:'启动中',backoff:'重启中',gave_up:'已停用：反复崩溃'}[psb.state])||'未知';
  const psbHostCls=psbOk&&psb.state==='ready'?'b-ok':(psbOk&&psb.state==='gave_up'?'b-bad':'');
- // 状态标（WP-17 B）：实现在顶层 psbBadgeHtml（设置页「权限管理」复用同一份）
+ // 状态标（WP-17 B）：实现在顶层 psbBadgeHtml（插件专属页的权限块复用同一份）
  function psbBadge(p){return psbBadgeHtml(p,psb,psbOk,masterOn)}
+ // 权限块（WP-19）：列表这次拉到的沙箱状态与总开关存一份，插件专属页的权限块
+ // 直接复用；深链进专属页没有缓存时才由 plPage 自己拉
+ window._psbCache={psb:psb,psbOk:psbOk,masterOn:masterOn};
  const all=r.plugins||[];
  const mkt={};((mk&&mk.plugins)||[]).forEach(p=>{mkt[p.name]=p});
  window._mktMap=mkt;
@@ -3903,7 +3845,7 @@ async function vPlugins(){
  '<div style="display:flex;gap:8px;margin-bottom:14px"><button class="act" style="margin:0" onclick="plTab(\'mine\')">我的插件</button><button class="act ghost" style="margin:0" onclick="plTab(\'market\')">🌐 插件市场</button><span style="flex:1"></span>'+(updNames.length?'<button class="act" id="plupdall" style="margin:0" onclick="plUpdateAll()">⬆ 更新全部待更新插件（'+updNames.length+'）</button>':'')+'<button class="act ghost" style="margin:0" onclick="plInstall()">从 zip 安装…</button></div>'+
  '<div id="plnote" class="k" style="display:none;margin:-6px 0 12px;color:#b25e09"></div>'+
  '<div class="card" style="margin-bottom:12px"><div class="k" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><label class="master" style="margin:0"><input type="checkbox" '+(masterOn?'checked':'')+' onchange="psbMaster(this)"><b>插件沙箱（进程隔离）</b></label><span class="badge'+(psbHostCls?' '+psbHostCls:'')+'"'+(psbHostCls?'':' style="background:var(--tint);color:var(--dim)"')+' title="插件宿主进程当前状态">'+esc(psbHost)+'</span></div><div class="k" style="margin-top:4px">开了之后，清单里声明支持隔离的插件会在独立进程里运行：插件卡死或崩溃不会拖住回复，它能用的能力按它声明的权限放行。关掉＝所有插件都和以前一样在主进程里运行。</div></div>'+
- '<div class="k" style="margin:-4px 0 12px">权限声明统一在 <a href="#" onclick="goSettings(\'perms\');return false">设置 → 权限管理</a>（每个插件要用哪些能力、隔离状态都在那里看）</div>'+
+ '<div class="k" style="margin:-4px 0 12px">每个插件要用的权限在它自己的设置页里（点卡片或 ⚙ 设置进入）</div>'+
  (cats.length>1?plCatBar(cats,_plCat,'plCatSel'):'')+
  (totalPct>0?'<div class="card" style="margin-bottom:12px"><div class="k" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b>消耗总览</b>'+plCostBadge(totalPct)+'<span class="k">按启用插件各自声明的估算口径汇总；点开插件卡片可看单项明细与口径说明</span></div></div>':'')+
  (shown.length?'<div style="margin-top:4px">'+rows+'</div>':'<div class="card">该分类暂无插件</div>');
@@ -3959,6 +3901,9 @@ const _PL_PERM_BOUNDARY='权限声明只约束插件接口；没进沙箱的插�
 // 内置的页面函数渲染（不再塞进沙箱报「页面脚本出错了」）。只有白名单里的入口名
 // 允许走内置路径；清单指定其它名字、或函数不在时一律按「缺少 X()」兜底。
 const _PL_BUILTIN_PAGES=['qqChatImpPage','wxChatImpPage'];
+// 总开关显示值（WP-16 D3 口径）：缺键＝开，存成 0 / 1 也按真假显示（agent 读的
+// 是「缺键或读失败都当开」）。插件列表、插件专属页的权限块共用这一份。
+function psbMasterOn(v){return (v===undefined||v===null)?true:!!v}
 /* 安装/更新确认弹窗的能力清单部分（PP-1，WP-17 D 一键更新复用同一份渲染）：
    受强制权限逐条（更新新增的排最前、标「比当前版本多要的」）+ 仅告知行为单列
    + 没写 permissions 字段时的醒目警告。would_reject（权限名宿主不认识/类型不对）
@@ -4044,6 +3989,46 @@ async function plUpdateAll(){
   window._plUpdAllBusy=false;
   btnSet(false,txt0);
  }
+}
+// 状态标（WP-17 B）：每个插件卡都显示一块，不再只显示启用中的。插件专属页的
+// 权限块复用同一份。启用＋清单声明支持隔离：按 agent 报的六档显示（已隔离/
+// 主进程运行/宿主未运行/加载失败/已停用：反复崩溃/未知），文案与 agent 侧
+// sandbox_plugins() 的 state 对应——process＝这次加载没把它分进插件宿主，也如实
+// 写「主进程运行」不写含糊话；启用＋清单没声明／总开关关：「主进程运行」（中性灰）
+// 悬浮说明如实写原因；停用：「已停用」（中性灰），说明按清单写启用后跑在哪里；
+// 状态接口取不到（psbOk 为假）：声明了的显示「未知」，其余照上面规则。
+function psbBadgeHtml(p,psb,psbOk,masterOn){
+ let st,title='',cls='';
+ if(!p.enabled){st='已停用';title=p.sandbox?'启用后在插件宿主里运行（已声明支持隔离）':'启用后在主进程里运行'}
+ else if(!masterOn){st='主进程运行';title='插件沙箱总开关已关闭：所有插件都在主进程里运行'}
+ else if(!p.sandbox){st='主进程运行';title='这个插件的清单没有声明支持隔离，在主进程里运行'}
+ else if(!psbOk){st='未知'}
+ else{
+  const row=(psb.plugins||[]).find(x=>x.name===p.name);
+  const map={isolated:['已隔离','','b-ok'],process:['主进程运行','大脑组件这次加载时没有把它放进插件宿主，它在主进程里运行；改一次插件启停或重启大脑组件后会再试',''],host_down:['宿主未运行','','b-warn'],gave_up:['已停用：反复崩溃','','b-bad'],load_failed:['加载失败',row&&row.error||'','b-bad'],unknown:['未知','','b-warn']};
+  const m=row?(map[row.state]||['未知','','b-warn']):['未知','','b-warn'];
+  st=m[0];title=m[1];cls=m[2];
+ }
+ const inline=cls?'':' style="background:var(--tint);color:var(--dim)"';
+ return '<span class="badge'+(cls?' '+cls:'')+'"'+inline+(title?' title="'+esc(title)+'"':'')+'>'+esc(st)+'</span>';
+}
+/* 这个插件要用的权限（WP-19）：宿主渲染在专属页顶部、永远在沙箱 iframe 外面；
+   数据口径与安装确认框一致（受强制/仅告知/没写 permissions 的醒目提示＋如实
+   边界句）。清单带来的文字（能力 id、说明、清单里有而宿主不认识的那些名字）
+   全部过 esc，按纯文本显示。三类插件（自带 page.js／管理台内置页面／没有可
+   配置项）与停用的插件都显示这块；停用时只读。状态标复用 psbBadgeHtml
+  （数据来源见 plPage）。 */
+function plPermCardHtml(p,psb,psbOk,masterOn){
+ const pl=p.permissions||null;
+ const en=(pl&&pl.enforced)||[],ad=(pl&&pl.advisory)||[],unk=(pl&&pl.unknown)||[];
+ const cap=it=>'<span class="badge" style="background:var(--tint);color:var(--dim)" title="'+esc(it.desc||'')+'">'+esc(it.id)+'</span>';
+ let h='<div class="card" id="plpermcard" style="margin-bottom:12px"><div class="k" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b>这个插件要用的权限</b>'+psbBadgeHtml(p,psb,psbOk,masterOn)+'</div>'
+  +'<div style="margin-top:10px"><b>受强制（宿主按声明拦截）</b>：'+(en.length?en.map(cap).join(' '):'<span class="k">没有声明受强制的接口</span>')+'</div>'
+  +'<div style="margin-top:10px"><b>仅告知（宿主不强制）</b>：'+(ad.length?ad.map(cap).join(' '):'<span class="k">没有声明仅告知的行为</span>')+'</div>';
+ if(unk.length)h+='<div class="k" style="margin-top:8px;color:#b03030">清单里有宿主不认识的权限名：'+esc(unk.join('、'))+'</div>';
+ if(pl&&pl.declared===false)h+='<div class="card" style="border-color:#f0c36d;background:#fffcf0;margin-top:8px"><div class="k"><b>这个插件没有声明权限：安装后它能使用全部插件接口。</b></div></div>';
+ h+='<div class="k" style="margin-top:10px">'+esc(_PL_PERM_BOUNDARY)+'</div></div>';
+ return h;
 }
 /* SBX-START 插件页面脚本沙箱（0.5.23 WP-06）——page.js 不再进宿主全局作用域，
    放进 sandbox="allow-scripts" 的 srcdoc iframe；宿主与它只走 postMessage 白名单
@@ -4284,7 +4269,16 @@ async function plPage(name){
   const pct=parseFloat((v&&v.pct)||0)||0;
   if(pct>0)costBadge=plCostBadge(pct);
  }
- $('#view').innerHTML=head('插件 · '+esc(p.title||name)+'  '+costBadge)+'<div style="margin-top:10px"><button class="act ghost" onclick="goTab(\'plugins\')">← 返回插件列表</button></div>'+(p.enabled?'':'<div class="card" style="border-color:#f0c36d;background:#fffcf0;margin-top:10px">插件已停用：设置可以先改，启用后生效</div>')+'<div id="plpage" style="margin-top:12px"></div>';
+ // 这个插件要用的权限（WP-19）：状态标数据优先用列表渲染时存下的 _psbCache；
+ // 深链进专属页没有缓存才自己拉（两个现有端点），拉不到按现有规则兜底显示
+ let psbC=window._psbCache;
+ if(!psbC){
+  const psb0=await api('/api/plugins/sandbox').catch(()=>null);
+  const cfg0=await api('/api/app-config').catch(()=>null);
+  psbC={psb:psb0,psbOk:!!(psb0&&psb0.ok),
+   masterOn:psbMasterOn(cfg0?cfg0.plugin_sandbox_enabled:undefined)};
+ }
+ $('#view').innerHTML=head('插件 · '+esc(p.title||name)+'  '+costBadge)+'<div style="margin-top:10px"><button class="act ghost" onclick="goTab(\'plugins\')">← 返回插件列表</button></div>'+(p.enabled?'':'<div class="card" style="border-color:#f0c36d;background:#fffcf0;margin-top:10px">插件已停用：设置可以先改，启用后生效</div>')+plPermCardHtml(p,psbC.psb,psbC.psbOk,psbC.masterOn)+'<div id="plpage" style="margin-top:12px"></div>';
  // 沙箱模式（WP-17 A）：只给「插件自带的页面脚本」——page_js 为真且脚本文本取到
  // 了才进 srcdoc iframe；文本没取到的走下面的「缺少 X()」兜底卡，不再在沙箱里
  // 报「页面脚本出错了」；管理台内置页面函数的两个导入插件也不再进沙箱
@@ -4318,15 +4312,6 @@ async function plPage(name){
  inner+=plSettingsHtml(p);
  document.getElementById('plpage').innerHTML=inner||'<div class="card">该插件没有可配置项</div>';
  if(typeof fn==='function'&&typeof window[p.page.js+'Init']==='function'){try{window[p.page.js+'Init'](data,p)}catch(e){}}
-}
-// 权限管理页的「前往插件页」（WP-17 C；走查 W1）：与点左侧导航同款——先把导航
-// 高亮切到「插件」、TAB 设成 plugins，再渲染专属页；否则内容是插件页、大标题和
-// 导航还停在「设置」。不要用「先点导航再进专属页」的做法：那会先重画列表、
-// 和专属页抢同一块区域。
-async function plGoPage(name){
- document.querySelectorAll('#nav button').forEach(x=>x.classList.toggle('on',x.dataset.t==='plugins'));
- TAB='plugins';
- await plPage(name);
 }
 async function plInstall(){
  // 两步制（PP-1）：先让服务端开文件对话框并只解包读清单（不安装）→ 弹窗列权限

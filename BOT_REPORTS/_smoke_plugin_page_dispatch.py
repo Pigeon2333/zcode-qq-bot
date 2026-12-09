@@ -8,8 +8,11 @@ r"""插件页四项冒烟（WP-17；离线：不联网、不碰生产数据目�
       兜底卡都在、旧「一律沙箱」分支消失；
     B 状态标全量显示——psbBadgeHtml 顶层函数、「未隔离」写法全页消失、停用显示
       「已停用」且说明按清单分、总开关关与接口取不到各归各位、五档映射齐全；
-    C 设置页「权限管理」页签——_ST_TABS 位置在 safe 之后、vSettings 分支、
-      stPermsBody 四种插件块、卡片权限标签移除、插件页边界卡换短句跳转、
+    C 权限显示挪回插件专属页（WP-19）——设置里没有 perms 页签（_ST_TABS 恢复五个）、
+      页面脚本里没有 stPermsBody／plGoPage／_PERMS_HINT／「设置 → 权限管理」、
+      plPage 顶部权限块（plPermCardHtml：状态标＋受强制/仅告知＋未知权限名＋
+      没写 permissions 的醒目提示＋边界句，全部过 esc）、列表页一句不带链接的
+      说明、停在 perms 的记忆值复位回「通用」、卡片继续不排权限标签、
       plPermBody（安装/更新确认框）原样保留；
     D 一键更新——按钮文案与 N=0 隐藏、与单个更新按钮同一个判定函数、
       preview 并发、单确认框、would_reject 不装、逐个顺序安装、结果框；
@@ -26,11 +29,13 @@ r"""插件页四项冒烟（WP-17；离线：不联网、不碰生产数据目�
       内置标＋页头边界句＋前往插件页。
   R 组·真渲染（隔离实例 + 无头浏览器 CDP）：隔离数据目录 + 启动前现取的空闲端口 +
     关看门狗起一个管理台实例，装 v34 的 qq_chat_import（发布包只读解包）并启用、
-    造一个自带 page.js 的临时插件并启用。浏览器落在默认 status 页（vPlugins 不会
-    跑），并在文档加载前给 fetch 打桩拦掉 /api/plugins/market 与 /api/plugins/
-    sandbox（前者服务端会去拉 github，必须保证全程不联网），再 TAB='plugins' 后
-    直调 plPage 取证：前者专属页渲染出导入页、无沙箱报错、零 iframe；后者仍在
-    sandbox="allow-scripts" 的 iframe 里。只调 plPage 渲染，不点任何会改状态的控件。
+    一个自带 page.js 的临时插件、一个没有可配置项的临时插件。浏览器落在默认
+    status 页（vPlugins 不会跑），并在文档加载前给 fetch 打桩拦掉 /api/plugins/
+    market 与 /api/plugins/sandbox（前者服务端会去拉 github，必须保证全程不联网），
+    再 TAB='plugins' 后直调 plPage 取证：qq_chat_import 的专属页顶部有「这个插件
+    要用的权限」权限块、下面才是导入页、零 iframe；自带 page.js 的插件权限块在
+    sandbox="allow-scripts" 的 iframe 外面；没有可配置项的插件也有权限块。
+    只调 plPage 渲染，不点任何会改状态的控件。
   E 组·真进程：先占住一个现取的空闲端口，再用脚本模式起 qq_admin_ui.py ——
     3 秒内以退出码 3 退出、输出（qq_services 场景下被重定向进 logs/ui.log 的
     那条流）里有 SERVICE_PORT_BUSY port=… action=exit 一行。
@@ -131,19 +136,16 @@ BLK_WARN2PAGE = grab(SCRIPT, r"^const _PL_INSTALL_WARN=",
                      r"^async function plInstall\(\)\{")
 BLK_PAGE = grab(SCRIPT, r"^async function plPage\(name\)\{",
                 r"^async function plInstall\(\)\{")
-BLK_BADGE = grab(SCRIPT, r"^function psbMasterOn\(",
-                 r"^async function vPlugins\(\)\{")
-BLK_PERMS = grab(SCRIPT, r"^async function stPermsBody\(",
-                 r"^// ---- 按用途选模型")
+BLK_BADGE = grab(SCRIPT, r"^function psbBadgeHtml\(",
+                 r"^function plPermCardHtml\(")
+BLK_PERMCARD = grab(SCRIPT, r"^function plPermCardHtml\(", r"^/\* SBX-START")
+CHUNK_TABS = grab(UI_NORM, r"^const _ST_TABS=\[", r"^function stSec\(")
 
 NO_TITLE = "这个插件的清单没有声明支持隔离，在主进程里运行"
 OFF_TITLE = "插件沙箱总开关已关闭：所有插件都在主进程里运行"
 DIS_TITLE_ISO = "启用后在插件宿主里运行（已声明支持隔离）"
 DIS_TITLE_PLAIN = "启用后在主进程里运行"
 BOUNDARY = "权限声明只约束插件接口；没进沙箱的插件，代码与主程序在同一进程里运行"
-m_shint = re.search(r"const _SAVE_HINT='([^']*)'", UI_NORM)
-_SAVE_HINT_TEXT = m_shint.group(1) if m_shint else ""
-_PERMS_HINT = "这一页只看不改：启停插件、改插件设置仍在插件页。"
 
 # ---- A 源码
 chk("PA1 内置页面函数白名单常量恰好两个名字",
@@ -194,38 +196,45 @@ chk("PB7 map 带 process 档：显示「主进程运行」＋如实说明（rv17
     and "process:['主进程运行','大脑组件这次加载时没有把它放进插件宿主，它在主进程里运行；"
         "改一次插件启停或重启大脑组件后会再试','']" in BLK_BADGE)
 
-# ---- C 源码
+# ---- C 源码（WP-19：权限显示挪回每个插件自己的设置页）
 m_tabs = re.search(r"const _ST_TABS=\[([\s\S]*?)\];", UI_NORM)
 tab_ids = re.findall(r"\['([a-z]+)','([^']+)'", m_tabs.group(1)) if m_tabs else []
-chk("PC1 _ST_TABS 新增「权限管理」且排在「安全与隐私」之后",
-    [t[0] for t in tab_ids] == ["general", "model", "style", "safe", "perms",
-                                "maint"]
-    and any(t[0] == "perms" and t[1] == "权限管理" for t in tab_ids),
+chk("PC1 _ST_TABS 恢复成五个、里面没有 perms",
+    [t[0] for t in tab_ids] == ["general", "model", "style", "safe", "maint"],
     tab_ids)
-chk("PC2 vSettings 有 perms 分支（await stPermsBody(c)）",
-    re.search(r"__ST_TAB==='perms'\s*\n\s*\?await stPermsBody\(c\)", UI_NORM)
-    is not None)
-seg_settings = grab(UI_NORM, r"// ---- 设置页的子分页", r"let _rtTimer=null;", re.S)
-chk("PC3 stPermsBody 落在「设置页子分页 → _rtTimer」区间里"
-    "（_smoke_settings_tabs 抓的整段自含）",
-    seg_settings is not None and "async function stPermsBody(" in seg_settings)
-chk("PC4 权限页页头一句固定说明用边界句常量",
-    BLK_PERMS is not None and "esc(_PL_PERM_BOUNDARY)" in BLK_PERMS)
-chk("PC5 权限页各提示句都在（没声明醒目警告/受强制空行/仅告知小节/未知行）",
-    BLK_PERMS is not None
-    and "这个插件没有声明权限：安装后它能使用全部插件接口。" in BLK_PERMS
-    and "没有声明受强制的接口" in BLK_PERMS
-    and "仅告知（宿主不强制）" in BLK_PERMS
-    and "受强制（宿主按声明拦截）" in BLK_PERMS
-    and "清单里有宿主不认识的权限名" in BLK_PERMS)
-chk("PC5b 权限页每块带「前往插件页」与复用状态标",
-    BLK_PERMS is not None and "前往插件页" in BLK_PERMS
-    and "psbBadgeHtml(p,psb,psbOk,masterOn)" in BLK_PERMS)
+chk("PC2 设置页没有 perms 分支，提示句恢复成原样",
+    "__ST_TAB==='perms'" not in SCRIPT
+    and "saveHint(_SAVE_HINT)+body" in UI_NORM
+    and "saveHint(__ST_TAB==='perms" not in UI_NORM)
+chk("PC3 页面脚本里没有 stPermsBody／plGoPage／_PERMS_HINT／「设置 → 权限管理」",
+    all(x not in SCRIPT for x in ("stPermsBody", "plGoPage", "_PERMS_HINT",
+                                  "设置 → 权限管理")))
+chk("PC4 plPage 顶部有权限块：插入点在停用提示之后、#plpage 之前，边界句收尾",
+    BLK_PAGE is not None
+    and re.search(r"启用后生效</div>'\)\+plPermCardHtml\(p,psbC\.psb,psbC\.psbOk,"
+                  r"psbC\.masterOn\)\+'<div id=\"plpage\"", BLK_PAGE) is not None
+    and BLK_PERMCARD is not None
+    and BLK_PERMCARD.count("esc(_PL_PERM_BOUNDARY)") == 1)
+chk("PC5 权限块各句都在（标题/受强制/仅告知/空行两样/未知行/没写 permissions 原话）",
+    BLK_PERMCARD is not None
+    and "这个插件要用的权限" in BLK_PERMCARD
+    and "受强制（宿主按声明拦截）" in BLK_PERMCARD
+    and "仅告知（宿主不强制）" in BLK_PERMCARD
+    and "没有声明受强制的接口" in BLK_PERMCARD
+    and "没有声明仅告知的行为" in BLK_PERMCARD
+    and "清单里有宿主不认识的权限名" in BLK_PERMCARD
+    and "这个插件没有声明权限：安装后它能使用全部插件接口。" in BLK_PERMCARD)
+chk("PC5b 权限块带状态标（复用 psbBadgeHtml，数据口径 psb/psbOk/masterOn）",
+    BLK_PERMCARD is not None
+    and "psbBadgeHtml(p,psb,psbOk,masterOn)" in BLK_PERMCARD
+    and 'id="plpermcard"' in BLK_PERMCARD)
 chk("PC6 插件卡片上的权限标签整排移除（permTags 不再出现在页面脚本里）",
     "permTags" not in SCRIPT and "未知权限" not in SCRIPT
     and "未声明权限" not in SCRIPT)
-chk("PC7 插件页边界卡换成一行短说明加跳转（权限声明统一在 设置 → 权限管理）",
-    "权限声明统一在" in SCRIPT and "goSettings(\\'perms\\')" in UI_NORM
+chk("PC7 列表页一行不带链接的说明，指向插件自己的设置页",
+    "每个插件要用的权限在它自己的设置页里（点卡片或 ⚙ 设置进入）" in SCRIPT
+    and "goSettings(\\'perms\\')" not in UI_NORM
+    and "权限声明统一在" not in SCRIPT
     and "插件页面在隔离环境里运行" not in SCRIPT)
 m_pbody = re.search(r"function plPermBody\(pv,updating\)\{[\s\S]*?\n\}", UI_NORM)
 chk("PC8 安装/更新确认框（plPermBody）原样：名称版本+能力清单+这是更新+两句固定话各一次",
@@ -236,19 +245,14 @@ chk("PC8 安装/更新确认框（plPermBody）原样：名称版本+能力清�
     and "_plPermRows(pv)" in m_pbody.group(0)
     and BLK_WARN2PAGE is not None and "它要用的能力" in BLK_WARN2PAGE
     and "比当前版本多要的" in BLK_WARN2PAGE)
-m_gopage = re.search(r"async function plGoPage\(name\)\{[\s\S]*?\n\}", UI_NORM)
-chk("PC9 权限管理「前往插件页」走 plGoPage：先切导航高亮与 TAB 再渲染专属页（走查 W1）",
-    m_gopage is not None
-    and "classList.toggle('on',x.dataset.t==='plugins')" in m_gopage.group(0)
-    and "TAB='plugins'" in m_gopage.group(0)
-    and "await plPage(name)" in m_gopage.group(0)
-    and BLK_PERMS is not None and "plGoPage(\\'" in BLK_PERMS
-    and "plPage(\\'" not in BLK_PERMS,
-    (m_gopage.group(0)[:200] if m_gopage else "plGoPage 没找到"))
-chk("PC10 权限管理页签的提示换成「只看不改」那句，其它页签仍用原提示（走查 W1）",
-    "const _PERMS_HINT='这一页只看不改：启停插件、改插件设置仍在插件页。';" in UI_NORM
-    and "saveHint(__ST_TAB==='perms'?_PERMS_HINT:_SAVE_HINT)" in UI_NORM
-    and "即时生效" in _SAVE_HINT_TEXT and "即时生效" not in _PERMS_HINT)
+chk("PC9 记忆值不在页签表里时复位回「通用」（上次停在 perms 的用户升级后落回通用）",
+    "return _ST_TABS.some(x=>x[0]===t)?t:'general'" in UI_NORM)
+chk("PC10 状态标数据：列表渲染存一份 _psbCache，plPage 优先复用、没有缓存才自己拉",
+    "window._psbCache={psb:psb,psbOk:psbOk,masterOn:masterOn}" in UI_NORM
+    and BLK_PAGE is not None
+    and "let psbC=window._psbCache;" in BLK_PAGE
+    and "'/api/plugins/sandbox'" in BLK_PAGE
+    and "'/api/app-config'" in BLK_PAGE)
 
 # ---- D 源码
 chk("PD1 「更新全部待更新插件（N）」按钮在「从 zip 安装」同一行、N=0 不显示",
@@ -399,6 +403,9 @@ const navBtns = ['plugins', 'settings', 'status'].map(t => ({
 const __delay = ms => new Promise(r => setTimeout(r, ms));
 const sandbox = {
   window: {addEventListener: function(){}, _sbMsgBound: false},
+  psbMasterOn: function(v){ return (v === undefined || v === null) ? true : !!v; },
+  psbBadgeHtml: function(p, psb, psbOk, masterOn){ return '<span class="badge" '
+    + 'title="STUB">' + String(p && p.name || '?') + '</span>'; },
   $: function(sel){ if (sel === '#view') return view;
     const id = String(sel).slice(1);
     return els[id] || (els[id] = mkEl(id)); },
@@ -432,7 +439,7 @@ const sandbox = {
 };
 const names = Object.keys(sandbox);
 const mod = new Function(...names, input.helpers + '\n' + input.code +
-  '\nreturn {plPage: plPage, plGoPage: plGoPage, plUpdateAll: plUpdateAll};')(
+  '\nreturn {plPage: plPage, plUpdateAll: plUpdateAll};')(
   ...Object.values(sandbox));
 function reset(){ calls.api.length = 0; calls.run.length = 0; calls.dlg.length = 0;
   calls.scripts.length = 0; calls.iframes.length = 0; calls.load = 0;
@@ -466,14 +473,6 @@ function reset(){ calls.api.length = 0; calls.run.length = 0; calls.dlg.length =
       await mod.plPage('p17_stale');
       out.a5 = {iframes: calls.iframes.length, scripts: calls.scripts.length,
         page: els.plpage.innerHTML};
-    } else if (input.section === 'G') {
-      TAB = 'settings';
-      reset();
-      sandbox.window.qqChatImpPage = function(d, p){ return '<div class="card">P17BI_HTML2</div>'; };
-      await mod.plGoPage('p17_bi');
-      out.g = {tab: TAB, nav: JSON.parse(JSON.stringify(calls.nav)),
-        html: view.html.slice(0, 260), page: els.plpage.innerHTML,
-        iframes: calls.iframes.length};
     } else {
       reset();
       sandbox.window._plUpdAll = ['upd_a', 'upd_b', 'upd_c', 'upd_d'];
@@ -516,18 +515,14 @@ function reset(){ calls.api.length = 0; calls.run.length = 0; calls.dlg.length =
 
 H_PERMS = r"""
 const input = JSON.parse(require('fs').readFileSync(process.argv[2], 'utf8'));
-const calls = {api: []};
 const sandbox = {
   window: {addEventListener: function(){}, _sbMsgBound: false},
   _PL_PERM_BOUNDARY: input.boundary,
-  pwApi: async function(u, fb){ calls.api.push(u);
-    if (u === '/api/plugins/sandbox') return input.psb;
-    return {ok: true, plugins: input.plugins}; },
 };
 const names = Object.keys(sandbox);
 const mod = new Function(...names, input.helpers + '\n' + input.badge + '\n' +
-  input.perms + '\nreturn {psbBadgeHtml: psbBadgeHtml, stPermsBody: stPermsBody};')(
-  ...Object.values(sandbox));
+  input.perms + '\nreturn {psbBadgeHtml: psbBadgeHtml, '
+  + 'plPermCardHtml: plPermCardHtml};')(...Object.values(sandbox));
 (async () => {
   try {
     const B = mod.psbBadgeHtml;
@@ -549,16 +544,36 @@ const mod = new Function(...names, input.helpers + '\n' + input.badge + '\n' +
     out2.disabled_iso = B(P({enabled: false}), input.psb, true, true);
     out2.disabled_plain = B(P({enabled: false, sandbox: false}), input.psb, true, true);
     out2.disabled_api_down = B(P({enabled: false}), {ok: false}, false, true);
-    out2.c = await mod.stPermsBody({plugin_sandbox_enabled: true});
+    out2.cards = input.plugins.map(p => mod.plPermCardHtml(p, input.psb, true, true));
     process.stdout.write(JSON.stringify(out2));
   } catch (e) { process.stdout.write(JSON.stringify({__error: String(e && e.stack || e)})); }
 })();
 """
 
+H_RECALL = r"""
+const input = JSON.parse(require('fs').readFileSync(process.argv[2], 'utf8'));
+const store = {data: {}};
+const fakeLS = {getItem: function(k){ return (k in store.data) ? store.data[k] : null; }};
+const sandbox = {window: {localStorage: fakeLS}};
+const names = Object.keys(sandbox);
+const mod = new Function(...names, input.helpers + '\n' + input.chunk +
+  '\nreturn {recall: __stRecall, tabs: _ST_TABS};')(...Object.values(sandbox));
+const out = {};
+out.none = mod.recall();
+store.data['zbk_st_tab'] = 'perms';
+out.perms = mod.recall();
+store.data['zbk_st_tab'] = 'style';
+out.style = mod.recall();
+store.data['zbk_st_tab'] = 'no-such';
+out.junk = mod.recall();
+out.tabCount = mod.tabs.length;
+process.stdout.write(JSON.stringify(out));
+"""
+
 PAYLOAD_PERMS = {
     "helpers": HELPERS,
     "badge": BLK_BADGE or "module.exports=null;",
-    "perms": BLK_PERMS or "module.exports=null;",
+    "perms": BLK_PERMCARD or "module.exports=null;",
     "boundary": BOUNDARY,
     "psb": {"ok": True, "plugins": [
         {"name": "iso", "state": "isolated", "error": ""},
@@ -586,7 +601,12 @@ PAYLOAD_PERMS = {
         {"name": "pd", "title": "含未知项", "version": "4.0", "enabled": False,
          "builtin": True, "sandbox": True,
          "permissions": {"declared": True, "enforced": [], "advisory": [],
-                         "unknown": ["nope.x", "nope.y"]}}],
+                         "unknown": ["nope.x", "nope.y"]}},
+        {"name": "pe", "title": "转义夹具", "version": "5.0", "enabled": True,
+         "builtin": False, "sandbox": False,
+         "permissions": {"declared": True,
+                         "enforced": [{"id": "cap<b>\"x", "desc": "说明\"&<y"}],
+                         "advisory": [], "unknown": ["u<q>\"z"]}}],
 }
 
 if BLK_WARN2PAGE and BLK_PAGE:
@@ -707,30 +727,16 @@ else:
     chk("JD13 全部结束后复位：忙标志复位、按钮恢复可点与原文案",
         dok.get("busy") is False and dok.get("dis") is False
         and dok.get("txt") == "⬆ 更新全部待更新插件（4）", {})
-    res_g = (run_node(H_DISPATCH, {"helpers": HELPERS, "code":
-                                   BLK_WARN2PAGE + "\n" + BLK_PAGE,
-                                   "section": "G"}, "p17_dispatch_g")
-             if (BLK_WARN2PAGE and BLK_PAGE) else {"__error": "区块抓取失败"})
-    if "__error" in res_g:
-        chk("JG1 权限管理「前往插件页」行为级", False, res_g["__error"])
-    else:
-        g = res_g.get("g") or {}
-        chk("JG1 权限管理「前往插件页」：TAB 切到 plugins、导航高亮跟着切、大标题是「插件」",
-            g.get("tab") == "plugins"
-            and ["plugins", "on", True] in (g.get("nav") or [])
-            and ["settings", "on", False] in (g.get("nav") or [])
-            and "<h2>插件</h2>" in (g.get("html") or "")
-            and "P17BI_HTML2" in (g.get("page") or "")
-            and g.get("iframes") == 0, g)
 
-res_bc = run_node(H_PERMS, PAYLOAD_PERMS, "p17_perms") if (BLK_BADGE and BLK_PERMS) \
-    else {"__error": "区块抓取失败（psbBadgeHtml / stPermsBody）"}
+res_bc = run_node(H_PERMS, PAYLOAD_PERMS, "p19_perms") if (BLK_BADGE and BLK_PERMCARD) \
+    else {"__error": "区块抓取失败（psbBadgeHtml / plPermCardHtml）"}
 if "__error" in res_bc:
     chk("J-B/C 页面脚本沙盒跑起来", False, res_bc["__error"])
     for nm in range(1, 18):
         chk("JB%d " % nm, False, "前置失败")
-    for nm in range(1, 8):
+    for nm in range(1, 7):
         chk("JC%d " % nm, False, "前置失败")
+    chk("JR1 记忆值复位行为级", False, "前置失败")
 else:
     b = {k: v for k, v in res_bc.items() if k != "c"}
     c = res_bc.get("c") or ""
@@ -778,24 +784,43 @@ else:
         "已停用" in (b.get("disabled_api_down") or ""), b.get("disabled_api_down"))
     chk("JB17 所有取值里都不出现「未隔离」",
         "未隔离" not in json.dumps(b, ensure_ascii=False), list(b.keys()))
-    chk("JC1 页头一句固定边界说明在最前",
-        BOUNDARY in c[:400] and c.startswith('<div class="card"'), c[:200])
-    chk("JC2 有声明的块：受强制/仅告知两行能力标签＋悬浮说明",
-        "受强制（宿主按声明拦截）" in c and "仅告知（宿主不强制）" in c
-        and 'title="在后台定时运行"' in c and ">hooks.tick</span>" in c
-        and 'title="自己联网"' in c and ">network</span>" in c, "")
-    chk("JC3 空声明（声明了但都没要）的块：两行空提示",
-        "没有声明受强制的接口" in c and "没有声明仅告知的行为" in c, "")
-    chk("JC4 没有声明 permissions 的块：醒目警告原话",
-        "这个插件没有声明权限：安装后它能使用全部插件接口。" in c, "")
-    chk("JC5 未知能力 id 一行列出",
-        "清单里有宿主不认识的权限名" in c and "nope.x、nope.y" in c, "")
-    idx = [c.find(">" + t + "<") for t in ("有声明", "空声明", "没有声明", "含未知项")]
-    chk("JC6 启用的排前、停用的排后；内置的标「内置」",
-        all(i >= 0 for i in idx) and idx[0] < idx[1] and idx[2] < idx[3]
-        and ">内置</span>" in c, idx)
-    chk("JC7 每块带「前往插件页」按钮（plGoPage 入口）",
-        "前往插件页" in c and c.count("plGoPage(") >= 4, c.count("plGoPage("))
+    cards = res_bc.get("cards") or []
+    c0 = cards[0] if len(cards) > 0 else ""
+    c1 = cards[1] if len(cards) > 1 else ""
+    c2 = cards[2] if len(cards) > 2 else ""
+    c3 = cards[3] if len(cards) > 3 else ""
+    c4 = cards[4] if len(cards) > 4 else ""
+    chk("JC1 有声明的块：标题＋状态标＋受强制/仅告知两行能力标签＋悬浮说明＋边界句收尾",
+        "这个插件要用的权限" in c0 and "psbBadgeHtml" not in c0
+        and 'class="badge' in c0
+        and "受强制（宿主按声明拦截）" in c0 and "仅告知（宿主不强制）" in c0
+        and 'title="在后台定时运行"' in c0 and ">hooks.tick</span>" in c0
+        and 'title="自己联网"' in c0 and ">network</span>" in c0
+        and c0.count(BOUNDARY) == 1, c0[:300])
+    chk("JC2 空声明（声明了但都没要）的块：两行空提示",
+        "没有声明受强制的接口" in c1 and "没有声明仅告知的行为" in c1, c1[:200])
+    chk("JC3 没有声明 permissions 的块：醒目警告原话",
+        "这个插件没有声明权限：安装后它能使用全部插件接口。" in c2, c2[:200])
+    chk("JC4 含未知项的块：未知权限名一行醒目列出",
+        "清单里有宿主不认识的权限名" in c3 and "nope.x、nope.y" in c3, c3[:300])
+    chk("JC5 清单文字带 HTML／引号时按纯文本显示（原始串不出现、转义串出现、属性不破）",
+        "&lt;b&gt;" in c4 and "&quot;&amp;&lt;y" in c4 and "u&lt;q&gt;&quot;z" in c4
+        and 'cap<b>"x' not in c4 and '说明"&<y' not in c4 and 'u<q>"z' not in c4, c4[:400])
+    chk("JC6 每块都以边界句收尾（各恰好一次）",
+        len(cards) == 5 and all(cc.count(BOUNDARY) == 1 for cc in cards),
+        [cc.count(BOUNDARY) for cc in cards])
+    res_recall = run_node(H_RECALL, {"helpers": HELPERS,
+                                     "chunk": CHUNK_TABS or ""},
+                          "p19_recall") if CHUNK_TABS \
+        else {"__error": "区块抓取失败"}
+    if "__error" in res_recall:
+        chk("JR1 记忆值复位行为级", False, res_recall["__error"])
+    else:
+        chk("JR1 上次停在 perms → 打开设置落回「通用」；style 照旧；没存过／不认识的值 → 通用（行为级）",
+            res_recall.get("perms") == "general"
+            and res_recall.get("style") == "style"
+            and res_recall.get("none") == "general"
+            and res_recall.get("junk") == "general", res_recall)
 
 # ============================================================ R 组·真渲染
 def browser_exe():
@@ -874,13 +899,26 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     await ev("plPage('" + input.builtin + "')");
     out.builtin = await ev("(async()=>{for(let i=0;i<60;i++){const el=document.getElementById('plpage');if(el&&el.innerHTML.trim().length>200)break;await new Promise(r=>setTimeout(r,250))}" +
       "const el=document.getElementById('plpage');const f=document.querySelector('#plpage iframe');" +
-      "return {html:el?el.innerHTML:'',iframe:!!f,sandbox:f?f.getAttribute('sandbox'):null}})()");
+      "const card=document.getElementById('plpermcard');const vw=document.getElementById('view');" +
+      "return {html:el?el.innerHTML:'',iframe:!!f,sandbox:f?f.getAttribute('sandbox'):null," +
+      "perm:!!card,permText:card?card.textContent:'',permWarn:!!(card&&card.textContent.indexOf('这个插件没有声明权限')>=0)," +
+      "permTop:!!(card&&vw&&vw.innerHTML.indexOf('plpermcard')>=0&&vw.innerHTML.indexOf('plpermcard')<vw.innerHTML.indexOf('id=\\\"plpage\\\"'))," +
+      "permNoIframe:card?!card.querySelector('iframe'):true}})()");
     out.step = 'plPage sandbox';
     log('builtin captured, opening sandbox plugin');
     await ev("plPage('" + input.sandbox + "')");
     out.sandbox = await ev("(async()=>{for(let i=0;i<60;i++){if(document.querySelector('#plpage iframe'))break;await new Promise(r=>setTimeout(r,250))}" +
       "const el=document.getElementById('plpage');const f=document.querySelector('#plpage iframe');" +
-      "return {html:el?el.innerHTML.slice(0,600):'',iframe:!!f,sandbox:f?f.getAttribute('sandbox'):null,srcdocHasFn:!!(f&&f.getAttribute('srcdoc')&&f.getAttribute('srcdoc').indexOf('" + input.sandboxFn + "')>=0)}})()");
+      "const card=document.getElementById('plpermcard');" +
+      "return {html:el?el.innerHTML.slice(0,600):'',iframe:!!f,sandbox:f?f.getAttribute('sandbox'):null,srcdocHasFn:!!(f&&f.getAttribute('srcdoc')&&f.getAttribute('srcdoc').indexOf('" + input.sandboxFn + "')>=0)," +
+      "perm:!!card,permNoIframe:card?!card.querySelector('iframe'):true}})()");
+    out.step = 'plPage noconf';
+    log('sandbox captured, opening noconf plugin');
+    out.noconf = await ev("(async()=>{await plPage('" + input.noconf + "');" +
+      "for(let i=0;i<60;i++){const el=document.getElementById('plpage');if(el&&el.innerHTML.indexOf('该插件没有可配置项')>=0)break;await new Promise(r=>setTimeout(r,250))}" +
+      "const el=document.getElementById('plpage');const card=document.getElementById('plpermcard');" +
+      "return {page:el?el.innerHTML:'',perm:!!card," +
+      "permWarn:!!(card&&card.textContent.indexOf('这个插件没有声明权限')>=0)}})()");
     // ws 连接会吊住事件循环：取证已写出，回调里显式退出（write 是异步的，直接
     // exit 会截断管道输出）
     process.stdout.write(JSON.stringify(out), () => process.exit(0));
@@ -925,9 +963,20 @@ else:
     (sdir / "page.js").write_text(
         "function p17PjPage(d,p){return '<div class=\"card\">P17PJ_MARK</div>'}\n",
         encoding="utf-8")
-    # 两个都启用（qq_chat_import 的清单 default_enabled=false）
+    ndir = inst / "plugins" / "p19_noconf"
+    ndir.mkdir(parents=True)
+    (ndir / "manifest.json").write_text(json.dumps({
+        "name": "p19_noconf", "title": "P19 无可配置项", "version": "0.0.1",
+        "description": "冒烟用占位插件：没有 page 也没有 settings。",
+        "default_enabled": True, "category": "其他"}, ensure_ascii=False),
+        encoding="utf-8")
+    (ndir / "plugin.py").write_text(
+        "# -*- coding: utf-8 -*-\n\"\"\"冒烟占位：不注册钩子，界面进程也不执行它。\"\"\"\n\n\n"
+        "def register(api):\n    return {}\n", encoding="utf-8")
+    # 三个都启用（qq_chat_import 的清单 default_enabled=false）
     (inst / "plugins_state.json").write_text(json.dumps(
-        {"enabled": {"qq_chat_import": True, "p17_pjplug": True}, "settings": {}},
+        {"enabled": {"qq_chat_import": True, "p17_pjplug": True,
+                     "p19_noconf": True}, "settings": {}},
         ensure_ascii=False), encoding="utf-8")
 
     env = dict(os.environ, QQBOT_DATA_DIR=str(inst), PYTHONIOENCODING="utf-8",
@@ -982,26 +1031,39 @@ else:
                     "debugPort": dbg_port,
                     "url": "http://127.0.0.1:%d/?tk=%s" % (ui_port, token),
                     "builtin": "qq_chat_import", "sandbox": "p17_pjplug",
-                    "sandboxFn": "p17PjPage"}, "p17_render")
+                    "sandboxFn": "p17PjPage", "noconf": "p19_noconf"},
+                    "p17_render")
                 if "__error" in rr:
                     chk("R1 真渲染：qq_chat_import 专属页", False, rr["__error"])
                     chk("R2 真渲染：自带 page.js 的插件仍在沙箱 iframe", False,
                         "前置失败")
+                    chk("R3 真渲染：没有可配置项的插件也有权限块", False,
+                        "前置失败")
                 else:
                     bi = rr.get("builtin") or {}
                     sb = rr.get("sandbox") or {}
-                    chk("R1 真渲染：qq_chat_import 专属页渲染出导入页（无沙箱报错、零 iframe）",
-                        bi.get("iframe") is False
+                    nc = rr.get("noconf") or {}
+                    chk("R1 真渲染：qq_chat_import 专属页顶部有权限块（空声明两行）、下面才是导入页、零 iframe",
+                        bi.get("iframe") is False and bi.get("perm") is True
+                        and bi.get("permTop") is True
+                        and bi.get("permNoIframe") is True
+                        and "没有声明受强制的接口" in (bi.get("permText") or "")
+                        and "没有声明仅告知的行为" in (bi.get("permText") or "")
                         and "环境检测" in (bi.get("html") or "")
                         and "隔离库中的会话" in (bi.get("html") or "")
                         and "页面脚本出错了" not in (bi.get("html") or "")
                         and "插件设置页加载失败" not in (bi.get("html") or ""),
                         {k: (v[:200] if isinstance(v, str) else v)
                          for k, v in bi.items()})
-                    chk("R2 真渲染：自带 page.js 的插件仍渲染在 sandbox=allow-scripts 的 iframe 里",
+                    chk("R2 真渲染：自带 page.js 的插件仍渲染在 sandbox=allow-scripts 的 iframe 里，权限块在 iframe 外面",
                         sb.get("iframe") is True
                         and sb.get("sandbox") == "allow-scripts"
-                        and sb.get("srcdocHasFn") is True, sb)
+                        and sb.get("srcdocHasFn") is True
+                        and sb.get("perm") is True
+                        and sb.get("permNoIframe") is True, sb)
+                    chk("R3 真渲染：没有可配置项的插件也有权限块（清单没写 permissions → 醒目提醒）",
+                        nc.get("perm") is True and nc.get("permWarn") is True
+                        and "该插件没有可配置项" in (nc.get("page") or ""), nc)
     finally:
         # 无头浏览器是一棵进程树：用 qq_proctree.stop_tree 结整棵并等退出（走查 W3）；
         # 管理台实例 terminate → wait → kill。都不对已退出的进程号动手。
