@@ -343,8 +343,11 @@ finally:
 
 # ============ E2. qq_pause：暂停/恢复（假管理台，端口 0） ============
 class _FakeAdmin(http.server.BaseHTTPRequestHandler):
-    state = {"broken": False}     # broken=True 时回非 JSON 页面
+    state = {"broken": False,          # broken=True 时回非 JSON 页面
+             "omit_paused": False,     # True 时回 ok 但不带 paused 键（A2-F4）
+             "echo_paused": None}      # 非 None 时按这个值回显 paused（验「带 paused 用回显」）
     reqs = []                     # (path, body_dict) 记录
+    hdrs = []                     # 与 reqs 逐条对应的请求头 dict（A2-F3）
     errors = []
 
     def log_message(self, *a):
@@ -371,6 +374,7 @@ class _FakeAdmin(http.server.BaseHTTPRequestHandler):
         except ValueError:
             body = {}
         _FakeAdmin.reqs.append((self.path, body))
+        _FakeAdmin.hdrs.append(dict(self.headers))
         if _FakeAdmin.state["broken"]:
             bad = b"<html>not json</html>"
             self.send_response(200)
@@ -378,7 +382,13 @@ class _FakeAdmin(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(bad)
             return
-        self._reply({"ok": True, "paused": bool(body.get("paused"))})
+        if _FakeAdmin.state["omit_paused"]:
+            self._reply({"ok": True})
+            return
+        echo = _FakeAdmin.state["echo_paused"]
+        if echo is None:
+            echo = bool(body.get("paused"))
+        self._reply({"ok": True, "paused": echo})
 
 
 _ui_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeAdmin)
@@ -387,6 +397,9 @@ FAKE_UI_PORT = _ui_srv.server_address[1]
 _ui_thd = threading.Thread(target=_ui_srv.serve_forever, daemon=True)
 _ui_thd.start()
 _mc = os.path.join(TMP, "model_chain.json")
+UI_TOK = uuid.uuid4().hex[:12]   # 运行时生成的假界面令牌：写进临时 ui_token，
+# 客户端 _req 命中管理台端口时读它带 X-UI-Token（A2-F3 验的就是这个头）
+Path(os.path.join(TMP, "ui_token")).write_text(UI_TOK, encoding="utf-8")
 
 try:
     def _mc_write(cfg):
@@ -396,6 +409,7 @@ try:
                  "ui_port": FAKE_UI_PORT})
     _mc_write({"models": [], "paused": False})
     _FakeAdmin.reqs.clear()
+    _FakeAdmin.hdrs.clear()
     r1 = S.t_qq_pause({"action": "pause"})
     chk("P1 action=pause: 请求体 {paused:true, src:mcp}、回 ok=true paused=true",
         r1 == {"ok": True, "paused": True} and _FakeAdmin.reqs == [
@@ -432,21 +446,160 @@ try:
     chk("P8 回非 JSON: ok=false、固定中文文案（不回传服务端原始内容）",
         r8.get("ok") is False and "暂停操作没有成功" in str(r8.get("error"))
         and "html" not in str(r8.get("error")).lower())
+    _FakeAdmin.state["omit_paused"] = True
+    try:
+        r9 = S.t_qq_pause({"action": "pause"})
+    finally:
+        _FakeAdmin.state["omit_paused"] = False
+    chk("P9 ok 回包不带 paused 键: 按目标状态回报（pause → paused=true，不误报 False）",
+        r9 == {"ok": True, "paused": True})
+    _FakeAdmin.state["echo_paused"] = True   # resume 目标 false、管理台回显 true
+    try:
+        r10 = S.t_qq_pause({"action": "resume"})
+    finally:
+        _FakeAdmin.state["echo_paused"] = None
+    chk("P10 ok 回包带 paused 键: 用回显（回显 true ≠ 目标 false → 报 true）",
+        r10 == {"ok": True, "paused": True})
     set_app_cfg({"daemon_port": DEAD_PORT, "agent_admin_port": DEAD_PORT,
                  "ui_port": DEAD_PORT})
-    r9 = S.t_qq_pause({"action": "pause"})
-    chk("P9 管理台连不上: ok=false「机器人服务没有运行」",
-        r9.get("ok") is False and "机器人服务没有运行" in str(r9.get("error")))
+    r11 = S.t_qq_pause({"action": "pause"})
+    chk("P11 管理台连不上: ok=false「机器人服务没有运行」",
+        r11.get("ok") is False and "机器人服务没有运行" in str(r11.get("error")))
     defs = {t["name"]: t for t in S.TOOL_DEFS}
-    chk("P10 TOOL_DEFS 登记 qq_pause：描述写清暂停语义（私聊也不回）与怎么恢复",
+    chk("P12 TOOL_DEFS 登记 qq_pause：描述写清暂停语义（私聊也不回）与怎么恢复",
         "qq_pause" in defs and "暂停或恢复机器人的回复" in defs["qq_pause"]["description"]
         and "暂停后群聊和私聊都不回" in defs["qq_pause"]["description"]
         and "聊天里说「恢复」不管用" in defs["qq_pause"]["description"]
         and S.TOOL_MAP.get("qq_pause") is S.t_qq_pause)
+    pause_tok = [h.get("X-UI-Token")
+                 for (p, _b), h in zip(_FakeAdmin.reqs, _FakeAdmin.hdrs)
+                 if p == "/api/pause"]
+    chk("P13 /api/pause 请求带 X-UI-Token 且值与配置的 ui_token 一致（A2-F3）",
+        bool(pause_tok) and all(t == UI_TOK for t in pause_tok))
 finally:
     _ui_srv.shutdown()
     _ui_srv.server_close()
     _ui_thd.join(2)
+
+# ============ E3. qq_sticker_add 入库健壮性（A1-1：先验后拷、失败删图） ============
+_img_bytes = b"\x89PNG\r\n\x1a\nfake-image-bytes-for-smoke"
+_img_src = os.path.join(TMP, "src_img.png")
+Path(_img_src).write_bytes(_img_bytes)
+_pool_dir = os.path.join(TMP, "stickers", "_zcode")
+_sp = os.path.join(TMP, "stickers.json")
+_zi3 = S._zcode_installed
+S._zcode_installed = lambda: True   # _zcode_on 需要装了 ZCode 才放行
+set_app_cfg({"zcode_bridge_enabled": True, "zcode_sticker_enabled": True})
+try:
+    def _pool_files():
+        try:
+            return sorted(os.listdir(_pool_dir))
+        except OSError:
+            return []
+
+    def _add():
+        return S.t_qq_sticker_add({"path": _img_src})
+
+    # S1: 池文件不存在 → 行为与从前一致：入库成功、图已拷贝、登记一条带整数 id
+    if os.path.isfile(_sp):
+        os.remove(_sp)
+    before = _pool_files()
+    r = _add()
+    dst1 = os.path.join(_pool_dir, os.path.basename(r.get("file") or ""))
+    ok1 = (r.get("ok") is True and str(r.get("file") or "").startswith("_zcode/")
+           and os.path.isfile(dst1) and Path(dst1).read_bytes() == _img_bytes
+           and len(_pool_files()) == len(before) + 1)
+    try:
+        pool1 = json.loads(Path(_sp).read_text(encoding="utf-8")).get("_zcode") or {}
+    except (OSError, ValueError):
+        pool1 = {}
+    chk("S1 池文件不存在: ok=true、图已拷进 _zcode、登记一条 file 匹配且 id 为整数",
+        ok1 and len(pool1.get("items") or []) == 1
+        and pool1["items"][0].get("file") == r.get("file")
+        and isinstance(pool1["items"][0].get("id"), int))
+
+    # S2: 池文件存在且结构正常 → 追加新条目，原条目与别的池一字不动
+    Path(_sp).write_text(json.dumps(
+        {"other": {"items": [{"id": 1, "file": "other/a.png"}]},
+         "_zcode": {"desc": "ZCode 生产素材",
+                    "items": [{"id": 1, "file": "_zcode/old1.png"},
+                              {"id": 2, "file": "_zcode/old2.png"}],
+                    "next_id": 5}}, ensure_ascii=False), encoding="utf-8")
+    before = _pool_files()
+    r = _add()
+    dst2 = os.path.join(_pool_dir, os.path.basename(r.get("file") or ""))
+    try:
+        data2 = json.loads(Path(_sp).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data2 = {}
+    pool2 = data2.get("_zcode") or {}
+    items2 = pool2.get("items") or []
+    ok2 = (r.get("ok") is True and os.path.isfile(dst2)
+           and Path(dst2).read_bytes() == _img_bytes
+           and len(_pool_files()) == len(before) + 1
+           and len(items2) == 3
+           and [it.get("id") for it in items2[:2]] == [1, 2]
+           and items2[-1].get("id") == 5 and pool2.get("next_id") == 6
+           and items2[-1].get("file") == r.get("file")
+           and data2.get("other") == {"items": [{"id": 1, "file": "other/a.png"}]})
+    chk("S2 池文件正常: ok=true、追加 id=5、原条目/next_id/其他池不动、图已拷贝", ok2)
+
+    # S3/S4/S5: 池文件结构不对 → 拒绝入库（报「表情池文件格式不对」）、
+    # 图一张都不拷、盘上的池文件一字未改（A1-1）
+    for tag, raw, note in (
+            ("S3", b"[1, 2]", "根不是 dict（JSON 数组）"),
+            ("S4", b'{"_zcode": [1]}', "_zcode 池不是 dict"),
+            ("S5", b'{"_zcode": {"desc": "x", "items": 42}}', "items 不是 list")):
+        Path(_sp).write_bytes(raw)
+        raw_before = Path(_sp).read_bytes()
+        before = _pool_files()
+        raised = False
+        try:
+            r = _add()
+        except Exception:
+            raised = True
+        raw_after = Path(_sp).read_bytes()
+        chk("%s 池文件结构不对（%s）: 拒绝「表情池文件格式不对」、图未拷贝、池文件字节未动"
+            % (tag, note),
+            (not raised and r.get("ok") is False
+             and "表情池文件格式不对" in str(r.get("error")))
+            and _pool_files() == before and raw_after == raw_before)
+
+    # S6: 登记后保存失败（stickers.json.mcp.tmp 被占成目录 → 写临时文件必炸）
+    # → 报错且刚拷进池目录的那张图已被删掉，不留孤儿文件（A1-1）
+    Path(_sp).write_text(json.dumps(
+        {"_zcode": {"items": [{"id": 1, "file": "_zcode/old1.png"}]}},
+        ensure_ascii=False), encoding="utf-8")
+    _tmp_dir = _sp + ".mcp.tmp"
+    os.makedirs(_tmp_dir)                     # 占住临时文件路径，逼 write_text 失败
+    try:
+        before = _pool_files()
+        raised6 = False
+        try:
+            _add()
+        except Exception:
+            raised6 = True
+        chk("S6 保存失败: 报错且刚拷的图已删掉（池目录一张不多）",
+            raised6 and _pool_files() == before)
+    finally:
+        os.rmdir(_tmp_dir)                    # 精确路径清掉占位目录
+
+    # S7: _zcode 是 JSON null（键存在但值不是 dict）→ 与其它结构不对同罪
+    # （setdefault 不替换已有键，null 放行会在登记处照旧炸，2026-12-11 审查补）
+    Path(_sp).write_bytes(b'{"_zcode": null}')
+    raw_before = Path(_sp).read_bytes()
+    before = _pool_files()
+    raised7 = False
+    try:
+        r = _add()
+    except Exception:
+        raised7 = True
+    chk("S7 _zcode 为 JSON null（键存在但不是 dict）: 拒绝「表情池文件格式不对」、图未拷贝、池文件字节未动",
+        (not raised7 and r.get("ok") is False
+         and "表情池文件格式不对" in str(r.get("error")))
+        and _pool_files() == before and Path(_sp).read_bytes() == raw_before)
+finally:
+    S._zcode_installed = _zi3
 
 # ============ F. 不变量 ============
 # 用 AST 判定（注释里写着「不 import qq_common」的原因说明，不能拿子串搜）

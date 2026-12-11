@@ -13,6 +13,7 @@
   - 仅与本机回环的 daemon/agent/管理台通信，token 来自 ~/.zcode-qq-bot/token
   - 通知（qq_notify）受 总开关+zcode_notify_enabled 门控
   - 素材入库受 zcode_sticker_enabled 门控；其余为只读或已有自身权限体系
+  - 控制类工具 qq_pause 走管理台令牌鉴权（X-UI-Token，写管理台 /api/pause）
 """
 
 import base64
@@ -391,36 +392,61 @@ def t_qq_sticker_add(a):
                 % (_STICKER_ADD_MAX_BYTES // (1024 * 1024))}
     import shutil
     pool_dir = os.path.join(DATA_DIR, "stickers", "_zcode")
-    os.makedirs(pool_dir, exist_ok=True)
     name = "zc_" + time.strftime("%m%d%H%M%S") + "_" + uuid.uuid4().hex[:6] \
         + os.path.splitext(src)[1].lower()
     dst = os.path.join(pool_dir, name)
-    shutil.copyfile(src, dst)
-    # 登记 stickers.json（_zcode 池，desc 留空 → 机器人启动时自动视觉描述）
+    # 先读、先验池文件，验过才拷图：池文件存在但结构不对（根不是 dict、
+    # _zcode 池不是 dict——含 JSON null，setdefault 不替换已有键，null 放行
+    # 会在登记处照旧炸、items 不是 list）→ 报「表情池文件格式不对」并拒绝
+    # 入库，盘上什么文件都不动——从前是先拷图后登记，登记处一炸图就成了
+    # 孤儿文件。坏 JSON 维持从前的兜底（按 {} 起步重建池）。
     sp = os.path.join(DATA_DIR, "stickers.json")
-    try:
-        data = json.loads(open(sp, "r", encoding="utf-8").read()
-                          or "{}") if os.path.isfile(sp) else {}
-    except ValueError:
+    if os.path.isfile(sp):
+        try:
+            data = json.loads(open(sp, "r", encoding="utf-8").read() or "{}")
+        except ValueError:
+            data = {}
+        if not isinstance(data, dict):
+            return {"ok": False, "error": "表情池文件格式不对"}
+        # _zcode 键存在但不是 dict（含 JSON null）→ 同样按格式不对拒绝；
+        # 键不存在才走「新建」
+        if "_zcode" in data:
+            pool = data["_zcode"]
+            if not isinstance(pool, dict):
+                return {"ok": False, "error": "表情池文件格式不对"}
+            if "items" in pool and not isinstance(pool["items"], list):
+                return {"ok": False, "error": "表情池文件格式不对"}
+    else:
         data = {}
-    pool = data.setdefault("_zcode", {"desc": "ZCode 生产素材", "items": []})
-    if "items" not in pool or not isinstance(pool["items"], list):
-        pool["items"] = []
-    # 早先入库的老条目没有 id：先按与机器人侧相同的规则确定性补号，再给新
-    # 条目发号（= next_id），号不冲突——这样 _zcode 条目才能进聊天的表情菜单/查找
-    _zc_pool_backfill_ids(pool)
-    nid = pool.get("next_id")
-    if not _zc_entry_id_ok(nid):
-        nid = 1
-    pool["items"].append({"id": nid, "file": "_zcode/" + name, "pool": "_zcode",
-                          "desc": str(a.get("desc") or ""), "tags": ["ZCode"],
-                          "uses": 0, "added": int(time.time())})
-    pool["next_id"] = nid + 1
-    import pathlib
-    tmp = sp + ".mcp.tmp"
-    pathlib.Path(tmp).write_text(json.dumps(data, ensure_ascii=False, indent=2),
-                                 encoding="utf-8")
-    os.replace(tmp, sp)
+    os.makedirs(pool_dir, exist_ok=True)
+    shutil.copyfile(src, dst)
+    try:
+        # 登记 stickers.json（_zcode 池，desc 留空 → 机器人启动时自动视觉描述）
+        pool = data.setdefault("_zcode", {"desc": "ZCode 生产素材", "items": []})
+        if "items" not in pool or not isinstance(pool["items"], list):
+            pool["items"] = []
+        # 早先入库的老条目没有 id：先按与机器人侧相同的规则确定性补号，再给新
+        # 条目发号（= next_id），号不冲突——这样 _zcode 条目才能进聊天的表情菜单/查找
+        _zc_pool_backfill_ids(pool)
+        nid = pool.get("next_id")
+        if not _zc_entry_id_ok(nid):
+            nid = 1
+        pool["items"].append({"id": nid, "file": "_zcode/" + name, "pool": "_zcode",
+                              "desc": str(a.get("desc") or ""), "tags": ["ZCode"],
+                              "uses": 0, "added": int(time.time())})
+        pool["next_id"] = nid + 1
+        import pathlib
+        tmp = sp + ".mcp.tmp"
+        pathlib.Path(tmp).write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                                     encoding="utf-8")
+        os.replace(tmp, sp)
+    except Exception:
+        # 登记/保存失败：把刚拷进去的那张图删掉（尽力删）再抛，不留孤儿文件
+        try:
+            os.remove(dst)
+        except OSError:
+            pass
+        raise
     return {"ok": True, "file": "_zcode/" + name,
             "note": "已入库 _zcode 池；视觉描述稍后自动生成"}
 
@@ -460,7 +486,9 @@ def t_qq_pause(a):
         return {"ok": False, "error": "机器人服务没有运行"}
     if not isinstance(r, dict) or not r.get("ok"):
         return {"ok": False, "error": "暂停操作没有成功，请到管理台状态页重试"}
-    return {"ok": True, "paused": bool(r.get("paused"))}
+    # 回包带 paused 键才用回显；没带按目标状态回报（管理台回 ok 不带 paused
+    # 时误报成 False 会让人以为没暂停成）
+    return {"ok": True, "paused": bool(r.get("paused", target))}
 
 
 TOOL_DEFS = [
