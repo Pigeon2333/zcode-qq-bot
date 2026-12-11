@@ -798,6 +798,10 @@ async function saveKV(p,body,okMsg){try{const r=await api(p,{method:'POST',heade
  if(r.ok===false){toast('保存失败: '+(r.error||''),false);return r}
  toast(okMsg||'已保存（已生效）');return r}catch(e){toast('保存失败：网络错误',false);return{ok:false}}}
 function saveKVLoad(p,body,okMsg){saveKV(p,body,okMsg).then(r=>{if(r.ok!==false)load()})}
+/* 取图限频的保存入口（MS1-8）：上限在渲染期从 GET 回包烙进参数；回包缺上限字段
+   （代理改写回包、页面比后端新）时这里收到 null——直接返回，不发任何保存请求
+   （POST 对 0 是照收的「不限」，缺上限时照常保存会把上限存成不限）。 */
+function ifNumSave(key,cap,msg,v){if(cap==null)return;saveKVLoad('/api/reply-config',{[key]:Math.max(0,Math.min(cap,parseInt(v)||0))},msg)}
 function saveHint(text){return '<div class="hint-save">'+esc(text)+'</div>'}
 const _SAVE_HINT='本页设置均为即时生效：开关/选项点击即保存；输入框改完按回车或点别处自动保存；带「保存」按钮的卡片只保存该卡片内容。';
 function dirtyOn(el,btnId){el.classList.add('dirty');const b=document.getElementById(btnId);if(b)b.disabled=false}
@@ -3062,17 +3066,22 @@ function stWatchdog(c){return `
   <label style="display:block;margin:4px 0"><input type="radio" name="wdmode" value="alert" ${c.watchdog_mode==='alert'?'checked':''} onchange="saveKVLoad('/api/app-config',{watchdog_mode:'alert'},'看门狗模式：仅告警')"> 仅告警<span class="k">：只通知，不做任何重启，等主人到控制台手动处理</span></label>
   <div style="margin-top:8px"><label>探测间隔 <input type="number" min="60" max="600" step="30" value="${c.watchdog_interval||120}" style="width:70px" onchange="saveKVLoad('/api/app-config',{watchdog_interval:Math.max(60,Math.min(600,parseInt(this.value)||120))},'探测间隔已保存')"> 秒（连续 2 次异常才触发动作）</label></div>
   <div class="k" style="margin-top:6px">当前状态可在「状态」页查看（含最近事件）</div></div>`}
-function stRisk(rv){return `
+function stRisk(rv){
+ // MS1-8 降级：回包缺 cap/def 字段（代理改写回包、页面比后端新）时钳制上限读不到——
+ // 两个上限输入禁用、保存入口拿到 null 不发请求，卡片给一行说明
+ const ifDeg=rv.risk_limit_image_fetch_per_min_cap==null||rv.risk_limit_image_fetch_per_min_def==null||rv.risk_limit_image_fetch_per_day_cap==null||rv.risk_limit_image_fetch_per_day_def==null;
+ return `
  <div class="card"><div class="k" style="margin-bottom:10px">降低机器人账号的"非人工行为"特征，减少触发风控（条款8.2.5=第三方软件获取数据/非人工操作）的概率。所有开关都<strong>可随时开/关并即时生效</strong>——关闭即完全回退原始行为，已有设置不丢失。</div>
   <label class="master" style="margin-bottom:10px"><input type="checkbox" ${rv.risk_limit_image_fetch!==false?'checked':''} onchange="saveKVLoad('/api/reply-config',{risk_limit_image_fetch:this.checked},'图片获取限频已'+(this.checked?'开启':'关闭'))">
    <span><b>图片获取限频</b>
     <div class="${rv.risk_limit_image_fetch!==false?'':'dimmed'}" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px">
      <span class="k" style="flex:none">每分钟最多</span>
-     <input type="number" min="0" max="1000" value="${(rv.risk_limit_image_fetch_per_min===undefined||rv.risk_limit_image_fetch_per_min===null)?10:rv.risk_limit_image_fetch_per_min}" style="width:76px" onchange="saveKVLoad('/api/reply-config',{risk_limit_image_fetch_per_min:Math.max(0,Math.min(1000,parseInt(this.value)||0))},'每分钟取图上限已更新')">
+     <input type="number" min="0" ${ifDeg?'disabled ':''}max="${rv.risk_limit_image_fetch_per_min_cap??''}" value="${rv.risk_limit_image_fetch_per_min??rv.risk_limit_image_fetch_per_min_def??''}" style="width:76px" onchange="ifNumSave('risk_limit_image_fetch_per_min',${rv.risk_limit_image_fetch_per_min_cap==null?'null':rv.risk_limit_image_fetch_per_min_cap},'每分钟取图上限已更新',this.value)">
      <span class="k">次、每日最多</span>
-     <input type="number" min="0" max="100000" value="${(rv.risk_limit_image_fetch_per_day===undefined||rv.risk_limit_image_fetch_per_day===null)?150:rv.risk_limit_image_fetch_per_day}" style="width:76px" onchange="saveKVLoad('/api/reply-config',{risk_limit_image_fetch_per_day:Math.max(0,Math.min(100000,parseInt(this.value)||0))},'每日取图上限已更新')">
+     <input type="number" min="0" ${ifDeg?'disabled ':''}max="${rv.risk_limit_image_fetch_per_day_cap??''}" value="${rv.risk_limit_image_fetch_per_day??rv.risk_limit_image_fetch_per_day_def??''}" style="width:76px" onchange="ifNumSave('risk_limit_image_fetch_per_day',${rv.risk_limit_image_fetch_per_day_cap==null?'null':rv.risk_limit_image_fetch_per_day_cap},'每日取图上限已更新',this.value)">
      <span class="k">次（填 0 = 该项不限）</span>
     </div>
+    ${ifDeg?'<div class="k" style="margin-top:3px">上限暂时读不到，刷新页面再试。</div>':''}
     <div class="k" style="margin-top:3px">机器人下载 QQ 图片（看图用）按上面两个上限限频——批量拉取图片是条款825「第三方获取数据」最典型的特征。超限时段机器人会"暂时看不到图"（诚实回复看不到），恢复后自动继续。</div></span></label>
   <label class="master" style="margin-bottom:10px"><input type="checkbox" ${rv.risk_proactive_downscale?'checked':''} onchange="saveKVLoad('/api/reply-config',{risk_proactive_downscale:this.checked},'主动消息降频已'+(this.checked?'开启':'关闭'))">
    <span><b>主动消息降频 + 夜间静默</b><div class="k" style="margin-top:3px">开启后：凌晨 0-8 点主动消息全静默；其他时段主动消息概率×0.5、最小间隔×2。「群消息」「私聊消息」页的主动消息设置保留不丢，关闭本开关即完全回退原始频率。</div></span></label>
@@ -6309,6 +6318,11 @@ def stickers_sync_pools(src_pool, dst_pool, on_progress=None):
                      "items": _sticker_pool_items(data, dst_pool)}
         if not persona_auto:
             data[dst_pool] = dst_entry
+    if not _sticker_id_ok(dst_entry.get("next_id")):
+        # 池存在但没有有效 next_id（U2-3）：先过管理台既有的补号逻辑（确定性
+        # 发号并回写 next_id），否则下面 sid 从 1 起会跟现有条目重号。
+        # next_id 有效的正常池不进这里，行为不变。
+        _sticker_backfill_ids(data)
     root = pathlib.Path(STICKERS_ROOT)
 
     def _pool_file(it):
@@ -7405,6 +7419,13 @@ class UiHandler(BaseHTTPRequestHandler):
                                      "risk_limit_image_fetch": data.get("risk_limit_image_fetch", True),
                                      "risk_limit_image_fetch_per_min": _rif_m,
                                      "risk_limit_image_fetch_per_day": _rif_d,
+                                     # 页面取图限频输入的 max/显示兜底/onchange 钳制从
+                                     # 这几个字段渲染（MS1-8 同源）：上限与默认值引
+                                     # qq_common 同一份，页面不再写第二个数
+                                     "risk_limit_image_fetch_per_min_cap": C.IMG_FETCH_PER_MIN[1],
+                                     "risk_limit_image_fetch_per_min_def": C.IMG_FETCH_PER_MIN[0],
+                                     "risk_limit_image_fetch_per_day_cap": C.IMG_FETCH_PER_DAY[1],
+                                     "risk_limit_image_fetch_per_day_def": C.IMG_FETCH_PER_DAY[0],
                                      "risk_proactive_downscale": data.get("risk_proactive_downscale", False),
                                      "risk_human_pace": data.get("risk_human_pace", True),
                                      "chat_anti_interrupt": data.get("chat_anti_interrupt", True),
@@ -10735,6 +10756,9 @@ def _watch_parent(ppid):
 _APPCFG_PROBE_TTL = 5.0
 _APPCFG_PROBE_CACHE = {}       # 键名 -> (值, 取值时刻)
 _APPCFG_PROBE_LOCK = threading.Lock()
+# 代际号（U1-2）：探测 fn 在锁外跑，reset 可能在半路发生——写回前核对代际，
+# 旧结果不回填（否则旧值顶着新时间戳在缓存里活满一个 TTL）
+_APPCFG_PROBE_GEN = 0
 
 
 def _appcfg_probe(key, fn):
@@ -10744,15 +10768,20 @@ def _appcfg_probe(key, fn):
         hit = _APPCFG_PROBE_CACHE.get(key)
         if hit and now - hit[1] < _APPCFG_PROBE_TTL:
             return hit[0]
+        gen = _APPCFG_PROBE_GEN
     val = fn()
     with _APPCFG_PROBE_LOCK:
-        _APPCFG_PROBE_CACHE[key] = (val, time.time())
+        if gen == _APPCFG_PROBE_GEN:
+            _APPCFG_PROBE_CACHE[key] = (val, time.time())
     return val
 
 
 def _appcfg_probe_reset():
-    """会改探测值的写路径之后立刻调：清缓存，下次 GET 强制重探。"""
+    """会改探测值的写路径之后立刻调：清缓存、递增代际号，下次 GET 强制重探；
+    已经在锁外跑着的旧探测，写回时发现代际变了就不落缓存。"""
+    global _APPCFG_PROBE_GEN
     with _APPCFG_PROBE_LOCK:
+        _APPCFG_PROBE_GEN += 1
         _APPCFG_PROBE_CACHE.clear()
 
 
@@ -10790,6 +10819,16 @@ def task_start(label, fn):
                 _TASKS[tid].update(done=True, ok=False,
                                    result={"ok": False, "error": str(e)[:300]},
                                    phase="error")
+        except BaseException as e:
+            # SystemExit / KeyboardInterrupt 这类也不能让任务卡永远转下去：先照
+            # 失败记录收尾（K3），这两类记完照旧再抛出去，其余记完不外抛
+            with _TASKS_LOCK:
+                _TASKS[tid].update(done=True, ok=False,
+                                   result={"ok": False,
+                                           "error": ("%s: %s" % (type(e).__name__, e))[:300]},
+                                   phase="error")
+            if isinstance(e, (SystemExit, KeyboardInterrupt)):
+                raise
     threading.Thread(target=_run, daemon=True).start()
     return tid
 
