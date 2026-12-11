@@ -13,6 +13,7 @@ import json
 import os
 import pathlib
 import random
+import re
 import shutil
 import sys
 import tempfile
@@ -123,6 +124,37 @@ LOG = []
 def _no_net(*a, **k):
     raise AssertionError("离线冒烟不允许调用模型（未打桩的联网路径）")
 
+
+# ---------------- 分节目录（2026-12-10 整理：只加目录与自检，不动执行顺序） ----------------
+# 下面的用例都在一个大 with 块里按顺序执行，节号就是执行顺序；没有第 16 节（编号
+# 历来跳号，不要重排）。共用夹具在上方（chk / patched / _Stop / NullDaemon /
+# reset_cap / group_msg / read_src / LOG / _no_net），第 14 节之前另有两个节内夹具
+# _cfg_ljc / row。新用例放进对应的节，或者按序号新开一节并在这里补一行。
+# 文件末尾有一段目录自检：节标题还在、只出现一次、先后顺序没乱。
+_ARCH_SECTIONS = [
+    (1, "结构化输出解析"),
+    (2, "桥接成旧协议文本"),
+    (3, "主调用：模型沿用旧习惯输出 [跳过] 不算格式错误"),
+    (4, "后台识图：登记 / 去重"),
+    (5, "后台识图：描述任务"),
+    (6, "观察队列轮询"),
+    (7, "描述线程"),
+    (8, "插件观察记录不外发图链"),
+    (9, "提示词里的图速写"),
+    (10, "处理流程分流（真实 process()）"),
+    (11, "视觉调用重构后行为不变"),
+    (12, "识图模型选择（不打回复链的冷却）"),
+    (13, "daemon：观察记录带图链、不再截到 200"),
+    (14, "追聊 v2"),
+    (15, "主动消息 v2"),
+    (17, "风格不写死：长度、必须回应、表情选项、提示词内容"),
+    (18, "设置页开关（保存路径指向临时文件，不碰真实配置）"),
+    (19, "识图：速写不外泄、识图用谁、对话链归对话链"),
+    (20, "暂停的来源可追溯"),
+    (21, "识图模型留空＝按模型链"),
+    (22, "快修九项（管理接口、画图日志、记忆入库、表情包描述关思考等）"),
+    (23, "机器人 agent 安全七项（保护目录、二次验证、记忆净化等）"),
+]
 
 with patched(A, log_usage=lambda *x, **k: None, _log_context_dump=lambda *x, **k: None,
              out=lambda line: LOG.append(str(line)), search_web=lambda q: ([], "none"),
@@ -2142,6 +2174,22 @@ with patched(A, log_usage=lambda *x, **k: None, _log_context_dump=lambda *x, **k
         (_execs23, _glog23))
 
     shutil.rmtree(_tmp23, ignore_errors=True)   # 用完即清
+
+# 目录自检（2026-12-10）：节标题还在、只出现一次、先后顺序没乱。节标题有两种写法——
+# 「# ---------- N. 主题 ----------」与第 22 / 23 节的「# N. 主题」（都在 with 块内，
+# 缩进恰好四个空格；更深缩进的编号注释不算）。
+_arch_seen = {}
+for _i, _ln in enumerate(pathlib.Path(__file__).read_text(encoding="utf-8").splitlines(), 1):
+    _m = re.match(r"^ {4}# (?:-{10} )?(\d{1,2})\. ", _ln)
+    if _m:
+        _arch_seen.setdefault(int(_m.group(1)), []).append(_i)
+chk("目录 节号集合与目录一致", sorted(_arch_seen) == [n for n, _ in _ARCH_SECTIONS],
+    sorted(_arch_seen))
+chk("目录 每个节标题只出现一次", all(len(v) == 1 for v in _arch_seen.values()),
+    {k: v for k, v in _arch_seen.items() if len(v) != 1})
+chk("目录 节标题按编号先后排列",
+    [v[0] for _k, v in sorted(_arch_seen.items())] == sorted(v[0] for v in _arch_seen.values()))
+chk("目录 没有第 16 节（编号历来跳号）", 16 not in _arch_seen)
 
 print("\n%d 项失败" % len(fails) + (": " + "; ".join(fails) if fails else "（全部通过）"))
 

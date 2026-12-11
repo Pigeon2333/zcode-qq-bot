@@ -141,8 +141,11 @@ PyInstaller 实际要导入的包名 `webview`（发行包名才是 pywebview）
 - qq_config_get / qq_config_set —— 读改回复配置
 - qq_memory_add(scope, id, text) —— 写入长期记忆
 - qq_persona_list / qq_persona_switch —— 人设管理
+- qq_pause(action) —— 暂停或恢复机器人的回复（暂停后群聊和私聊都不回；恢复要用本工具、/qqpause 或管理台的暂停按钮，聊天里说「恢复」不管用；action=pause / resume / toggle，缺省 toggle）
 - qq_task_done(task_file?, result) —— 收件箱任务完成回执（机器人会自动把结果转发主人 QQ）
 - qq_sticker_add(path, desc?) —— 本地图片一键入库表情包 _zcode 池（受「表情包入库」开关门控）
+
+ZCode 输入框旁有机器人状态小指示器（插件扩展每 15 秒刷新：在线/连接中/已暂停/没在运行），点一下用浏览器打开管理台。另有三个斜杠命令：/qq 发消息、/qqstatus 查状态、/qqpause 暂停|恢复。
 
 ## 审阅机器人表现（配合 复盘报告）
 
