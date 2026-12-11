@@ -1,6 +1,6 @@
 {
   "name": "qq-bot",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "QQ 群聊 AI 机器人：人设、指定群友风格模仿、长期记忆、联网搜索、看图、表情包自管理",
   "author": { "name": "HP" },
   "skills": "./skills",
@@ -12,6 +12,45 @@
         "server": "qq-bot",
         "resourceUri": "ui://qq-bot/panel.html",
         "availability": "session"
+      }
+    ]
+  },
+  "extension": {
+    "engines": { "zcode": "^1.0.0" },
+    "main": "./extension/main.cjs",
+    "activationEvents": ["onAvailable"],
+    "contributes": {
+      "commands": [
+        {
+          "id": "open-console",
+          "title": { "zh-CN": "打开机器人管理台", "en-US": "Open QQ bot console" }
+        }
+      ],
+      "views": [
+        {
+          "id": "console",
+          "title": { "zh-CN": "机器人管理台", "en-US": "QQ Bot Console" },
+          "icon": "bot",
+          "scope": "app"
+        }
+      ]
+    }
+  },
+  "slots": {
+    "composer.status": [
+      {
+        "id": "bot-status",
+        "icon": "bot",
+        "title": { "zh-CN": "机器人状态", "en-US": "Bot status" },
+        "target": { "command": "open-console" }
+      }
+    ],
+    "nav.primary": [
+      {
+        "id": "bot-console",
+        "icon": "bot",
+        "title": { "zh-CN": "机器人管理台", "en-US": "QQ Bot Console" },
+        "target": { "view": "console" }
       }
     ]
   }

@@ -4,7 +4,7 @@
     {
       "name": "qq-bot",
       "source": "./qq-bot",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "description": "QQ 群聊 AI 机器人：多人设、长期记忆、表情包、看图生图、任务沙箱、设备操控、主动消息、ZCode 联动",
       "displayName": "QQ 机器人",
       "displayName_i18n": {

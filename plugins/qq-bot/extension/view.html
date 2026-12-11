@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QQ 机器人</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 24px;
+         color: #1f2328; background: #f6f8fa; }
+  .card { max-width: 520px; margin: 0 auto; background: #fff; border: 1px solid #d0d7de;
+          border-radius: 8px; padding: 20px 24px; }
+  h1 { font-size: 18px; margin: 0 0 12px; }
+  p { font-size: 14px; line-height: 1.7; margin: 8px 0; }
+  code { background: #f6f8fa; border: 1px solid #d0d7de; border-radius: 4px;
+         padding: 1px 5px; font-size: 13px; }
+  button { font-size: 14px; padding: 7px 14px; border-radius: 6px;
+           border: 1px solid #d0d7de; background: #f6f8fa; cursor: pointer; }
+  button:hover { background: #eaeef2; }
+  .hint { color: #57606a; font-size: 13px; display: none; margin-top: 10px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>QQ 机器人</h1>
+  <p>完整管理台在「ZCode QQ机器人」桌面窗口里：启停电源、回复模式、人设、表情包、运行日志都在那里。</p>
+  <p>也可以在浏览器打开管理台（默认 <code>http://127.0.0.1:39765/</code>；改过端口以应用设置为准）。本页拿不到访问令牌，浏览器打开后按提示输入令牌即可。</p>
+  <p><button id="open-btn" type="button">在浏览器打开管理台</button></p>
+  <p id="manual-hint" class="hint">浏览器没有放行弹窗，请手动复制上面的地址到浏览器打开。</p>
+</div>
+<script>
+(function () {
+  var btn = document.getElementById("open-btn");
+  var hint = document.getElementById("manual-hint");
+  if (!btn) return;
+  btn.addEventListener("click", function () {
+    var win = null;
+    try {
+      win = window.open("http://127.0.0.1:39765/", "_blank", "noopener");
+    } catch (e) { win = null; }
+    if (!win && hint) hint.style.display = "block";
+  });
+})();
+</script>
+</body>
+</html>
