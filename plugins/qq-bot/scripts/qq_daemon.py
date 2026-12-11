@@ -40,7 +40,7 @@ import urllib.parse
 import uuid
 from collections import defaultdict, deque
 
-from qq_common import econ_active, load_app_config
+from qq_common import IMG_FETCH_PER_DAY, IMG_FETCH_PER_MIN, econ_active, load_app_config
 
 DATA_DIR = os.environ.get("QQBOT_DATA_DIR") or os.path.join(
     os.path.expanduser("~"), ".zcode-qq-bot")
@@ -49,6 +49,11 @@ IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
 MEDIA_SUBDIRS = ("cache/images", "images", "stickers")  # 允许发送的图片所在数据目录子集（images=AI生成图）
 AUDIO_SUBDIRS = ("cache/tts",)  # 允许发送的语音文件（TTS 引擎输出目录）
 AUDIO_EXTS = {".mp3", ".wav", ".silk", ".amr", ".m4a"}
+# 取图 / 收图的几个底层上限（2026-12-10 起集中在这里，取值与从前一致）。每分钟 /
+# 每日的取图次数是设置项的默认值，在 qq_common.IMG_FETCH_PER_MIN / _PER_DAY
+_WS_FRAME_MAX_BYTES = 16 * 1024 * 1024    # 协议端 WebSocket 单帧上限（超过按断线处理）
+_IMG_DOWNLOAD_TIMEOUT = 25                # 借协议端下载一张图的超时（秒）
+_IMG_CACHE_MAX_BYTES = 200 * 1024 * 1024  # 消息图片暂存目录的环形上限（超过按修改时间删最老的一批）
 # 图文合并·历史回捞的续接/指代词：触发的纯文字条自身无图时，命中这些词
 # 说明对话正围着一张最近的图转（图在更早几条里），回看 5 分钟内最近带图
 # 消息并入视觉输入。刻意不含"什么/啥"这类过于泛化的词，防误配；也刻意
@@ -393,7 +398,7 @@ class WSClient:
             length = int.from_bytes(self._read_exact(2), "big")
         elif length == 127:
             length = int.from_bytes(self._read_exact(8), "big")
-        if length > 16 * 1024 * 1024:
+        if length > _WS_FRAME_MAX_BYTES:
             raise ConnectionError("帧过大(%d)" % length)
         mask = self._read_exact(4) if masked else None
         payload = self._read_exact(length) if length else b""
@@ -814,8 +819,8 @@ def extract_message_info(segments, self_id, chat_ctx=("", "")):
                 {"type": t, "keys": sorted(str(k) for k in d.keys())[:8]})
         elif t not in ("text", "at", "image", "forward", "reply", "face",
                        "mface", "json"):
-            # 完全未知的段类型：标记+留键名（下一版精确支持的数据源；
-            # QQ 空间动态转发等新形态靠这个现形——不再静默丢弃）
+            # 完全未知的段类型：标记+留键名（QQ 空间动态转发等新形态靠这个
+            # 现形——不再静默丢弃）
             texts.append("[消息类型:%s]" % str(t)[:20])
             info.setdefault("unknown_segs", []).append(
                 {"type": str(t)[:20], "keys": sorted(str(k) for k in d.keys())[:8]})
@@ -1600,8 +1605,9 @@ class Daemon:
 
     def _prev_substantive(self, chat_type, chat_id, user_id, within=120):
         """同发送者 within 秒内最后一条有实质内容的消息（裸@补内容用）。
-        跳过机器人自己的消息与空占位（纯@/表情/语音/无图的图占位）；
-        历史按时间追加，倒序扫到超窗即止。"""
+        跳过机器人自己的消息、合并转发记录行与空占位（纯@/表情/语音/无图的
+        图占位）；历史按时间追加，倒序扫到超窗即止。带转发记录的行只算
+        TA 自己写在记录前面的那段字、不带图。"""
         key = "%s_%s" % (chat_type, chat_id)
         now = time.time()
         with self.lock:
@@ -1613,7 +1619,18 @@ class Daemon:
                     str(rec.get("sender_id") or "") != str(user_id):
                 continue
             txt = str(rec.get("text") or "").strip()
-            has_img = bool(rec.get("image_urls"))
+            imgs = rec.get("image_urls")
+            _fi = txt.find(_FWD_TEXT_PREFIX)
+            if _fi >= 0:
+                # 合并转发记录不算实质内容（2026-12-10）：展平后的记录行是
+                # 记录内部的话、image_urls 是记录内部的图——并进裸@会把记录里
+                # 的话和图当成 TA 刚说的（同历史回捞 / 等到了就接上的既有豁免）。
+                # 「自己的字 + 转发记录」的复合行（两处写入点都把 TA 自己的字放在
+                # 展平文字前面）只取记录之前 TA 自己的那段字；图不取——分不清
+                # 哪张是 TA 自己发的、哪张是记录里的。历史里的那一条不改动。
+                txt, imgs = txt[:_fi].strip(), None
+                rec = dict(rec, text=txt, image_urls=[])
+            has_img = bool(imgs)
             if not has_img and (not txt or txt in ("[表情]", "[语音]", "[图片]")
                                 or txt.startswith("@")):
                 continue
@@ -2634,9 +2651,9 @@ class Daemon:
         cfg = self._reply_config()
         if cfg.get("risk_limit_image_fetch", True):
             lim_min = _img_fetch_limit(
-                cfg, "risk_limit_image_fetch_per_min", 10, 1000)
+                cfg, "risk_limit_image_fetch_per_min", *IMG_FETCH_PER_MIN)
             lim_day = _img_fetch_limit(
-                cfg, "risk_limit_image_fetch_per_day", 150, 100000)
+                cfg, "risk_limit_image_fetch_per_day", *IMG_FETCH_PER_DAY)
             now = time.time()
             with self.lock:
                 win = self._img_fetch_window.setdefault("m", [])
@@ -2653,7 +2670,7 @@ class Daemon:
                 win.append(now)
                 self._img_fetch_day["n"] += 1
         try:
-            r = self._call_action("download_file", {"url": u}, timeout=25)
+            r = self._call_action("download_file", {"url": u}, timeout=_IMG_DOWNLOAD_TIMEOUT)
         except Exception as e:
             return {"ok": False, "error": "下载失败：%s" % e}
         src = str((r or {}).get("file") or "")
@@ -2669,14 +2686,14 @@ class Daemon:
                 + os.path.splitext(src)[1].lower()[:5] or ".img")
             if not os.path.isfile(dst):
                 _sh.copyfile(src, dst)
-            # 环形上限 200MB：超了按 mtime 删最老（每下载一次最多清一轮）
+            # 环形上限：超了按 mtime 删最老（每下载一次最多清一轮）
             try:
                 items = [(os.path.getmtime(os.path.join(dst_dir, f)),
                           os.path.join(dst_dir, f), f)
                          for f in os.listdir(dst_dir)
                          if os.path.isfile(os.path.join(dst_dir, f))]
                 total = sum(os.path.getsize(p) for _m, p, _f in items)
-                if total > 200 * 1024 * 1024:
+                if total > _IMG_CACHE_MAX_BYTES:
                     for _m, p, _f in sorted(items)[:-int(len(items) * 0.3)]:
                         try:
                             os.remove(p)

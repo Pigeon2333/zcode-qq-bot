@@ -286,6 +286,36 @@ r9 = d9.get_image_file("https://img.example/h_new.jpg")
 chk("L9b 同一实例、文件改 per_min=0 后下一条即放行（热读取，非缓存实例化时读的旧值）",
     r9 == {"ok": False, "error": "NapCat 未返回本地文件"}, r9)
 
+# ================= L10 默认值与上限的出处（2026-12-10 把散落的字面值收拢；取值不许变） =================
+
+import inspect as _inspect
+import qq_common as _C10
+_gif_src = _inspect.getsource(D.Daemon.get_image_file)
+chk("L10a 取图限频的默认值 / 上限在 qq_common 一处：每分钟 (10, 1000)、每日 (150, 100000)",
+    _C10.IMG_FETCH_PER_MIN == (10, 1000)
+    and _C10.IMG_FETCH_PER_DAY == (150, 100000),
+    (_C10.IMG_FETCH_PER_MIN, _C10.IMG_FETCH_PER_DAY))
+chk("L10b get_image_file 用的是 qq_common 那一份（函数体里不再写死 10 / 150 / 1000 / 100000）",
+    "*IMG_FETCH_PER_MIN" in _gif_src and "*IMG_FETCH_PER_DAY" in _gif_src
+    and "10, 1000" not in _gif_src and "150, 100000" not in _gif_src, _gif_src[:400])
+chk("L10c 收图的三个底层上限取了名字、取值不变：单帧 16MB、下载超时 25 秒、暂存环形上限 200MB",
+    D._WS_FRAME_MAX_BYTES == 16 * 1024 * 1024 and D._IMG_DOWNLOAD_TIMEOUT == 25
+    and D._IMG_CACHE_MAX_BYTES == 200 * 1024 * 1024,
+    (D._WS_FRAME_MAX_BYTES, D._IMG_DOWNLOAD_TIMEOUT, D._IMG_CACHE_MAX_BYTES))
+chk("L10d get_image_file 的下载超时与环形上限用的是那两个名字（函数体里不再写死 25 与 200MB）",
+    "timeout=_IMG_DOWNLOAD_TIMEOUT" in _gif_src
+    and "total > _IMG_CACHE_MAX_BYTES" in _gif_src, "")
+with open(os.path.join(os.path.dirname(os.path.abspath(D.__file__)),
+                       "qq_admin_ui.py"), "r", encoding="utf-8") as _f_ui:
+    _ui_src = _f_ui.read()
+chk("L10e 管理台显示默认值与保存钳制也引 qq_common 那一份（不再写死 10 / 150）",
+    _ui_src.count("C.IMG_FETCH_PER_MIN") >= 4 and _ui_src.count("C.IMG_FETCH_PER_DAY") >= 4
+    and '"risk_limit_image_fetch_per_min", 10' not in _ui_src
+    and '"risk_limit_image_fetch_per_day", 150' not in _ui_src
+    and "data[\"risk_limit_image_fetch_per_min\"] = 10" not in _ui_src
+    and "data[\"risk_limit_image_fetch_per_day\"] = 150" not in _ui_src,
+    (_ui_src.count("C.IMG_FETCH_PER_MIN"), _ui_src.count("C.IMG_FETCH_PER_DAY")))
+
 # ================= 收尾 =================
 
 rm_rc()

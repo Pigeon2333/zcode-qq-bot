@@ -148,6 +148,62 @@ chk("G 纯图上一条：图并入裸@",
     len(g) == 1 and g[0].get("image_urls") == ["https://x/cat.jpg"]
     and (g[0].get("bare_at_prev") or {}).get("text") == "[图片]")
 
+# ---------- H: 上一条是合并转发记录（记录内部的图不并入） ----------
+# 记录行：text 带展平前缀、image_urls 是记录内部的图（与入史形态一致）。
+# 裸@补内容此前只跳过空占位，把记录内部的图并进了裸@、还把展平后的记录行
+# 当成 TA 刚说的话（2026-12-10 总盘点查出；邻近图并入 / 历史回捞早有同款豁免）。
+d.mem_history["group_%s" % GID].clear()
+_fwd_text = D._forward_flattened_text(["甲: [图片]", "乙: 看这个"])
+d.mem_history["group_%s" % GID].append({
+    "ts": time.time() - 3, "message_id": "fwd1", "sender_id": UID,
+    "sender_name": "zhaoben", "is_bot": False, "text": _fwd_text,
+    "image_urls": ["https://x/in1.jpg", "https://x/in2.jpg"]})
+r = d._prev_substantive("group", GID, UID)
+chk("H 转发记录行不算实质内容（窗口内没有别的→None）", r is None)
+d.mem_history["group_%s" % GID].insert(0, {
+    "ts": time.time() - 20, "message_id": "real1", "sender_id": UID,
+    "sender_name": "zhaoben", "is_bot": False, "text": "记录前说的真话",
+    "image_urls": []})
+r = d._prev_substantive("group", GID, UID)
+chk("H 越过记录行取到更早的实质消息",
+    bool(r) and r.get("text") == "记录前说的真话")
+ingest("", at_me=True)
+time.sleep(3.5)
+items = drain_inbox()
+h = [x for x in items if x.get("trigger_reason") == "at"]
+chk("H 裸@不并入记录内部的图、上一条取记录前那句",
+    len(h) == 1 and not h[0].get("image_urls")
+    and (h[0].get("bare_at_prev") or {}).get("text") == "记录前说的真话")
+
+# ---------- H2–H4: 复合行（TA 自己的字 + 转发记录） ----------
+# 两处写入点都把 TA 自己的字放在展平文字前面（txt 不以前缀开头）：以前整条被当成
+# 实质内容，记录内部的图照样并进裸@。现在只取记录之前 TA 自己的字，图不取。
+d.mem_history["group_%s" % GID].clear()
+_comp_text = "看这个\n" + D._forward_flattened_text(["甲: [图片]", "乙: 第二行"])
+_comp_rec = {"ts": time.time() - 3, "message_id": "fwd2", "sender_id": UID,
+             "sender_name": "zhaoben", "is_bot": False, "text": _comp_text,
+             "image_urls": ["https://x/in1.jpg"]}
+d.mem_history["group_%s" % GID].append(_comp_rec)
+r = d._prev_substantive("group", GID, UID)
+chk("H2 复合行：只取记录之前 TA 自己的字、不带图",
+    bool(r) and r.get("text") == "看这个" and not r.get("image_urls")
+    and r.get("message_id") == "fwd2")
+chk("H2' 历史里的那一条没被改（补内容只读历史）",
+    _comp_rec["text"] == _comp_text and _comp_rec["image_urls"] == ["https://x/in1.jpg"])
+ingest("", at_me=True)
+time.sleep(3.5)
+items = drain_inbox()
+h2 = [x for x in items if x.get("trigger_reason") == "at"]
+chk("H3 裸@只并入 TA 自己的字（「看这个」），转发记录内部的图不并入",
+    len(h2) == 1 and not h2[0].get("image_urls")
+    and (h2[0].get("bare_at_prev") or {}).get("text") == "看这个")
+d.mem_history["group_%s" % GID].clear()
+d.mem_history["group_%s" % GID].append({
+    "ts": time.time() - 3, "message_id": "fwd3", "sender_id": UID, "sender_name": "zhaoben",
+    "is_bot": False, "text": "  \n" + _fwd_text, "image_urls": ["https://x/in1.jpg"]})
+chk("H4 复合行里 TA 自己的字只有空白：整条不算实质内容（None）",
+    d._prev_substantive("group", GID, UID) is None)
+
 print()
 print("失败 %d 项: %s" % (len(fails), fails) if fails else "全部通过 ✓")
 shutil.rmtree(_SMOKE_OWN_DATA_DIR, ignore_errors=True)
