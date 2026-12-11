@@ -790,7 +790,14 @@ class DaemonClient:
             for _i in (ids or []):
                 barrier.mark_done(_i)
             return {"deferred": True}
-        return self._request("POST", "/ack", {"ids": ids})
+        try:
+            r = self._request("POST", "/ack", {"ids": ids})
+        except Exception:
+            _ack_failed(ids)       # 没送到：记进补发名单（见 _ACK_RETRY）
+            raise
+        if not _ack_ok(r):
+            _ack_failed(ids)       # 回包不是 ok（以前不查，也被当成送到了）
+        return r
 
     def status(self):
         r = self._request("GET", "/status")
@@ -3127,6 +3134,9 @@ def fav_pool_name():
         return ""
 
 
+_STICKER_MENU_CAP_UNLIMITED = 0    # 「不限」哨兵（A4-6 收拢）：0＝每库不设上限，
+# 设了 sticker_menu_cap 上限才截断（2026-12-03 用户裁决；取值口径见
+# sticker_menu_cap，消费点在 sticker_menu 的截断比较）
 def sticker_menu_cap():
     """每库最多注入张数（2026-12-03 用户裁决：默认不限＝0，设了上限才截断）。
     口径照 qq_daemon._img_fetch_limit：None/布尔 → 0；int() 失败 → 0（全出）；
@@ -3134,13 +3144,13 @@ def sticker_menu_cap():
     "abc" → 0、true → 0——与管理台 GET/POST 的 int() 口径一致。"""
     raw = load_json_const(REPLY_CONFIG_PATH, {}).get("sticker_menu_cap")
     if raw is None or isinstance(raw, bool):
-        return 0
+        return _STICKER_MENU_CAP_UNLIMITED
     try:
         v = int(raw)
     except (TypeError, ValueError):
-        return 0
+        return _STICKER_MENU_CAP_UNLIMITED
     if v < 0:
-        return 0
+        return _STICKER_MENU_CAP_UNLIMITED
     return min(v, _STICKER_MENU_CAP_MAX)
 
 
@@ -3171,12 +3181,12 @@ def _sticker_file_from_name(name):
     return path if os.path.isfile(path) else None
 
 
-def _sticker_backfill_ids(data):
-    """给缺整数 id 的条目确定性补号（与 qq_mcp_server._zc_pool_backfill_ids
-    同一规则——两个进程各自算、结果相同，先后写也落同一个号）：对每个
+def _sticker_apply_ids(data):
+    """确定性补号规则应用到一个表情库 dict（纯内存计算，不落盘）：对每个
     items 是 list 的池，nxt = max(池 next_id（非整数忽略）, 现有最大整数
     id+1, 1)，按列表顺序给每个 id 不是整数的条目 id=nxt 再自增，最后回写
-    next_id。有变化才落盘（尽力而为：写失败不影响这次用内存里的号）。"""
+    next_id。返回是否有变化。（A1-2：自 _sticker_backfill_ids 拆出，规则
+    一个字没动，与 qq_mcp_server._zc_pool_backfill_ids 仍同口径。）"""
     changed = False
     for pool, pd in data.items():
         if not isinstance(pd, dict) or not isinstance(pd.get("items"), list):
@@ -3197,9 +3207,46 @@ def _sticker_backfill_ids(data):
         if not _sticker_entry_id_ok(pd.get("next_id")) or cur != pd["next_id"]:
             pd["next_id"] = cur
             changed = True
+    return changed
+
+
+def _sticker_fresh_data():
+    """绕过签名缓存直读磁盘上的最新 stickers.json（补号写路径锁内重读用——
+    缓存里可能还挂着别的调用方同拿的那份对象，直读才能看到别的进程刚落盘的
+    内容）。读不到或不是 dict 返回 None。"""
+    try:
+        with open(STICKERS_PATH, "r", encoding="utf-8") as f:
+            fresh = json.loads(f.read() or "{}")
+    except (OSError, ValueError):
+        return None
+    return fresh if isinstance(fresh, dict) else None
+
+
+_STICKER_BACKFILL_LOCK = threading.Lock()
+
+
+def _sticker_backfill_ids(data):
+    """给缺整数 id 的条目确定性补号（与 qq_mcp_server._zc_pool_backfill_ids
+    同一规则——两个进程各自算、结果相同，先后写也落同一个号）。有变化才
+    落盘（尽力而为：写失败不影响这次用内存里的号）。
+    A1-2：落盘前加模块级线程锁——锁内 重读磁盘最新 stickers.json、把同一
+    规则补到最新内容上、再整份写回。本进程内的菜单/查找（聊天热路径）与补号
+    写盘同时进来时不重号、不丢写：另一进程（MCP 入库等）在本进程读-改间隙新落
+    的条目不会被旧快照整份覆盖；对快照的补号（纯计算）照旧在锁外，没有缺号
+    条目（不写盘）时根本不进锁。这把锁只管本进程的线程：管理台进程的
+    GET /api/stickers 用的是管理台自己那份同规则的补号，不在射程内——跨进程
+    不重号靠的是两边规则确定、算出同一个号；跨进程的整份写回仍有毫秒级的
+    丢写残余窗口（写同一个文件的还有管理台的用户编辑、描述回写、MCP 入库）。"""
+    changed = _sticker_apply_ids(data)
     if changed:
         try:
-            write_const(STICKERS_PATH, json.dumps(data, ensure_ascii=False, indent=2))
+            with _STICKER_BACKFILL_LOCK:
+                fresh = _sticker_fresh_data()
+                payload = data
+                if fresh is not None:
+                    _sticker_apply_ids(fresh)
+                    payload = fresh
+                write_const(STICKERS_PATH, json.dumps(payload, ensure_ascii=False, indent=2))
         except Exception as e:
             out("AGENT_STICKER_BACKFILL_FAIL %r" % e)
     return changed
@@ -3247,7 +3294,7 @@ def sticker_menu(active_persona=""):
             for it in items:
                 if not _sticker_entry_id_ok(it.get("id")):
                     continue
-                if cap > 0 and shown >= cap:
+                if cap > _STICKER_MENU_CAP_UNLIMITED and shown >= cap:
                     break
                 shown += 1
                 rows.append("id=%s tags=%s desc=%s（%s）" % (
@@ -5514,10 +5561,15 @@ def _topic_remember(msg, reply_text):
                 _TOPIC_LAST.pop(k, None)
     except Exception:
         pass
+# 2026-12-11 收窄：关键词去掉「戳我」。824 条评测回复里这条规则一共命中 4 次，
+# 全是误伤——「咦，怎么光戳我？」「又戳我，无事献殷勤？」这类正常回复的首句被
+# 整句吞掉（占戳一戳回复的 4/31），真泄漏 0 次；线上出站同一道网 637 次回复
+# 也是 0 次。原始泄漏「被戳就回应，短句娇嗔。」靠「就回应 / 娇嗔 / 短句」仍能
+# 命中。daemon 出站那份必须与这份逐字相同（有冒烟钉着）。
 _STRATEGY_LEAD_RE = re.compile(
     r"^[^\n。！？]{0,26}?"
     r"(?:就回应|要回应|就回他|就回她|娇嗔|短句|撒娇|卖萌|怼回去|直接回"
-    r"|简单回|戳我|说了句|回答他|回复他|回应一下)"
+    r"|简单回|说了句|回答他|回复他|回应一下)"
     r"[^\n。！？]{0,26}?(?:。|！|？)[ \t\n]*(?=\S)")
 
 
@@ -5541,11 +5593,17 @@ def parse_reply(text, keep_actions=False):
         text = _strip_action_lines(text)    # 动作行兜底：整行剥，绝不泄漏
     # 句首「行动策略」句（2026-11-19 戳一戳实测：模型把思考写成正文开头
     # "被戳就回应，短句娇嗔。yinkui戳我。"）。daemon 出站还有一道同款兜底。
+    # 剥了就记一行（只记剥了几句，不记内容）——这道网以前是静默的，
+    # 「还该不该留」只能靠 daemon 那道网的数据，而 daemon 看到的是这里剥剩的。
+    _sl_n = 0
     for _ in range(2):
         _ms = _STRATEGY_LEAD_RE.match(text)
         if not _ms:
             break
         text = text[_ms.end():]
+        _sl_n += 1
+    if _sl_n:
+        out("AGENT_STRATEGY_LEAD_STRIP n=%d" % _sl_n)
     # [回应:id] 泄漏兜底（2026-11-12 实测：追聊/主动消息/连贯性重试路径
     # 不走主路径的标记剥离，[回应:63] 原样进群）。主路径在 parse 前已剥并
     # 执行表情动作，这里只是兜网；裸标记剥掉不影响正文。
@@ -9664,14 +9722,19 @@ def _tool_actions_closing(actions):
 
 
 _DONE_URL = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://\S+")
-_DONE_MAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+")
-_DONE_PATH_START = re.compile(r"[A-Za-z]:[\\/]|\\\\")      # 盘符 / 网络路径的起头
-_DONE_PATHLIKE = re.compile(       # 带分隔符的 ASCII 小段：相对路径、类 Unix 路径（src/a.py、/home/u/x）；
-    # 后面的小段至少两个字符、不带点起头的小段以字母开头——「MB/s」「y/n」「1/2」这类不算
-    r"(?<![A-Za-z0-9_.\-])(?:(?:\.{1,2}[\\/]|/)[A-Za-z0-9_.\-]+(?:[\\/][A-Za-z0-9_.\-]+)+"
+_DONE_MAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*")
+_DONE_PATH_START = re.compile(r"[A-Za-z]:[\\/]|\\\\|//")   # 盘符 / 网络路径的起头
+_DONE_PATHLIKE = re.compile(       # 带分隔符的 ASCII 小段：相对路径、类 Unix 路径（src/a.py、/home/u/x，
+    # ./x.py、/x.py 这类单段也算）；第一支是 ./ ../ 起头、段数不限，第二支是以 /
+    # 起头、第一段里要有字母（段数不限）——「MB/s」「y/n」「1/2」与「已处理 3 /10」
+    # 这类计数写法不算；第三支后面的小段至少两个字符、不带点起头的小段以字母开头
+    r"(?<![A-Za-z0-9_.\-])(?:\.{1,2}[\\/][A-Za-z0-9_.\-]+(?:[\\/][A-Za-z0-9_.\-]+)*"
+    r"|/[A-Za-z0-9_.\-]*[A-Za-z_][A-Za-z0-9_.\-]*(?:[\\/][A-Za-z0-9_.\-]+)*"
     r"|[A-Za-z_][A-Za-z0-9_.\-]*(?:[\\/][A-Za-z0-9_.\-]{2,})+)")
 _DONE_IPV4 = re.compile(r"(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?(?![\d.])")
-_DONE_STOP = " \t'\"，。；、（）()"    # 路径扫描遇到这些就停（空白、引号、中文标点）
+_DONE_STOP = " \t'\"`，。；、（）()「」《》〈〉"
+# 路径扫描遇到这些就停（空白、引号与反引号、中文标点、直角引号与书名号——
+# 闭合符不进占位、它后面的正文不再跟着被吞）
 
 
 def _mask_win_paths(s):
@@ -13060,15 +13123,59 @@ def _daily_review_once(daemon):
         % (done, skip, err, len(notes)))
 
 
-def _backup_data(on_progress=None):
-    """每日数据快照：按统一清单（用户可在备份设置勾选范围）复制到配置目录
-    （空=默认 backups/），保留天数与份数双条件清理。密钥类文件不备份。
-    on_progress(pct, msg)（A-4，2026-12-10）：按清单逐项（整目录按目录）上报
-    进度——pct 是 0–100 的整数、严格递增（0=开始，100=完成），msg 是一两句
-    中文（如「正在备份 长期记忆」，组名取 qq_common.BACKUP_GROUPS 的 label）；
-    回调抛的异常只吞不影响备份本身。返回 {"ok": True, "files": <条目数>,
-    "dir": <备份目录>}；失败 {"ok": False, "error": <一句话，不含内部路径>}，
-    真实异常只进 AGENT_BACKUP_FAIL 日志。不传回调的旧调用方行为不变。"""
+try:
+    import msvcrt
+except ImportError:      # 非 Windows：没有 msvcrt，退化成只有进程内线程锁
+    msvcrt = None
+
+_BACKUP_THREAD_LOCK = threading.Lock()
+_BACKUP_LOCK_PATH = os.path.join(DATA_DIR, "backups", ".backup.lock")
+_BACKUP_LOCK_WAIT = 600.0   # 跨进程锁最长等待（秒）：对方备份完会释放，不该无限等
+
+
+def _backup_lock_acquire():
+    """跨进程备份锁（A4-5）：Windows 下锁常驻锁文件（DATA_DIR/backups/
+    .backup.lock，agent 进程与管理台 ui 进程算出同一路径）的一个字节
+    （msvcrt.locking LK_NBLCK 轮询等待，上限 _BACKUP_LOCK_WAIT 秒；fd 关闭/
+    进程退出时系统自动释放，不会留死锁）。拿到返回 fd（int），等待超时返回
+    None。非 Windows（没有 msvcrt）返回 -1 占位＝不做跨进程锁，只剩进程内
+    线程锁。"""
+    if msvcrt is None:
+        return -1
+    try:
+        os.makedirs(os.path.dirname(_BACKUP_LOCK_PATH), exist_ok=True)
+        fd = os.open(_BACKUP_LOCK_PATH, os.O_CREAT | os.O_RDWR)
+    except OSError:
+        return -1               # 锁文件建不出来：不挡备份（尽力而为）
+    deadline = time.time() + _BACKUP_LOCK_WAIT
+    while True:
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return fd
+        except OSError:
+            if time.time() >= deadline:
+                os.close(fd)
+                return None
+            time.sleep(0.25)
+
+
+def _backup_lock_release(fd):
+    """释放并关掉跨进程备份锁（超时路径的 None 与非 Windows 的 -1 占位直接过）。"""
+    if fd is None or fd < 0:
+        return
+    try:
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def _backup_data_run(on_progress=None):
+    """一次实际的备份执行（_backup_data 拿到进程内与跨进程锁后调用）：清单、
+    复制、双条件清理与返回值形状照旧。"""
     import shutil
     cfg = C.load_app_config()
     names = C.backup_files_for(cfg)
@@ -13142,6 +13249,33 @@ def _backup_data(on_progress=None):
         # 真实异常（含路径细节）只进日志；返回给界面进程的 error 不暴露路径
         out("AGENT_BACKUP_FAIL %r" % e)
         return {"ok": False, "error": "备份失败：写入备份目录时出错，详见运行日志 AGENT_BACKUP_FAIL"}
+
+
+def _backup_data(on_progress=None):
+    """每日数据快照：按统一清单（用户可在备份设置勾选范围）复制到配置目录
+    （空=默认 backups/），保留天数与份数双条件清理。密钥类文件不备份。
+    on_progress(pct, msg)（A-4，2026-12-10）：按清单逐项（整目录按目录）上报
+    进度——pct 是 0–100 的整数、严格递增（0=开始，100=完成），msg 是一两句
+    中文（如「正在备份 长期记忆」，组名取 qq_common.BACKUP_GROUPS 的 label）；
+    回调抛的异常只吞不影响备份本身。返回 {"ok": True, "files": <条目数>,
+    "dir": <备份目录>}；失败 {"ok": False, "error": <一句话，不含内部路径>}，
+    真实异常只进 AGENT_BACKUP_FAIL 日志。不传回调的旧调用方行为不变。
+    A4-5：进程内线程锁包全程；其内再拿跨进程备份锁（Windows 下锁
+    DATA_DIR/backups/.backup.lock 的一个字节，轮询等待上限 _BACKUP_LOCK_WAIT
+    秒，fd 关闭/进程退出时系统自动释放、不留死锁）——agent 的每日备份与管理台
+    「立即备份」（ui 进程 import 本模块后调这里）两进程同时写同一个备份目录时
+    串行；等待超时按既有形状返回 {"ok": False, "error": "另一个备份正在进行，
+    请稍后再试"}。非 Windows（无 msvcrt）退化为只有线程锁。备份内容、目录
+    命名、成功返回值都不变。"""
+    with _BACKUP_THREAD_LOCK:
+        fd = _backup_lock_acquire()
+        if fd is None:
+            out("AGENT_BACKUP_FAIL %r" % "等备份锁超时：另一个备份正在进行，请稍后再试")
+            return {"ok": False, "error": "另一个备份正在进行，请稍后再试"}
+        try:
+            return _backup_data_run(on_progress)
+        finally:
+            _backup_lock_release(fd)
 
 
 def _logs_autoclean():
@@ -13380,15 +13514,18 @@ class _AckBarrier(object):
         with self._send_lock:           # 放行串行化：水位序列严格递增
             with self._lock:
                 seg_max = None
+                seg_ids = []
                 while self._dispatched and self._dispatched[0] in self._done:
                     x = self._dispatched.pop(0)
                     self._dispatched_set.discard(x)
                     self._done.discard(x)
                     seg_max = x         # 这一段里最大的编号（=水位）
+                    seg_ids.append(x)
                     if self._on_release is not None:
                         self._on_release(x)
             if seg_max is None:
                 return
+            _r = None
             try:
                 # 坑：放行可能发生在工作线程的 process() 内部（process 提前
                 # 发确认触发），那一刻本线程的截流标记 _ACK_TLS.barrier 还挂
@@ -13399,13 +13536,19 @@ class _AckBarrier(object):
                 _prev_barrier = getattr(_ACK_TLS, "barrier", None)
                 _ACK_TLS.barrier = None
                 try:
-                    self._daemon.ack([seg_max])
+                    _r = self._daemon.ack([seg_max])
                 finally:
                     _ACK_TLS.barrier = _prev_barrier
             except Exception as e:
-                # 发送失败：这段编号已完成是真，屏障不再持有；daemon 侧未
-                # ack，重启后会重投（或被更高编号的放行盖上——语义仍正确）
                 out("AGENT_ACK_RELEASE_FAIL id=%s %r" % (seg_max, e))
+            if _ack_ok(_r):
+                _ack_sent_upto(seg_max)    # 这个水位送到了：不比它大的待补编号一并解除
+            else:
+                # 没送到（抛异常，或回包不是 ok——以前只认异常，daemon 回
+                # ok:false 也被当成送到了、这段编号直接丢掉）。这段编号已完成
+                # 是真，屏障不再持有；记进补发名单，收件循环每轮补发，送到了
+                # 才解除，在那之前这些编号不重派（见 _ACK_RETRY）。
+                _ack_failed(seg_ids or [seg_max])
 
 
 _ACK_BARRIER = None   # 按序确认屏障单例（并行模式懒创建）。换调度器实例时不清：
@@ -13428,20 +13571,139 @@ def _ack_barrier_for(daemon):
     return _ACK_BARRIER
 
 
+def _sched_idle(s):
+    """调度器实例此刻没有排队、没有在执行的任务（快照看不了按「没空」算）。"""
+    try:
+        return all(v.get("queued", 0) == 0 and not v.get("running")
+                   for v in s.snapshot().values())
+    except Exception:
+        return False
+
+
 def _sched_drain_if_any():
     """配置改回 1（逐个处理）时把残留的调度器实例排空后弃置。"""
     s = _SCHED.get("s")
     if s is None:
         return
-    try:
-        idle = all(v.get("queued", 0) == 0 and not v.get("running")
-                   for v in s.snapshot().values())
-    except Exception:
-        idle = False
-    if idle:
+    if _sched_idle(s):
         s.close()
         _SCHED.pop("s", None)
         out("AGENT_SCHED_OFF（改回逐个处理，实例已排空弃置）")
+
+
+_SCHED_DRAIN_LOGGED = [0.0]   # 上次记「等调度器排空」的时刻（降频用）
+
+
+def _sched_drain_wait_log():
+    """并发数已改回 1、调度器还没排空：每 30 秒记一行。某个会话的任务卡死时，
+    一轮轮的「本轮不派发」在日志里留得下痕迹，不至于静默停派。会话键打码。"""
+    now = time.monotonic()
+    if now - _SCHED_DRAIN_LOGGED[0] < 30.0:
+        return
+    _SCHED_DRAIN_LOGGED[0] = now
+    try:
+        s = _SCHED.get("s")
+        busy = ", ".join(
+            "%s 排队%d%s" % ("主人通道" if k == "__owner__" else _mask_key_tail(k),
+                             v.get("queued", 0), " 在执行" if v.get("running") else "")
+            for k, v in s.snapshot().items() if v.get("queued", 0) or v.get("running")) \
+            or "（快照里没有在途任务）"
+    except Exception:
+        busy = "快照取不到"
+    out("AGENT_SCHED_DRAIN_WAIT（并发数已改回 1，等调度器排空后切换）%s" % busy)
+
+
+# ---- 没送到的确认（补发） ----
+# 确认没送到 daemon（连接不上、超时、回包不是 ok）时，消息在 daemon 那边仍是
+# 「没确认」，下轮会被拉回来重处理、重复回复。2026-12-11 隔离压测（确认接口坏
+# 5 秒）实测：并行路径里屏障把回包 ok:false 也当成送到了、这段编号直接丢掉，
+# 丢了确认的编号靠 _DONE_RECENT 先跳过，TTL 一过照样重派（重复回复），期间
+# 这些编号还占满拉取窗口、新消息停摆；逐个处理路径没有保险，下一轮就重复。
+# 现在：确认没送到就记进这里，收件循环每轮拉收件箱之前先补发一次（带最大的
+# 那个编号——daemon 的确认是水位，带最大编号等于这一段都确认了），送到了才
+# 解除；还在名单上的编号不重派。放弃条件：_ACK_RETRY_TTL 秒内一直送不出去
+# （daemon 的控制口坏了那么久）→ 放弃、照旧走「没确认就重处理」，不无限等。
+_ACK_RETRY_LOCK = threading.Lock()
+_ACK_RETRY = {"ids": set(),      # 确认没送到的消息编号（字符串）
+              "max": None,       # 其中最大的编号（补发带它）
+              "since": 0.0,      # 这一波最早一次没送到的时刻（放弃用）
+              "fails": 0}        # 连续补送失败次数（日志降频用）
+_ACK_RETRY_TTL = 300.0
+
+
+def _ack_ok(r):
+    return isinstance(r, dict) and r.get("ok") is True
+
+
+def _ack_failed(ids):
+    """把没送到的确认记下来（这些编号在 daemon 那边仍算没确认）。"""
+    ks = [_AckBarrier._k(i) for i in (ids or [])]
+    ks = [k for k in ks if isinstance(k, int)]
+    if not ks:
+        return
+    with _ACK_RETRY_LOCK:
+        if _ACK_RETRY["max"] is None:
+            _ACK_RETRY["since"] = time.monotonic()
+            _ACK_RETRY["fails"] = 0
+        _ACK_RETRY["ids"].update(str(k) for k in ks)
+        _ACK_RETRY["max"] = max(_ACK_RETRY["max"] or 0, max(ks))
+
+
+def _ack_sent_upto(maxid):
+    """不大于 maxid 的确认已经送到（补发成功，或屏障后来放行了更高的水位）：
+    从名单里解除；名单空了这一波结束。"""
+    if not isinstance(maxid, int):
+        return      # 编号不是整数（评测一类的非 daemon 编号）：名单里只放整数编号，无从解除
+    with _ACK_RETRY_LOCK:
+        _ACK_RETRY["ids"] = set(k for k in _ACK_RETRY["ids"]
+                                if not (k.isdigit() and int(k) <= maxid))
+        if not _ACK_RETRY["ids"]:
+            _ACK_RETRY.update(max=None, since=0.0, fails=0)
+
+
+def _ack_retry_owed(mid):
+    """这个编号的确认还在补送名单上（调用方据此不重处理）。"""
+    with _ACK_RETRY_LOCK:
+        return mid in _ACK_RETRY["ids"]
+
+
+def _ack_retry_giveup():
+    """超过 TTL 一直送不出去：放弃这一波，名单清空（这些编号照旧按没确认重处理）。"""
+    with _ACK_RETRY_LOCK:
+        mx, n = _ACK_RETRY["max"], len(_ACK_RETRY["ids"])
+        _ACK_RETRY.update(ids=set(), max=None, since=0.0, fails=0)
+    out("AGENT_ACK_RETRY_GIVEUP max=%s n=%d ttl=%ds（一直送不出去，这些编号照旧按没确认重处理）"
+        % (mx, n, int(_ACK_RETRY_TTL)))
+
+
+def _ack_retry_flush(daemon):
+    """收件循环每轮先调：有没送到的确认就补发一次。返回这一轮有没有试。
+    自己吞异常（补送失败不能影响收件循环）。直接走 daemon._request，不过
+    DaemonClient.ack——那会被工作线程的截流标记交回屏障，也会再记一次失败。"""
+    with _ACK_RETRY_LOCK:
+        mx, since, n = _ACK_RETRY["max"], _ACK_RETRY["since"], len(_ACK_RETRY["ids"])
+    if mx is None:
+        return False
+    if time.monotonic() - since >= _ACK_RETRY_TTL:
+        _ack_retry_giveup()
+        return False
+    ok, err = False, ""
+    try:
+        ok = _ack_ok(daemon._request("POST", "/ack", {"ids": [mx]}))
+        if not ok:
+            err = "回包不是 ok"
+    except Exception as e:
+        err = repr(e)[:80]
+    if ok:
+        _ack_sent_upto(mx)
+        out("AGENT_ACK_RETRY_OK max=%s n=%d" % (mx, n))
+        return True
+    with _ACK_RETRY_LOCK:
+        _ACK_RETRY["fails"] += 1
+        fails = _ACK_RETRY["fails"]
+    if fails == 1 or fails % 60 == 0:
+        out("AGENT_ACK_RETRY_FAIL max=%s n=%d fails=%d %s" % (mx, n, fails, err))
+    return True
 
 
 _INFLIGHT = set()          # 已派发、还没处理完的消息 id（防重复派发，见下）
@@ -13463,9 +13725,14 @@ def _done_recent_hit(mid):
     now = time.monotonic()
     hit = False
     first = False
+    # 确认还在补送名单上的编号不随 TTL 过期：补送成功水位就盖过它了，不会重复回复；
+    # 放弃补送（_ack_retry_giveup）之后照常过期
+    with _ACK_RETRY_LOCK:
+        owed = _ACK_RETRY["max"]
     with _INFLIGHT_LOCK:
         expired = [k for k, t in _DONE_RECENT.items()
-                   if now - t >= _DONE_RECENT_TTL]
+                   if now - t >= _DONE_RECENT_TTL
+                   and not (owed is not None and k.isdigit() and int(k) <= owed)]
         for k in expired:
             _DONE_RECENT.pop(k, None)
             _DONE_SKIP_LOGGED.discard(k)
@@ -13487,16 +13754,34 @@ def _dispatch_messages(daemon, items):
     中的 id（等同旧单线程「本轮拉到的处理完才拉下一轮」的效果）；处理返回后
     移出，若确实没 ack，下一轮会像从前一样重新处理。并行模式下另有防重复
     回复保险（_DONE_RECENT）：确认已放行过的 id 在 TTL 内不重派（放行发送
-    失败时 daemon 没收到确认、同一条会被重拉回来）。默认路径不走这张表。"""
+    失败时 daemon 没收到确认、同一条会被重拉回来）。默认路径不走这张表。
+    确认没送到（抛异常或回包不是 ok）的编号记进 _ACK_RETRY，收件循环每轮先补发；
+    补送到之前两条路径都不重派这些编号。"""
     if agent_workers() <= 1:
         # 默认路径（与从前逐字一致）：同步逐条 process，一条处理完才下一条
-        if items:
+        _s = _SCHED.get("s")
+        if _s is not None:
+            # 并发数刚改回 1、调度器实例还在。
+            if not _sched_idle(_s):
+                # 还有在途任务：这一轮不派新消息，也不走下面的同步路径——同步路径
+                # 没有「在处理集合」的保护，会把调度器里还在处理／排队的消息再处理
+                # 一遍（2026-12-11 隔离压测：3→1→3 热切换重复回复、同一会话次序
+                # 错乱）。
+                _sched_drain_wait_log()
+                return
+            # 排空了：本轮的 items 是在它收尾之前拉的，里面可能已经有它刚处理完并
+            # 确认掉的编号（压测复跑里抓到：照旧清单再处理一遍）。弃置实例、本轮
+            # 不派；下一轮重新拉的清单里就没有它们了（没确认的下一轮还会被拉回来，
+            # 不会丢）。
             _sched_drain_if_any()
+            return
         _cap_busy_add(1)
         _dispatch_busy_add(1)
         try:
             for msg in items:
                 if isinstance(msg, dict) and "id" in msg:
+                    if _ack_retry_owed(str(msg["id"])):
+                        continue    # 这条的确认还没送到：收件循环每轮在补发，不重处理
                     process(daemon, msg)
         finally:
             _dispatch_busy_add(-1)
@@ -13591,6 +13876,7 @@ def _inbox_loop(daemon, idle_sleep):
             if _PAUSED_SEEN[0]:
                 _PAUSED_SEEN[0] = False
                 _pause_backlog_skip(daemon)   # 在拉取之前、在收件循环自己的线程里做
+            _ack_retry_flush(daemon)          # 有没送到的确认先补发（见 _ACK_RETRY）
             items = daemon.inbox_triggered()
             _dispatch_messages(daemon, items)
         except Exception as e:

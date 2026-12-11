@@ -17,8 +17,12 @@
   R3  乱序完成：id 1 慢（闸门），2、3 快。1 完成前不放行（水位 0）、
       2、3 仍在 _INFLIGHT 不重复派发；1 完成后水位 == 3。
   R4  真发确认时 HTTP 失败一次：有 AGENT_ACK_RELEASE_FAIL；TTL 内重拉
-      不重派（保险生效，AGENT_SCHED_SKIP_DONE 每条消息最多一行）；时间
-      拨过 TTL 后可再次派发且确认到位。
+      不重派（保险生效，AGENT_SCHED_SKIP_DONE 每条消息最多一行）；没送到的
+      确认记进补发名单——收件循环每轮先补发（2026-12-11 起；以前是等名单
+      过期后重投、重处理一遍才把确认带上，会重复回复）：接口恢复后补送一次
+      水位到位、这条消息不再被处理；只要确认还欠着，过了 _DONE_RECENT 的
+      TTL 也不重派。补送一直失败、超过补送时限被放弃之后，照旧按「没确认」
+      重处理并把确认送到位（兜底）。
   R5  workers=1：确认照旧直发（不合并），_DONE_RECENT 不写入。
 
 计时口径与 _smoke_scheduler.py 相同：开工先测短 sleep 实际耗时作基线，
@@ -31,6 +35,7 @@ QQBOT_DATA_DIR 在 import 被测模块之前指到一次性临时目录，绝不
 import contextlib
 import json
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -84,7 +89,8 @@ class FakeHttp(object):
     语义照 daemon 的 inbox_get/inbox_ack——POST /ack 取 ids 最大值升水位；
     GET /inbox 只返回 id > acked_max 的条目。ack_posts 记每次 POST /ack 的
     原始 ids（核对直发/合并）。fail_ack_once 置 True 时下一次 POST /ack
-    抛异常（R4 用，只失败一次）。"""
+    抛异常（R4 用，只失败一次）；fail_ack_always 置 True 时每次都抛（R4 的
+    「一直送不出去」用）。"""
 
     def __init__(self):
         self.lock = threading.Lock()
@@ -92,6 +98,7 @@ class FakeHttp(object):
         self.acked_max = 0
         self.ack_posts = []
         self.fail_ack_once = False
+        self.fail_ack_always = False
 
     def load(self, msgs):
         with self.lock:
@@ -106,7 +113,7 @@ class FakeHttp(object):
         if method == "POST" and path == "/ack":
             ids = list((body or {}).get("ids") or [])
             with self.lock:
-                if self.fail_ack_once:
+                if self.fail_ack_always or self.fail_ack_once:
                     self.fail_ack_once = False
                     raise OSError("fake http down")
                 self.ack_posts.append(list(ids))
@@ -156,6 +163,9 @@ def reset_parallel_state():
     # 防重复回复表修复后才存在：getattr 兜底，让修复前的红色运行也能跑到
     getattr(A, "_DONE_RECENT", {}).clear()
     getattr(A, "_DONE_SKIP_LOGGED", {}).clear()
+    if hasattr(A, "_ACK_RETRY"):       # 没送到的确认（补发名单）也要清
+        with A._ACK_RETRY_LOCK:
+            A._ACK_RETRY.update(ids=set(), max=None, since=0.0, fails=0)
     A._DISPATCH_BUSY[0] = 0
 
 
@@ -323,16 +333,57 @@ def r4():
         chk("R4b TTL 内不重派（保险生效），SKIP 日志恰好一行",
             n1 == 1 and len(skips) == 1,
             "calls=%d skips=%s" % (n1, skips[:1]))
-        # 时间拨过 5 分钟（把完成时刻往回拨，等价于时钟前进过 TTL）：
-        # 可再次派发且这次确认到位
+        # 没送到的确认记进补发名单（收件循环每轮拉收件箱之前先补发一次——
+        # 这里直接调那个函数，等价于 _inbox_loop 里的那一行）
+        owed = getattr(A, "_ack_retry_owed", None)
+        chk("R4c 没送到的确认记进了补发名单",
+            callable(owed) and owed("7"), "owed=%s" % (owed("7") if callable(owed) else "没有补发机制"))
+        # 时间拨过 5 分钟（把完成时刻往回拨，等价于时钟前进过 _DONE_RECENT 的 TTL）：
+        # 只要确认还欠着就不重派
         A._DONE_RECENT["7"] = time.monotonic() - (A._DONE_RECENT_TTL + 5.0)
+        with capture_out():
+            A._dispatch_messages(cli, cli.inbox_triggered())
+            time.sleep(0.2)
+        with lk:
+            n_t = len(calls)
+        chk("R4d 过了保险的 TTL、确认还欠着：仍不重派", n_t == 1, "calls=%d" % n_t)
+        # 接口恢复（假 HTTP 只失败那一次）：补送一次，水位到位，这条消息没有被重处理
+        with capture_out():
+            A._ack_retry_flush(cli)
+        retry_ok = [l for l in _LOGS if l.startswith("AGENT_ACK_RETRY_OK")]
+        chk("R4e 接口恢复后补送成功：水位到位、没有重处理",
+            http.acked_max == 7 and n_t == 1 and not owed("7") and len(retry_ok) == 1,
+            "acked_max=%s calls=%d logs=%s" % (http.acked_max, n_t, retry_ok[:1]))
+        # 一直送不出去：补送失败、不重派；超过补送时限 → 放弃，之后照旧按
+        # 「没确认」重处理并把确认送到位（兜底）
+        http.fail_ack_always = True
+        http.load([{"id": 8, "chat_type": "group", "chat_id": "c8"}])
+        with capture_out():
+            A._dispatch_messages(cli, cli.inbox_triggered())
+            wait_quiet(8)
+            time.sleep(0.1)
+            A._ack_retry_flush(cli)
+            A._dispatch_messages(cli, cli.inbox_triggered())     # 重拉：欠着确认，不重派
+            time.sleep(0.2)
+        with lk:
+            n8a = calls.count("8")
+        chk("R4f 确认一直送不出去：不重派", n8a == 1 and http.acked_max == 7,
+            "calls8=%d acked_max=%s" % (n8a, http.acked_max))
+        with patched(A, _ACK_RETRY_TTL=-1.0):        # 让补送时限立刻到期
+            with capture_out():
+                A._ack_retry_flush(cli)
+        giveup = [l for l in _LOGS if l.startswith("AGENT_ACK_RETRY_GIVEUP")]
+        chk("R4g 超过补送时限：放弃并留一行日志", len(giveup) == 1 and not owed("8"),
+            "logs=%s owed8=%s" % (giveup[:1], owed("8")))
+        http.fail_ack_always = False                 # 接口恢复
+        A._DONE_RECENT["8"] = time.monotonic() - (A._DONE_RECENT_TTL + 5.0)
         A._dispatch_messages(cli, cli.inbox_triggered())
-        ok = wait_until(lambda: http.acked_max == 7, timeout=WT(8))
+        ok = wait_until(lambda: http.acked_max == 8, timeout=WT(8))
         wait_quiet(8)
         with lk:
-            n2 = len(calls)
-        chk("R4c 过 TTL 后可再次派发、确认到位", ok and n2 == 2,
-            "acked_max=%s calls=%d" % (http.acked_max, n2))
+            n8b = calls.count("8")
+        chk("R4h 放弃补送之后照旧按没确认重处理、确认到位（兜底）",
+            ok and n8b == 2, "acked_max=%s calls8=%d" % (http.acked_max, n8b))
 
 
 # ---------------- R5：workers=1 与从前一致 ----------------
@@ -379,6 +430,17 @@ def main():
     reset_parallel_state()
     print("合计：%d 项通过，%d 项失败，用时 %.1f 秒"
           % (n_pass, len(fails), time.time() - t0))
+    # 收尾：先关 agent 的日志句柄再删隔离目录（Windows 下句柄开着目录删不掉，
+    # 会漏隔离目录——独立审查指出的）
+    for h in (list(A._usage_log.handlers) if hasattr(A, "_usage_log") else []):
+        try:
+            h.close()
+        except Exception:
+            pass
+        A._usage_log.removeHandler(h)
+    shutil.rmtree(_SMOKE_OWN_DATA_DIR, ignore_errors=True)
+    if os.path.isdir(_SMOKE_OWN_DATA_DIR):
+        print("注意：隔离目录没能删净 %s" % _SMOKE_OWN_DATA_DIR)
     return 1 if fails else 0
 
 

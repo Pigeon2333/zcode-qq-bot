@@ -113,7 +113,7 @@ def _cleanup_iso():
                 _h.close()
             except Exception:
                 pass
-        _lg.removeHandler(_h)
+            _lg.removeHandler(_h)     # 没有句柄时循环不进，别在循环外引用 _h
     shutil.rmtree(_TMP, ignore_errors=True)
 
 
