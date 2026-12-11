@@ -133,9 +133,11 @@ def _voice_cfg_public(v):
 
 def _sticker_pool_ok(pool):
     """表情包库名（用作子目录名）：禁路径分隔符/Windows 保留字符/控制字符/../
-    首尾点空格与单独的点；汉字、字母、数字、空格、下划线、短横线、emoji 放行。"""
+    首尾点空格与单独的点；汉字、字母、数字、空格、下划线、短横线、emoji 放行。
+    例外："_zcode"（ZCode 工具 qq_sticker_add 的入库池）放行；其余 "_" 开头
+    的名字照旧拒绝（那是元数据键的命名空间，如 _settings）。"""
     p = str(pool or "")
-    if not p or len(p) > 40 or p == "." or p.startswith("_"):
+    if not p or len(p) > 40 or p == "." or (p.startswith("_") and p != "_zcode"):
         return False
     if any(c in p for c in '/\\:*?"<>|'):
         return False
@@ -149,6 +151,15 @@ def _sticker_pool_ok(pool):
 # 请求体上限：现有合法请求体最大是表情包上传（8MB 图 → base64 约 10.7MB，
 # 外加 JSON 包装），取其上、默认 64MB。超过直接 413。
 _MAX_BODY_BYTES = 64 * 1024 * 1024
+# 取公网网页内容的默认上限（U-3b 提常量）：_http_get_public 未指定 max_bytes
+# 时单次下载最多读这么多字节（识图取图等调用另有自己的上限，不走这里）
+_PUBLIC_FETCH_MAX_BYTES = 8 * 1024 * 1024
+# 表情包上传单张图片上限（U-3b 提常量）：base64 解码后的原始字节数
+_STICKER_UPLOAD_MAX_BYTES = 8 * 1024 * 1024
+# /api/reply-config 里带合法范围的那几个键（qq_common.ARCH_V2_RANGES）在报错文案里的
+# 叫法，与设置页上的叫法一致；新增范围键时在这里补一条，没补的按键名报
+_ARCH_V2_RANGE_NAMES = {"hist_lines": "历史行数", "hist_budget_chars": "历史字符预算",
+                        "vision_shrink_max_side": "缩图边长"}
 
 
 class _BodyError(Exception):
@@ -1430,10 +1441,18 @@ async function saveLeanCtx(on){await saveKV('/api/reply-config',{lean_ctx_enable
 async function pickBackupDir(){
  const r=await api('/api/pick-dir',{method:'POST'});
  if(r.ok&&r.dir){$('#bkdir').value=r.dir;await saveNight('backup_dir',r.dir)}}
+let _backupBusy=false;   // 页面内防连点（服务端另有一道：同一时刻只跑一份备份）
 async function backupNow(){
- toast('正在执行备份…');
- const r=await api('/api/backup-now',{method:'POST'});
- toast(r.ok?'备份完成（目录见运行日志 AGENT_BACKUP_OK）':'备份失败',r.ok!==false)}
+ // 照同步表情库的做法接进度卡（U-3b）：POST 立即回 {task:id}，卡片轮询到
+ // 结束；失败在卡上如实显示那句 error，成功提示文件数
+ if(_backupBusy){toast('备份正在进行中',false);return}
+ _backupBusy=true;
+ let r=null;
+ try{r=await runTask('数据备份','/api/backup-now')}
+ finally{_backupBusy=false}
+ if(!r)return;
+ if(r.ok===false){toast(r.error||'备份没有开始',false);return}
+ toast('备份完成：'+(r.files??'?')+' 个文件（目录见运行日志）')}
 // ---- 备份范围勾选（重要类取消弹强提醒）----
 const BK_GROUPS=[
  {group:'persona',label:'人设与风格',critical:true,desc:'人设合集（含风格卡）+分对象路由+通用风格卡+自进化观察——机器人的性格本体，重建成本最高'},
@@ -2584,7 +2603,7 @@ async function vZcode(){
  <div class="card" style="${dim}"><div class="k" style="margin-bottom:4px">③ 每日复盘报告进 ZCode</div>
   ${sw('zcode_reports_enabled',c.zcode_reports_enabled,'复盘报告写入工作区','机器人每日复盘日报同步写到 BOT_REPORTS/ 目录；在 ZCode 里说「审阅机器人表现」，AI 读报告+日志产出人设微调/记忆清理建议，你确认后应用')}</div>
  <div class="card" style="${dim}"><div class="k" style="margin-bottom:4px">④ 表情包生产线</div>
-  ${sw('zcode_sticker_enabled',c.zcode_sticker_enabled,'一键入库表情包','ZCode 里生成的图片可用 qq_sticker_add 直接入库机器人 _zcode 表情池，视觉描述由机器人自动补全后即可在聊天中使用')}</div>
+  ${sw('zcode_sticker_enabled',c.zcode_sticker_enabled,'一键入库表情包','ZCode 里生成的图片可用 qq_sticker_add 直接入库机器人 _zcode 表情池；入库后机器人会自动补上画面描述（通常几分钟内），之后可以在聊天里使用。也会出现在「表情包」页的 ZCode 库里，可以同步到别的库')}</div>
  <div class="card" style="${dim}"><div class="k" style="margin-bottom:4px">⑤ ZCode 进程监控</div>
   ${sw('zcode_watch_enabled',c.zcode_watch_enabled,'退出/启动提醒','机器人盯 ZCode 进程：检测到 ZCode 退出（且之前运行超过 5 分钟）时 QQ 提醒你，防止长任务中断没人知道（每 60 秒检测）')}</div>
  <div class="card" style="${dim}"><div class="k" style="margin-bottom:4px">⑥ 定时 ZCode 任务</div>
@@ -2795,6 +2814,15 @@ function stVisionModel(rv){return `
    <span class="k">每天最多识</span>
    <input type="number" min="0" max="5000" value="${(rv.vision_caption_daily_cap===undefined||rv.vision_caption_daily_cap===null)?600:rv.vision_caption_daily_cap}" style="width:90px" onchange="saveKVLoad('/api/reply-config',{vision_caption_daily_cap:Math.max(0,Math.min(5000,parseInt(this.value)||0))},'每日识图上限已保存')">
    <span class="k">条带图消息（0＝不限制）</span></div>
+  <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line)">
+   <label class="master" style="margin:0"><input type="checkbox" ${rv.vision_shrink_enabled?'checked':''} onchange="saveKVLoad('/api/reply-config',{vision_shrink_enabled:this.checked?1:0},'识图前缩图已'+(this.checked?'开启':'关闭'))">
+    <span><b>识图前先把大图缩小</b><div class="k" style="margin-top:3px">默认关。开启后，超过边长上限的图先等比缩小再交给视觉模型：看图与后台识图都更快、更省流量；对细节特别密的图，识别会比原尺寸粗一点</div></span></label>
+   <div style="margin-top:6px;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="k" style="flex:none">边长上限</span>
+    <input type="number" min="256" max="4096" value="${rv.vision_shrink_max_side||1024}" style="width:90px" onchange="saveKVLoad('/api/reply-config',{vision_shrink_max_side:Math.max(256,Math.min(4096,parseInt(this.value)||1024))},'缩图边长上限已保存')">
+    <span class="k">像素（256–4096；只影响发去识别的那份副本，不动原图和聊天里的图）</span></div>
+   <label class="master" style="margin-top:8px"><input type="checkbox" ${rv.vision_gif_first_frame?'checked':''} onchange="saveKVLoad('/api/reply-config',{vision_gif_first_frame:this.checked?1:0},'动图取首帧已'+(this.checked?'开启':'关闭'))">
+    <span><b>动图只取第一帧识别</b><div class="k" style="margin-top:3px">默认关。开启后，GIF 动图只把第一帧交给视觉模型；关着时按现在的做法整张交出去</div></span></label>
+  </div>
   <div class="k" style="margin-top:6px">留空就是不指定：按上面模型链的顺序，用第一个能看图的模型。哪个模型能看图是实际试出来的，不看名字。模型链里一个能看图的都没有时，识图相关功能不可用，需要在这里填一个。</div>
   <div class="k" style="margin-top:6px">每天上限填 0 表示不限制。想完全关掉识图，到「聊天风格」里关「看图模式」或「后台识图」，不必靠上限来关。</div>
   <div id="vision-state-line" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px"><span class="k">识图状态：读取中…</span></div></div>`}
@@ -2808,7 +2836,7 @@ function stArchV2(rv){return `
    <span><b>结构化输出</b><div class="k" style="margin-top:3px">回复策略 v2 下，模型按固定字段输出（说不说、说什么、挂什么表情），不再靠文本标记。需要先开启回复策略 v2</div></span></label>
   <div class="k" style="margin-top:10px">这里的三项是生成回复的做法。说话多不多、长不长由下方「风格与活跃程度」决定；后台识图在「看图」卡片里</div></div>`}
 function stToolLoop(rv){return `
- <div class="card"><div class="k" style="margin-bottom:8px"><b>工具循环（实验性）</b></div>
+ <div class="card"><div class="k" style="margin-bottom:8px"><b>工具循环</b></div>
   <div class="k">打开后，主人让机器人做事时，它可以按工具清单真的去执行，再把结果告诉你；做不了会直说。默认开启。</div>
   <label class="master" style="margin-top:8px"><input type="checkbox" ${rv.tool_loop_enabled?'checked':''} onchange="saveKVLoad('/api/reply-config',{tool_loop_enabled:this.checked?1:0},'工具循环已'+(this.checked?'开启':'关闭'))">
    <span><b>启用工具循环</b><div class="k" style="margin-top:3px">只对主人的消息生效。目前内置：联网搜索、给消息挂表情回应、把话发到指定的群、画图、定时任务、设备操控的八个动作（设备操控开关开着才出现）、已启用的 MCP 服务里的外部工具（MCP 总开关开着才出现）、读取网页正文（下面的开关开着才出现）、在聊天记录里找消息、群文件列表与下载链接（对应开关开着才出现）、查工具说明（下面的「工具说明改为调用时再给」开着才出现）</div></span></label>
@@ -2936,7 +2964,7 @@ function stTiming(rv){return `
   <div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--line)"><label class="master"><input type="checkbox" ${rv.text_img_merge_enabled!==false?'checked':''} onchange="saveKVLoad('/api/reply-config',{text_img_merge_enabled:this.checked?1:0},'文字后紧跟的图并入同一条已'+(this.checked?'开启':'关闭'))">
    <span><b>文字后紧跟的图并入同一条</b><div class="k" style="margin-top:3px">开启时，触发回复的文字消息会先等 2.5 秒，把随后发来的图并进同一条再处理；关闭后文字立即处理，不再等待</div></span></label></div></div>
  <div class="card"><label class="master"><input type="checkbox" ${rv.botloop_guard_enabled!==false?'checked':''} onchange="saveKVLoad('/api/reply-config',{botloop_guard_enabled:this.checked?1:0},'AI 互聊检测已'+(this.checked?'开启':'关闭'))">
-  <span><b>AI 互聊检测（推荐开启）</b><div class="k" style="margin-top:3px">群里其他 AI 机器人与本机器人高频互相接话时（三条线满足其一：对方 2 分半内连发 ≥12 条且我方 4 分钟内已回 ≥6 条；或对方 ≥7 条、我方 ≥4 条且对方昵称带 AI 特征词；或对方 ≥10 条、我方 ≥4 条且对方发送间隔很规律）：机器人会先用符合人设的方式问对方一句「你是不是AI」，再根据回答判断——确认是 AI 则人设口吻告别并暂停搭话一段时间（见下方冷却分钟）；对方否认则当普通朋友继续聊。人类也会问"你是不是AI"，这样最自然。<br><br><b>检测覆盖所有触发方式</b>：AI 常用「引用回复/@机器人」连发来绕过闲聊概率，所以引用回复、@、关键词、闲聊全部参与节奏检测（节奏没到就完全不受影响，正常聊天零变化）。若对方被问后不正面回答、仍持续超高频互引（对方 ≥10 条、我方 ≥6 条，相隔 2 分钟以上累计 2 轮），会按不配合处理，冷处理 30 分钟</div></span></label>
+  <span><b>AI 互聊检测（推荐开启）</b><div class="k" style="margin-top:3px">群里其他 AI 机器人与本机器人高频互相接话时（三条线满足其一：对方 2 分半内连发 ≥12 条且我方 4 分钟内已回 ≥6 条；或对方 ≥7 条、我方 ≥4 条且对方昵称带 AI 特征词；或对方 ≥10 条、我方 ≥4 条且对方发送间隔很规律）：机器人会先用符合人设的方式问对方一句「你是不是AI」，再根据回答判断——确认是 AI 则人设口吻告别并暂停搭话一段时间（见下方冷却分钟）；对方否认则当普通朋友继续聊。人类也会问"你是不是AI"，这样最自然。<br><br><b>检测覆盖所有触发方式</b>：AI 常用「引用回复/@机器人」连发来绕过闲聊概率，所以引用回复、@、关键词、闲聊全部参与节奏检测（节奏没到就完全不受影响，正常聊天零变化）。若对方被问后不正面回答、仍持续超高频互引（对方 ≥10 条、我方 ≥6 条，相隔 2 分钟以上累计 2 轮），会按不配合处理，冷处理一段时间（开启「悄悄降温」时按下方「不接话」的分钟数，没开时 30 分钟）</div></span></label>
   <div style="margin-top:6px;display:flex;gap:8px;align-items:center"><span class="k" style="flex:none">确认 AI 后暂停搭话</span>
    <input type="number" min="10" max="1440" value="${rv.botloop_cooldown_min||60}" style="width:76px" onchange="saveKVLoad('/api/reply-config',{botloop_cooldown_min:Math.max(10,Math.min(1440,parseInt(this.value)||60))},'互聊冷却已更新')">
    <span class="k">分钟（10–1440，非永久拉黑，到期自动恢复正常聊天）</span></div>
@@ -3782,6 +3810,9 @@ function plCatBar(cats,cur,fn){
  return '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px" id="plcats">'+
   [''].concat(cats).map(c=>'<button class="act '+(c===cur?'':'ghost')+'" style="margin:0;padding:4px 14px;font-size:12.5px" onclick="'+fn+'(\''+esc(c)+'\')">'+esc(c||'全部')+'</button>').join('')+'</div>';
 }
+// 解压上限输入框的取值：空/非数字回落默认值，合法范围内钳制（0＝不限，
+// 不能用 parseInt||默认 的老写法——那会把合法的 0 顶成默认值）
+function plUnzipNum(el,def,lo,hi){const v=parseInt(el.value);return isNaN(v)?def:Math.max(lo,Math.min(hi,v))}
 async function vPlugins(){
  if(_plTab==='market'){await vMarket();return}
  const [r,mk,psb,cfg]=await Promise.all([
@@ -3801,7 +3832,7 @@ async function vPlugins(){
  function psbBadge(p){return psbBadgeHtml(p,psb,psbOk,masterOn)}
  // 权限块（WP-19）：列表这次拉到的沙箱状态与总开关存一份，插件专属页的权限块
  // 直接复用；深链进专属页没有缓存时才由 plPage 自己拉
- window._psbCache={psb:psb,psbOk:psbOk,masterOn:masterOn};
+ window._psbCache={psb:psb,psbOk:psbOk,masterOn:masterOn,at:Date.now()};
  const all=r.plugins||[];
  const mkt={};((mk&&mk.plugins)||[]).forEach(p=>{mkt[p.name]=p});
  window._mktMap=mkt;
@@ -3844,7 +3875,7 @@ async function vPlugins(){
  +'<div class="k" style="margin-top:4px">已装过该插件的会在升级时自动停用（配置共用，「语音消息」页里所有设置原样生效），可在下方直接卸载残留文件。</div></div>')+
  '<div style="display:flex;gap:8px;margin-bottom:14px"><button class="act" style="margin:0" onclick="plTab(\'mine\')">我的插件</button><button class="act ghost" style="margin:0" onclick="plTab(\'market\')">🌐 插件市场</button><span style="flex:1"></span>'+(updNames.length?'<button class="act" id="plupdall" style="margin:0" onclick="plUpdateAll()">⬆ 更新全部待更新插件（'+updNames.length+'）</button>':'')+'<button class="act ghost" style="margin:0" onclick="plInstall()">从 zip 安装…</button></div>'+
  '<div id="plnote" class="k" style="display:none;margin:-6px 0 12px;color:#b25e09"></div>'+
- '<div class="card" style="margin-bottom:12px"><div class="k" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><label class="master" style="margin:0"><input type="checkbox" '+(masterOn?'checked':'')+' onchange="psbMaster(this)"><b>插件沙箱（进程隔离）</b></label><span class="badge'+(psbHostCls?' '+psbHostCls:'')+'"'+(psbHostCls?'':' style="background:var(--tint);color:var(--dim)"')+' title="插件宿主进程当前状态">'+esc(psbHost)+'</span></div><div class="k" style="margin-top:4px">开了之后，清单里声明支持隔离的插件会在独立进程里运行：插件卡死或崩溃不会拖住回复，它能用的能力按它声明的权限放行。关掉＝所有插件都和以前一样在主进程里运行。</div></div>'+
+ '<div class="card" style="margin-bottom:12px"><div class="k" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><label class="master" style="margin:0"><input type="checkbox" '+(masterOn?'checked':'')+' onchange="psbMaster(this)"><b>插件沙箱（进程隔离）</b></label><span class="badge'+(psbHostCls?' '+psbHostCls:'')+'"'+(psbHostCls?'':' style="background:var(--tint);color:var(--dim)"')+' title="插件宿主进程当前状态">'+esc(psbHost)+'</span></div><div class="k" style="margin-top:4px">开了之后，清单里声明支持隔离的插件会在独立进程里运行：插件卡死或崩溃不会拖住回复，它能用的能力按它声明的权限放行。关掉＝所有插件都和以前一样在主进程里运行。</div><div class="k" style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="k" style="flex:none">插件包解压上限（安装/更新/预览共用；防压缩炸弹包撑爆磁盘）：</span><span class="k" style="flex:none">解压后总大小</span><input type="number" min="0" max="4096" style="width:90px" value="'+(cfg&&cfg.plugin_unzip_max_mb!=null?cfg.plugin_unzip_max_mb:64)+'" onchange="saveKVLoad(\'/api/app-config\',{plugin_unzip_max_mb:plUnzipNum(this,64,0,4096)},\'解压大小上限已保存（0＝不限，即时生效）\')"><span class="k">MB（0＝不限）</span><span class="k" style="flex:none">条目数</span><input type="number" min="0" max="100000" style="width:90px" value="'+(cfg&&cfg.plugin_unzip_max_files!=null?cfg.plugin_unzip_max_files:2000)+'" onchange="saveKVLoad(\'/api/app-config\',{plugin_unzip_max_files:plUnzipNum(this,2000,0,100000)},\'解压条目上限已保存（0＝不限，即时生效）\')"><span class="k">个（0＝不限）</span></div></div>'+
  '<div class="k" style="margin:-4px 0 12px">每个插件要用的权限在它自己的设置页里（点卡片或 ⚙ 设置进入）</div>'+
  (cats.length>1?plCatBar(cats,_plCat,'plCatSel'):'')+
  (totalPct>0?'<div class="card" style="margin-bottom:12px"><div class="k" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b>消耗总览</b>'+plCostBadge(totalPct)+'<span class="k">按启用插件各自声明的估算口径汇总；点开插件卡片可看单项明细与口径说明</span></div></div>':'')+
@@ -3900,7 +3931,10 @@ const _PL_PERM_BOUNDARY='权限声明只约束插件接口；没进沙箱的插�
 // 管理台内置页面函数白名单（WP-17 A）：插件包不带 page.js 时，专属页改由主程序
 // 内置的页面函数渲染（不再塞进沙箱报「页面脚本出错了」）。只有白名单里的入口名
 // 允许走内置路径；清单指定其它名字、或函数不在时一律按「缺少 X()」兜底。
-const _PL_BUILTIN_PAGES=['qqChatImpPage','wxChatImpPage'];
+const _PL_BUILTIN_PAGES=['qqChatImpPage','wxChatImpPage','biliPageHtml','larkPage'];
+// 插件专属页宿主状态缓存的有效期（秒）：页面长开时宿主可能重启、插件启停过，
+// 超过这条就直接当没有，照原路重取并重写（U-1）
+const _PSB_CACHE_TTL=30;
 // 总开关显示值（WP-16 D3 口径）：缺键＝开，存成 0 / 1 也按真假显示（agent 读的
 // 是「缺键或读失败都当开」）。插件列表、插件专属页的权限块共用这一份。
 function psbMasterOn(v){return (v===undefined||v===null)?true:!!v}
@@ -4143,9 +4177,6 @@ function _sbFail(ent,detail){
  }catch(e){}
  try{clErr('plugin_page_sandbox',String(detail||''))}catch(e){}
 }
-async function _sbEnabled(){
- return true;
-}
 function _sbRender(p,pjText,data){
  const name=p.name,ch=_sbChNew();
  for(const k in _sbFrames){
@@ -4237,7 +4268,7 @@ async function plPage(name){
  const r=await api('/api/plugins').catch(()=>({plugins:[]}));
  const p=(r.plugins||[]).find(x=>x.name===name);
  if(!p){toast('插件不存在',false);return}
- const sbOn=await _sbEnabled();
+ const sbOn=true;
  // 插件包自带页面脚本：随 zip 分发（版本变化重新拉取）——页面改版走插件更新通道
  // 停用的插件不拉它的 page.js（服务端 /api/plugins/pagejs 同样只对启用插件回内容）
  // 版本缓存 window['__pj_'+name] 与脚本文本缓存 window['__pjText_'+name] 都留在宿主；
@@ -4272,29 +4303,21 @@ async function plPage(name){
  // 这个插件要用的权限（WP-19）：状态标数据优先用列表渲染时存下的 _psbCache；
  // 深链进专属页没有缓存才自己拉（两个现有端点），拉不到按现有规则兜底显示
  let psbC=window._psbCache;
+ // 缓存带写入时刻（at）：超过 _PSB_CACHE_TTL 秒当没有，照原路重取两个接口并
+ // 重写缓存——不做「先渲染再后台换卡片」，那会把用户正勾选到一半的权限卡重置
+ if(psbC&&Date.now()-(psbC.at||0)>_PSB_CACHE_TTL*1000)psbC=null;
  if(!psbC){
   const psb0=await api('/api/plugins/sandbox').catch(()=>null);
   const cfg0=await api('/api/app-config').catch(()=>null);
   psbC={psb:psb0,psbOk:!!(psb0&&psb0.ok),
-   masterOn:psbMasterOn(cfg0?cfg0.plugin_sandbox_enabled:undefined)};
+   masterOn:psbMasterOn(cfg0?cfg0.plugin_sandbox_enabled:undefined),at:Date.now()};
+  window._psbCache=psbC;
  }
  $('#view').innerHTML=head('插件 · '+esc(p.title||name)+'  '+costBadge)+'<div style="margin-top:10px"><button class="act ghost" onclick="goTab(\'plugins\')">← 返回插件列表</button></div>'+(p.enabled?'':'<div class="card" style="border-color:#f0c36d;background:#fffcf0;margin-top:10px">插件已停用：设置可以先改，启用后生效</div>')+plPermCardHtml(p,psbC.psb,psbC.psbOk,psbC.masterOn)+'<div id="plpage" style="margin-top:12px"></div>';
  // 沙箱模式（WP-17 A）：只给「插件自带的页面脚本」——page_js 为真且脚本文本取到
  // 了才进 srcdoc iframe；文本没取到的走下面的「缺少 X()」兜底卡，不再在沙箱里
  // 报「页面脚本出错了」；管理台内置页面函数的两个导入插件也不再进沙箱
  if(sbOn&&p.enabled&&p.page&&p.page_js&&pjText){_sbRender(p,pjText,data);return}
- // —— plugin_page_sandbox 关闭时的旧路径：注入宿主全局作用域执行（排查兼容性用）——
- // 版本变了要重新注入；版本没变但入口函数不在（中途才把沙箱关掉的情景）也补注入；
- // 注入仍只认自带的 page.js（防本会话早前的旧缓存给没带脚本的插件注入）
- if(p.enabled&&p.page&&p.page_js&&pjText&&(verChanged||typeof window[p.page.js]!=='function')){
-  // 必须用 <script> 注入：new Function 内的 function 声明是局部作用域，
-  // 挂不到 window，宿主后续 window[p.page.js] 会找不到（页面"缺少 xx()"）
-  try{
-   const s=document.createElement('script');
-   s.textContent=pjText;
-   document.body.appendChild(s);
-  }catch(e){ toast('插件页面脚本加载失败：'+e,false) }
- }
  // 专属页结构：①插件自带 page（登录等专属界面）②声明式 settings 卡（任何插件都有）
  // 插件页契约（硬规矩）：page 函数必须是同步纯函数——接收预取 data、返回 HTML
  // 字符串；禁止自写 #view（会冲掉宿主注入的「← 返回插件列表」按钮与页面头）。
@@ -4409,7 +4432,7 @@ function chatImpPage(d,p){
  const src=d&&d.source||'qq', label=(d&&d.label)||'聊天', hint=(d&&d.hint)||'';
  const ss=(d&&d.sessions)||[];
  const pb=(d&&d.probe)||{};
- const rows=ss.map(s=>'<div class="card" style="margin-top:10px"><div class="k" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b>'+esc(s.name)+'</b><span class="badge" style="background:var(--tint);color:var(--dim)">'+s.count+' 条</span>'+(s.range&&s.range[0]?'<span class="k">'+esc(s.range[0])+' ~ '+esc(s.range[1])+'</span>':'')+'<span style="margin-left:auto;display:flex;gap:6px"><button class="act" style="margin:0;padding:4px 14px;font-size:12.5px" onclick="ciLearn(\''+src+'\',\''+esc(s.name)+'\')">✨ 学习成人设</button><button class="act ghost danger" style="margin:0;padding:4px 12px;font-size:12px" onclick="ciDelete(\''+src+'\',\''+esc(s.name)+'\')">删除</button></span></div>'+(s.senders&&s.senders.length?'<div class="k" style="margin-top:4px">说话人：'+esc(s.senders.join('、'))+'</div>':'')+'</div>').join('');
+ const rows=ss.map(s=>'<div class="card" style="margin-top:10px"><div class="k" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b>'+esc(s.name)+'</b><span class="badge" style="background:var(--tint);color:var(--dim)">'+s.count+' 条</span>'+(s.range&&s.range[0]?'<span class="k">'+esc(s.range[0])+' ~ '+esc(s.range[1])+'</span>':'')+'<span style="margin-left:auto;display:flex;gap:6px"><button class="act" style="margin:0;padding:4px 14px;font-size:12.5px" data-src="'+esc(src)+'" data-name="'+esc(s.name)+'" onclick="ciLearn(this.dataset.src,this.dataset.name)">✨ 学习成人设</button><button class="act ghost danger" style="margin:0;padding:4px 12px;font-size:12px" data-src="'+esc(src)+'" data-name="'+esc(s.name)+'" onclick="ciDelete(this.dataset.src,this.dataset.name)">删除</button></span></div>'+(s.senders&&s.senders.length?'<div class="k" style="margin-top:4px">说话人：'+esc(s.senders.join('、'))+'</div>':'')+'</div>').join('');
  const envRow=(ok,txt)=>'<div class="k" style="margin:3px 0">'+(ok?'✅ ':'⚠ ')+esc(txt)+'</div>';
  const dirsHtml=(pb.data_dirs||[]).map(x=>'<div class="k mono" style="font-size:12px;margin:3px 0">📂 '+esc(x.label)+'：'+esc(x.path)+'</div>').join('')||'<div class="k">未在常见位置找到聊天记录数据库（可能装在自定义目录）</div>';
  const isQQ=src==='qq';
@@ -5576,13 +5599,13 @@ async function syncPools(){
  if(!to||to===from){toast('没有其他表情库',false);return}
  const n=_stPoolCount;
  if(!await dlgConfirm({title:'同步表情库',body:'把「'+esc(stPoolLabel(from))+'」里的 '+n+' 张表情复制到「'+esc(stPoolLabel(to))+'」？内容相同的会跳过，不会删除或覆盖「'+esc(stPoolLabel(to))+'」里的任何表情。',okText:'同步'}))return;
- toast('同步中…');
- try{
-  const r=await api('/api/stickers-sync',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({from,to})});
-  if(r.ok===false){toast('同步失败: '+(r.error||''),false);return}
+ // 照 QQ/微信导出的做法接进度卡：POST 立即回 {task:id}，卡片轮询到结束；
+ // 失败（含参数不合法/目标库不存在）在卡片上如实显示
+ const r=await runTask('同步表情库','/api/stickers-sync',{from,to});
+ if(r&&r.ok!==false){
   toast('已复制 '+r.copied+' 张到「'+stPoolLabel(to)+'」，跳过 '+r.skipped+' 张（已存在）'+(r.missing?('，'+r.missing+' 张文件缺失已跳过'):''));
   load();
- }catch(e){toast('同步失败: '+e,false)}
+ }
 }
 function stickerRatePaint(v){
  v=Math.max(0,Math.min(100,parseInt(v)||0));
@@ -5608,7 +5631,7 @@ async function saveStickerMenuCap(el){
 }
 /* ---- 长任务进度卡：runTask(label, url, body) → 右下角任务卡轮询直至完成 ----
    后端约定：POST 返回 {task: id}；GET /api/task/status?id= → {phase,pct,msg,done,ok,result} */
-const _PHASE_TXT={download:'下载',export:'导出',store:'解析入库',install:'安装',starting:'准备',done:'完成',error:'失败'};
+const _PHASE_TXT={download:'下载',export:'导出',store:'解析入库',install:'安装',sync:'同步',backup:'备份',starting:'准备',done:'完成',error:'失败'};
 function _phaseTxt(p){return _PHASE_TXT[p]||p||''}
 async function runTask(label,url,body){
  let st=document.getElementById('taskbox');
@@ -5630,9 +5653,15 @@ async function runTask(label,url,body){
  if(r.ok===false||!r.task){card.remove();return r}
  const tid=r.task;
  return new Promise(res=>{
+  let miss=0;   // 连续查不到状态的次数（任务记录不在了，或界面服务没响应）
   const iv=setInterval(async()=>{
    const s=await api('/api/task/status?id='+encodeURIComponent(tid)).catch(()=>null);
-   if(!s)return;
+   // 任务记录不在了（界面服务重启过、或被挤出最近几条）：连续 5 次查不到就
+   // 停止轮询并在卡上说明，不再无限转圈
+   if(!s||(s.ok===false&&!('done' in s))){if(++miss<5)return;
+    clearInterval(iv);set('error',100,'任务记录查不到了（界面服务可能重启过）');
+    setTimeout(()=>card.remove(),8000);res({ok:false,error:'任务记录查不到了（界面服务可能重启过）'});return}
+   miss=0;
    if(!s.done){set(s.phase,s.pct,s.msg);return}
    clearInterval(iv);set(s.phase,100,s.ok?'完成':'失败：'+((s.result||{}).error||''));
    setTimeout(()=>card.remove(),s.ok?3500:8000);
@@ -5964,10 +5993,60 @@ def _sticker_uses_all():
 
 
 def _sticker_pool_next_id(data, pool):
+    """目标池的下一个可用 id：池里登记了整数 next_id 就用；没有（如 ZCode 工具
+    直接建的 _zcode 池）从「现有最大整数 id + 1」起，一个条目都没有才是 1。"""
     entry = data.get(pool) if isinstance(data, dict) else None
-    if isinstance(entry, dict) and isinstance(entry.get("next_id"), int):
+    if isinstance(entry, dict) and isinstance(entry.get("next_id"), int) \
+            and not isinstance(entry.get("next_id"), bool):
         return entry["next_id"]
-    return 1
+    max_id = 0
+    for it in _sticker_pool_items(data, pool):
+        if isinstance(it, dict) and isinstance(it.get("id"), int) \
+                and not isinstance(it.get("id"), bool):
+            max_id = max(max_id, it["id"])
+    return max(max_id + 1, 1)
+
+
+def _sticker_id_ok(v):
+    """条目 id 必须是整数（bool 不算）——与 agent / mcp 的补号同口径。"""
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _sticker_backfill_ids(data):
+    """给缺整数 id 的老条目确定性补号并落盘（与 agent._sticker_backfill_ids、
+    qq_mcp_server._zc_pool_backfill_ids 同一规则：对每个 items 是 list 的池，
+    起点 = max(池 next_id（非整数忽略）, 现有最大整数 id+1, 1)，按列表顺序
+    发号；最后回写 next_id。有变化才写；写失败不影响这次显示（内存里的号
+    已经够缩略图/删除/改备注用）。"""
+    changed = False
+    if not isinstance(data, dict):
+        return False
+    for pool, pd in data.items():
+        if not isinstance(pd, dict) or not isinstance(pd.get("items"), list):
+            continue
+        nxt = pd.get("next_id")
+        if not _sticker_id_ok(nxt):
+            nxt = None
+        max_id = 0
+        for it in pd["items"]:
+            if isinstance(it, dict) and _sticker_id_ok(it.get("id")):
+                max_id = max(max_id, it["id"])
+        cur = max(nxt if nxt is not None else 1, max_id + 1, 1)
+        for it in pd["items"]:
+            if isinstance(it, dict) and not _sticker_id_ok(it.get("id")):
+                it["id"] = cur
+                cur += 1
+                changed = True
+        if not _sticker_id_ok(pd.get("next_id")) or cur != pd["next_id"]:
+            pd["next_id"] = cur
+            changed = True
+    if changed:
+        try:
+            write_const(STICKERS_PATH,
+                        json.dumps(data, ensure_ascii=False, indent=2))
+        except OSError:
+            pass    # 尽力而为：下次读入口再试
+    return changed
 
 
 def _sticker_persona_pool_names():
@@ -6020,7 +6099,7 @@ def _assert_public_host(host, port):
     return h, infos[0][4][0]
 
 
-def _http_get_public(url, timeout, max_bytes=8 * 1024 * 1024):
+def _http_get_public(url, timeout, max_bytes=_PUBLIC_FETCH_MAX_BYTES):
     """下载公网 URL：仅 http/https；host 校验后用校验时拿到的那个 IP 直连
     （Host 头与 TLS server_hostname 仍用原域名；不跟随自动重定向，
     逐跳重新校验并重新钉住；https 走系统证书校验；明文 http 允许）。"""
@@ -6179,10 +6258,11 @@ def sync_qq_favorite_stickers(pool, count):
     return added, failed, len(urls)
 
 
-def stickers_sync_pools(src_pool, dst_pool):
+def stickers_sync_pools(src_pool, dst_pool, on_progress=None):
     """把源库的表情复制到目标库（2026-12-02 用户裁决：同步=合并——已有的
     跳过，不删不覆盖）。返回 (copied, skipped, missing)；参数不合法抛
-    ValueError（端点转 400）。
+    ValueError（端点转 400）。on_progress(done, total)：逐张循环里按
+    「已处理 / 总数」回调（进度卡的进度条用；回调异常不打断同步本身）。
     - 校验：from 必须是 stickers.json 顶层的池；to 是 stickers.json 顶层的池、
       "_global"（不存在或为空时自动建，立刻落条目）、或人设库名（
       personas/collection.json 顶层键，与下拉同源 _sticker_persona_pool_names；
@@ -6217,8 +6297,9 @@ def stickers_sync_pools(src_pool, dst_pool):
     dst_entry = data.get(dst_pool)
     persona_auto = False
     if dst_pool != "_global" and not isinstance(dst_entry, dict):
-        if dst_pool in _sticker_persona_pool_names():
-            # 没建过的人设库：按 upload 同结构自动建；空复制不落盘（见函数尾）
+        if dst_pool in _sticker_persona_pool_names() or dst_pool == "_zcode":
+            # 没建过的人设库 / ZCode 库：按 upload 同结构自动建；空复制不落盘
+            # （见函数尾）
             persona_auto = True
         else:
             raise ValueError("目标库不存在")
@@ -6254,7 +6335,18 @@ def stickers_sync_pools(src_pool, dst_pool):
         except OSError:
             continue
     copied = skipped = missing = 0
-    for it in src_items:
+    _total = max(len(src_items), 1)
+
+    def _report(done):
+        if on_progress:
+            try:
+                on_progress(min(done, _total), _total)
+            except Exception:
+                pass    # 进度回调的异常绝不打断同步本身
+
+    for _idx, it in enumerate(src_items):
+        if _idx:
+            _report(_idx)   # 上一张已处理完，先把它的进度报出去
         if not isinstance(it, dict):
             continue
         src_fp = _pool_file(it)
@@ -6292,6 +6384,7 @@ def stickers_sync_pools(src_pool, dst_pool):
             "uses": 0, "added": int(time.time())})
         dst_hashes.add(digest)
         copied += 1
+    _report(len(src_items))     # 收尾：全部处理完报满格（循环中途异常到不了这）
     if persona_auto:
         if not copied:
             # 空复制（源库为空 / 文件全缺失）：不把空壳人设库写进
@@ -6969,6 +7062,9 @@ class UiHandler(BaseHTTPRequestHandler):
         if u.path == "/api/stickers":
             pool = q.get("pool", "_global")
             data = load_json_const(STICKERS_PATH, {})
+            # 读条目的入口先过确定性补号（缺 id 的老条目，尤其 _zcode 池）：
+            # 补号并尽力落盘，之后缩略图/改备注/删除按 id 都能用
+            _sticker_backfill_ids(data)
             items = _sticker_pool_items(data, pool)
             # 用过次数（读时叠加，不改 stickers.json）：stickers.json 里的
             # uses ＋ sticker_uses.json 里 池→id 的计数（agent 发送段写）
@@ -6993,6 +7089,8 @@ class UiHandler(BaseHTTPRequestHandler):
             if fav_present:
                 pools.append({"id": fav_pool,
                               "label": "%s的收藏表情（QQ收藏）" % bot_qq, "fav": True})
+            if isinstance(data.get("_zcode"), dict) and data["_zcode"].get("items"):
+                pools.append({"id": "_zcode", "label": "ZCode"})
             settings = data.get("_settings") if isinstance(data.get("_settings"), dict) else {}
             return self._reply(200, {"ok": True, "pool": pool, "items": items,
                                      "pools": pools, "fav_pool": fav_pool if fav_present else "",
@@ -7005,12 +7103,22 @@ class UiHandler(BaseHTTPRequestHandler):
             raw_token = str(cfg.pop("update_token", "") or "")
             cfg["update_token_set"] = _secret_set(raw_token)
             cfg["api_proxy"] = _mask_url_cred(cfg.get("api_proxy"))
-            cfg["detected_qqnt"] = C.detect_qqnt_dir()
-            cfg["autostart_with_windows"] = S.autostart_enabled()
-            cfg["zcode_installed"] = C.zcode_installed()
-            qqnt = C.qqnt_dir_resolved(cfg)
-            cfg["napcat_ok"] = bool(qqnt and os.path.isfile(
-                os.path.join(qqnt, "launcher-user.bat")))
+            # 系统探测（注册表 / isdir / napcat 检查）走进程内短缓存：状态页
+            # 10 秒轮询、保存后全量重拉，TTL 内复用上次结果；写路径由
+            # _appcfg_probe_reset() 立刻失效（见各 POST 分支）。load_app_config
+            # 不缓存——保存后必须回新值。独立端点 /api/autostart 仍直查注册表。
+            cfg["detected_qqnt"] = _appcfg_probe("detected_qqnt",
+                                                 C.detect_qqnt_dir)
+            cfg["autostart_with_windows"] = _appcfg_probe(
+                "autostart_with_windows", S.autostart_enabled)
+            cfg["zcode_installed"] = _appcfg_probe("zcode_installed",
+                                                   C.zcode_installed)
+
+            def _napcat_ok(cfg=cfg):
+                qqnt = C.qqnt_dir_resolved(cfg)
+                return bool(qqnt and os.path.isfile(
+                    os.path.join(qqnt, "launcher-user.bat")))
+            cfg["napcat_ok"] = _appcfg_probe("napcat_ok", _napcat_ok)
             return self._reply(200, {"ok": True, **cfg})
         if u.path == "/api/apikey-status":
             key = read_const(API_KEY_PATH)
@@ -7263,21 +7371,27 @@ class UiHandler(BaseHTTPRequestHandler):
                     else min(200, max(0, int(_smc_raw)))
             except (TypeError, ValueError):
                 _smc = 0
-            # 取图限频上限（用户可设）：缺键/坏值 → 默认（0 = 该项不限）
+            # 取图限频上限（用户可设）：缺键/坏值 → 默认（0 = 该项不限）。
+            # 默认值与上限取 qq_common 那一份（daemon 兜底用的也是它，别各抄一遍）
             try:
-                _rif_m = max(0, min(1000, int(data.get("risk_limit_image_fetch_per_min", 10))))
+                _rif_m = max(0, min(C.IMG_FETCH_PER_MIN[1], int(data.get(
+                    "risk_limit_image_fetch_per_min", C.IMG_FETCH_PER_MIN[0]))))
             except (TypeError, ValueError):
-                _rif_m = 10
+                _rif_m = C.IMG_FETCH_PER_MIN[0]
             try:
-                _rif_d = max(0, min(100000, int(data.get("risk_limit_image_fetch_per_day", 150))))
+                _rif_d = max(0, min(C.IMG_FETCH_PER_DAY[1], int(data.get(
+                    "risk_limit_image_fetch_per_day", C.IMG_FETCH_PER_DAY[0]))))
             except (TypeError, ValueError):
-                _rif_d = 150
+                _rif_d = C.IMG_FETCH_PER_DAY[0]
             # 等到了就接上后续内容（2026-12-03）：开关只有明确 False 才算关
             # （与 daemon/agent 同一口径）；等待窗口秒数缺键/坏值 → 60，钳 10–600
             try:
                 _wfw = max(10, min(600, int(data.get("wait_follow_window_sec", 60))))
             except (TypeError, ValueError):
                 _wfw = 60
+            # 识图缩图边长（U-3b）：默认与合法范围都引 qq_common 的 ARCH_V2 表
+            # （A-4 登记），管理台不再抄一份
+            _vslo, _vshi = C.ARCH_V2_RANGES["vision_shrink_max_side"]
             return self._reply(200, {"ok": True,
                                      "reply_mode": data.get("reply_mode", "standard"),
                                      "keywords": data.get("keywords", []),
@@ -7364,6 +7478,20 @@ class UiHandler(BaseHTTPRequestHandler):
                                      "vision_caption_daily_cap": data.get(
                                          "vision_caption_daily_cap",
                                          C.ARCH_V2_DEFAULTS["vision_caption_daily_cap"]),
+                                     # U-3a 识图前缩图 / 动图取首帧：默认与合法范围
+                                     # 都引 qq_common 的 ARCH_V2 表（U-3b 改，A-4
+                                     # 已登记），不再抄一份字面默认
+                                     "vision_shrink_enabled": bool(data.get(
+                                         "vision_shrink_enabled",
+                                         C.ARCH_V2_DEFAULTS["vision_shrink_enabled"])),
+                                     "vision_shrink_max_side": max(_vslo, min(
+                                         _vshi, data.get("vision_shrink_max_side")
+                                         if isinstance(data.get("vision_shrink_max_side"), int)
+                                         and not isinstance(data.get("vision_shrink_max_side"), bool)
+                                         else C.ARCH_V2_DEFAULTS["vision_shrink_max_side"])),
+                                     "vision_gif_first_frame": bool(data.get(
+                                         "vision_gif_first_frame",
+                                         C.ARCH_V2_DEFAULTS["vision_gif_first_frame"])),
                                      # 会改变机器人表现的几项：没写过的键取默认值（=从前的做法，
                                      # 「直接@必须回应」除外）
                                      "direct_must_reply": bool(data.get(
@@ -8046,6 +8174,7 @@ class UiHandler(BaseHTTPRequestHandler):
             if not zpath or not os.path.isfile(zpath):
                 return self._reply(400, {"ok": False, "error": "先选择 zip 文件"})
             ok, msg = S.install_napcat_zip(C.load_app_config(), zpath)
+            _appcfg_probe_reset()   # NapCat 刚装进 QQNT 目录，napcat_ok 重探
             return self._reply(200, {"ok": ok, "message": msg})
         if u.path == "/api/napcat-dl-start":
             import qq_napcat_dl as _ND
@@ -8146,9 +8275,36 @@ class UiHandler(BaseHTTPRequestHandler):
                                          "error": r.get("error", "agent 未运行")})
             return self._reply(200, r)
         if u.path == "/api/backup-now":
-            import qq_bot_agent as _A
-            _A._backup_data()
-            return self._reply(200, {"ok": True})
+            # 立即备份 job 化（照表情库同步，U-3b）：POST 立即回 {task: id}，
+            # 进度卡轮询；_backup_data 在任务线程里跑并逐项上报进度，成败按
+            # 它的返回值如实显示——失败卡上是那句 error（不含路径），不再
+            # 永远回 ok=True
+            import qq_bot_agent as _A   # 先导入、再拿名额：导入抛异常时不会占着闸
+            # （闸夹在「拿到名额」与「进 try」之间的话，抛一次之后永远 409）
+
+            if not _BACKUP_JOB_LOCK.acquire(blocking=False):
+                return self._reply(409, {"ok": False,
+                                         "error": "已有一份备份正在进行，等它结束再试"})
+            def _job(tid):
+                try:
+                    def _prog(pct, msg):
+                        task_update(tid, phase="backup", pct=pct, msg=msg)
+                    res = _A._backup_data(on_progress=_prog)
+                    if not res.get("ok"):
+                        # 失败：落 error 阶段，卡片显示 _backup_data 给的那句话
+                        raise RuntimeError(str(res.get("error") or "备份失败"))
+                    return res
+                finally:
+                    _BACKUP_JOB_LOCK.release()   # 成功、失败、异常都把名额还回去
+
+            started = False
+            try:
+                tid = task_start("数据备份", _job)
+                started = True
+            finally:
+                if not started:
+                    _BACKUP_JOB_LOCK.release()
+            return self._reply(200, {"ok": True, "task": tid})
         if u.path == "/api/qq-status":
             # 代理 daemon 的 QQ 在线状态设置（set_online_status NapCat 动作）
             kind = "away" if str(body.get("kind")) == "away" else "online"
@@ -8560,19 +8716,20 @@ class UiHandler(BaseHTTPRequestHandler):
                     pass
             if "risk_limit_image_fetch" in body:
                 data["risk_limit_image_fetch"] = bool(body["risk_limit_image_fetch"])
-            # 取图限频上限：int() 后钳到范围，坏值 → 默认（0 = 该项不限）
+            # 取图限频上限：int() 后钳到范围，坏值 → 默认（0 = 该项不限）；
+            # 默认值与上限同 GET，取 qq_common 那一份
             if "risk_limit_image_fetch_per_min" in body:
                 try:
                     data["risk_limit_image_fetch_per_min"] = max(0, min(
-                        1000, int(body["risk_limit_image_fetch_per_min"])))
+                        C.IMG_FETCH_PER_MIN[1], int(body["risk_limit_image_fetch_per_min"])))
                 except (TypeError, ValueError):
-                    data["risk_limit_image_fetch_per_min"] = 10
+                    data["risk_limit_image_fetch_per_min"] = C.IMG_FETCH_PER_MIN[0]
             if "risk_limit_image_fetch_per_day" in body:
                 try:
                     data["risk_limit_image_fetch_per_day"] = max(0, min(
-                        100000, int(body["risk_limit_image_fetch_per_day"])))
+                        C.IMG_FETCH_PER_DAY[1], int(body["risk_limit_image_fetch_per_day"])))
                 except (TypeError, ValueError):
-                    data["risk_limit_image_fetch_per_day"] = 150
+                    data["risk_limit_image_fetch_per_day"] = C.IMG_FETCH_PER_DAY[0]
             if "risk_proactive_downscale" in body:
                 data["risk_proactive_downscale"] = bool(body["risk_proactive_downscale"])
             if "risk_human_pace" in body:
@@ -8667,7 +8824,9 @@ class UiHandler(BaseHTTPRequestHandler):
                     try:
                         data[_ik] = max(_lo, min(_hi, int(body[_ik])))
                     except (TypeError, ValueError):
-                        return self._reply(400, {"ok": False, "error": "历史窗口应为整数"})
+                        # 文案跟着键走（以前写死「历史窗口」，别的范围键填错时也对不上）
+                        return self._reply(400, {"ok": False, "error": "%s应为 %d-%d 的整数" % (
+                            _ARCH_V2_RANGE_NAMES.get(_ik, "「%s」" % _ik), _lo, _hi)})
             if "vision_caption_model" in body:
                 # 留空就是空：不指定识图模型，按模型链的顺序找能看图的模型。
                 # 以前留空会被换成某个厂商的型号（2026-11-25 改）
@@ -8679,6 +8838,9 @@ class UiHandler(BaseHTTPRequestHandler):
                         5000, int(body["vision_caption_daily_cap"])))
                 except (TypeError, ValueError):
                     return self._reply(400, {"ok": False, "error": "每日识图上限应为 0-5000 的整数"})
+            # 识图前缩图 / 动图取首帧三个键（U-3b 起不再单列分支）：布尔两个
+            # 在上面 ARCH_V2_BOOL_KEYS 循环、缩图边长在 ARCH_V2_RANGES 循环里
+            # 统一登记与钳值，默认也引同一份表（A-4 登记）
             if "wait_gate_enabled" in body:
                 data["wait_gate_enabled"] = bool(body["wait_gate_enabled"])
             if "burst_merge_enabled" in body:
@@ -9156,6 +9318,21 @@ class UiHandler(BaseHTTPRequestHandler):
                     cleaned["watchdog_interval"] = max(60, min(600, int(cfg_in["watchdog_interval"])))
                 except (TypeError, ValueError):
                     pass
+            if "plugin_unzip_max_mb" in cfg_in:
+                # 插件包解压后总大小上限（MB），0＝不限；坏值不动这个键（与
+                # watchdog_interval 同一惯例），越界钳回合法范围（P-1 定的尺子）
+                try:
+                    cleaned["plugin_unzip_max_mb"] = max(0, min(
+                        4096, int(cfg_in["plugin_unzip_max_mb"])))
+                except (TypeError, ValueError):
+                    pass
+            if "plugin_unzip_max_files" in cfg_in:
+                # 插件包条目数上限（文件＋目录都算），0＝不限
+                try:
+                    cleaned["plugin_unzip_max_files"] = max(0, min(
+                        100000, int(cfg_in["plugin_unzip_max_files"])))
+                except (TypeError, ValueError):
+                    pass
             if "plugin_sandbox_enabled" in cfg_in:
                 # 插件沙箱总开关（WP-16 D3）：一律转成 bool，只认 True/False/1/0
                 #（其它值不动这个键）；键不在请求体里就不动它
@@ -9171,6 +9348,7 @@ class UiHandler(BaseHTTPRequestHandler):
                     return self._reply(400, {"ok": False, "error": "close_action 非法"})
                 cleaned["close_action"] = cfg_in["close_action"]
             merged = C.save_app_config(cleaned)
+            _appcfg_probe_reset()   # qqnt_dir 等键影响探测值，立刻失效重探
             _sb_reload = True
             if "plugin_sandbox_enabled" in cleaned:
                 # 让 agent 的热加载感知到开关变了（qq_plugins.load_all_if_changed
@@ -9206,6 +9384,7 @@ class UiHandler(BaseHTTPRequestHandler):
         if u.path == "/api/autostart":
             enable = bool(body.get("enable"))
             ok, msg = S.set_autostart(enable)
+            _appcfg_probe_reset()   # 开机自启刚改过，探测缓存立刻失效
             return self._reply(200 if ok else 400, {"ok": ok, "message": msg,
                                                     "enabled": enable})
         if u.path == "/api/switch-account":
@@ -9300,6 +9479,7 @@ class UiHandler(BaseHTTPRequestHandler):
                 S.set_autostart(False)
             except Exception:
                 pass
+            _appcfg_probe_reset()   # 自启已摘，探测缓存立刻失效
             subprocess.Popen(["cmd", "/c", str(bat)], cwd=str(bat.parent),
                              creationflags=0x00000008 | 0x00000200,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -9319,6 +9499,7 @@ class UiHandler(BaseHTTPRequestHandler):
                 data["napcat_mode"] = "qqnt"
                 write_const(C.APP_CONFIG_PATH, json.dumps(
                     data, ensure_ascii=False, indent=2))
+                _appcfg_probe_reset()   # 运行时目录与 napcat_mode 都变了，立刻重探
             return self._reply(200 if r.get("ok") else 400, r)
         if u.path == "/api/napcat-mode":
             mode = str(body.get("mode") or "").strip()
@@ -9332,6 +9513,7 @@ class UiHandler(BaseHTTPRequestHandler):
             data["napcat_mode"] = mode
             write_const(C.APP_CONFIG_PATH, json.dumps(
                 data, ensure_ascii=False, indent=2))
+            _appcfg_probe_reset()   # napcat_mode 直写绕过 save_app_config，也要立刻重探
             return self._reply(200, {"ok": True, "mode": mode})
         if u.path == "/api/elevate-qq-lock":
             # 提权代理：写临时执行器 → Start-Process -Verb RunAs（用户 UAC 确认）
@@ -9464,7 +9646,7 @@ class UiHandler(BaseHTTPRequestHandler):
                 raw = base64.b64decode(str(body.get("data_b64", "")), validate=False)
             except (ValueError, TypeError):
                 return self._reply(400, {"ok": False, "error": "数据解码失败"})
-            if not raw or len(raw) > 8 * 1024 * 1024:
+            if not raw or len(raw) > _STICKER_UPLOAD_MAX_BYTES:
                 return self._reply(400, {"ok": False, "error": "图片为空或超过 8MB"})
             subdir = pathlib.Path(STICKERS_ROOT) if pool == "_global" \
                 else pathlib.Path(STICKERS_ROOT) / pool
@@ -9518,16 +9700,23 @@ class UiHandler(BaseHTTPRequestHandler):
             except Exception as e:
                 return self._reply(400, {"ok": False, "error": repr(e)})
         if u.path == "/api/stickers-sync":
-            # 同步当前表情库到指定表情库（合并：已有的跳过，不删不覆盖）
-            try:
+            # 同步当前表情库到指定表情库（合并：已有的跳过，不删不覆盖）。
+            # job 化（照 QQ/微信导出）：POST 立即回 {task: id}，进度卡轮询；
+            # 参数不合法、源/目标库不存在等失败在任务卡上如实显示（不 400）
+            src = body.get("from")
+            dst = body.get("to")
+
+            def _job(tid):
+                def _prog(done, total):
+                    task_update(tid, phase="sync",
+                                pct=int(done * 100 / total) if total else None,
+                                msg="已处理 %d/%d 张" % (done, total))
                 copied, skipped, missing = stickers_sync_pools(
-                    body.get("from"), body.get("to"))
-            except ValueError as e:
-                return self._reply(400, {"ok": False, "error": str(e)})
-            except Exception as e:
-                return self._reply(400, {"ok": False, "error": repr(e)})
-            return self._reply(200, {"ok": True, "copied": copied,
-                                     "skipped": skipped, "missing": missing})
+                    src, dst, on_progress=_prog)
+                return {"ok": True, "copied": copied, "skipped": skipped,
+                        "missing": missing}
+            return self._reply(200, {"ok": True,
+                                     "task": task_start("同步表情库", _job)})
         if u.path == "/api/stickers/update":
             pool = str(body.get("pool", "_global")).strip() or "_global"
             sid = body.get("id")
@@ -10537,10 +10726,45 @@ def _watch_parent(ppid):
 
 
 # ---------------------------------------------------------------------------
+# GET /api/app-config 的系统探测缓存（U-1）：detected_qqnt / autostart_with_windows
+# / zcode_installed / napcat_ok 四个派生值带取值时刻缓存，TTL 内复用——状态页
+# 10 秒轮询加保存后全量重拉，最坏一次请求里注册表查两遍，没必要每次都打系统接口。
+# 失效点（本进程的写路径收尾处调 _appcfg_probe_reset）：POST /api/autostart、
+# 卸载流程的 set_autostart(False)、POST /api/app-config、NapCat zip 安装。
+# load_app_config() 本身不缓存，照常每次读盘。
+_APPCFG_PROBE_TTL = 5.0
+_APPCFG_PROBE_CACHE = {}       # 键名 -> (值, 取值时刻)
+_APPCFG_PROBE_LOCK = threading.Lock()
+
+
+def _appcfg_probe(key, fn):
+    """取一个探测值：缓存未过期直接用；过期或没有才调 fn 现算并记账。"""
+    now = time.time()
+    with _APPCFG_PROBE_LOCK:
+        hit = _APPCFG_PROBE_CACHE.get(key)
+        if hit and now - hit[1] < _APPCFG_PROBE_TTL:
+            return hit[0]
+    val = fn()
+    with _APPCFG_PROBE_LOCK:
+        _APPCFG_PROBE_CACHE[key] = (val, time.time())
+    return val
+
+
+def _appcfg_probe_reset():
+    """会改探测值的写路径之后立刻调：清缓存，下次 GET 强制重探。"""
+    with _APPCFG_PROBE_LOCK:
+        _APPCFG_PROBE_CACHE.clear()
+
+
+# ---------------------------------------------------------------------------
 # 长任务进度系统：导出/插件安装等耗时操作 job 化，前端轮询 /api/task/status
 # ---------------------------------------------------------------------------
 _TASKS = {}
 _TASKS_LOCK = threading.Lock()
+# 「立即备份」同一时刻只跑一份（界面进程内）：连点两次会让两个任务线程同时写
+# 同一个备份目录，后到的那个必然失败（2026-12-10 独立审查实证）。agent 进程自己
+# 的每日备份不经这道闸——两个进程之间的竞争是现状，没有共享锁
+_BACKUP_JOB_LOCK = threading.Lock()
 
 
 def task_start(label, fn):

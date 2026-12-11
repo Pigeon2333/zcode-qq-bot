@@ -328,7 +328,7 @@ ui_call("do_POST", "/api/reply-config", {"owner_intent_enabled": False})
 chk("W7n POST 关掉后回读 False",
     ui_call("do_GET", "/api/reply-config")[0][1].get("owner_intent_enabled") is False)
 _ui_src = pathlib.Path(U.__file__).read_text(encoding="utf-8")
-chk("W7o 卡片复选框：标题、勾选绑定、保存写法齐全（「工具循环（实验性）」卡内）",
+chk("W7o 卡片复选框：标题、勾选绑定、保存写法齐全（「工具循环」卡内）",
     "听懂自然语言指令（仅主人私聊）" in _ui_src
     and "rv.owner_intent_enabled?'checked':''" in _ui_src
     and "{owner_intent_enabled:this.checked?1:0}" in _ui_src)

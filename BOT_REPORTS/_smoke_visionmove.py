@@ -380,7 +380,7 @@ def t_page(rv77, rv_def):
         chk("e2 model 分区标题依次是 API Key 与代理 / 识图模型 / 上下文 / 同时处理 / 省额度 / 按用途选模型",
             secs == ["API Key 与代理", "识图模型（后台识图与看图用）",
                      "上下文（每次带多少历史和记忆）", "同时处理", "省额度", "按用途选模型"], secs)
-        # 2026-11-27 起 style 分页多一张「工具循环（实验性）」卡（WP-07 A2a-2）
+        # 2026-11-27 起 style 分页多一张「工具循环」卡（WP-07 A2a-2；2026-12-10 标题去掉「（实验性）」）
         chk("e3 style 分页 9 张卡（原 8 + 工具循环）", cards.get("style") == 9, cards.get("style"))
     finally:
         shutil.rmtree(str(work), ignore_errors=True)

@@ -18,8 +18,9 @@
   R7b 关 → 直接执行，桩收到 (message_id, emoji_id)。
   R8  register_builtin 连调两次不抛异常，工具表里两个工具各一份（重复登记报
       同名）、risk/scope 与派单一致。
-  R9  设置页有「工具循环（实验性）」卡片与两个复选框（页面脚本各出现一次保
+  R9  设置页有「工具循环」卡片与两个复选框（页面脚本各出现一次保
       存入口）；POST 后 reply_config 落盘为布尔值（_ui_jscheck 单独跑）。
+      （2026-12-10 起「（实验性）」从卡片标题去掉：已默认开且上线多版。）
 
 隔离：import 被测模块前把 QQBOT_DATA_DIR 指到一次性临时目录（照
 _smoke_toolloop_wire.py 的做法）；模型调用（call_glm_with_fallback / call_vision）、
@@ -477,8 +478,9 @@ chk("R8b web_search=read/all、react=write/owner，参数与派单一致",
 
 SRC_UI = pathlib.Path("plugins", "qq-bot", "scripts", "qq_admin_ui.py").read_text(
     encoding="utf-8")
-chk("R9a 设置页源码有「工具循环（实验性）」卡片且挂在对话架构分节后",
-    "工具循环（实验性）" in SRC_UI and "+stArchV2(rv)+stToolLoop(rv)" in SRC_UI, "")
+chk("R9a 设置页源码有「工具循环」卡片且挂在对话架构分节后（不带「（实验性）」）",
+    "<b>工具循环</b>" in SRC_UI and "工具循环（实验性）" not in SRC_UI
+    and "+stArchV2(rv)+stToolLoop(rv)" in SRC_UI, "")
 chk("R9b 两个复选框的保存入口各出现一次",
     SRC_UI.count("onchange=\"saveKVLoad('/api/reply-config',{tool_loop_enabled:") == 1
     and SRC_UI.count("onchange=\"saveKVLoad('/api/reply-config',{tool_confirm_write:") == 1, "")

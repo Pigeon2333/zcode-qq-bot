@@ -148,10 +148,10 @@ DIS_TITLE_PLAIN = "启用后在主进程里运行"
 BOUNDARY = "权限声明只约束插件接口；没进沙箱的插件，代码与主程序在同一进程里运行"
 
 # ---- A 源码
-chk("PA1 内置页面函数白名单常量恰好两个名字",
+chk("PA1 内置页面函数白名单常量恰好四个名字（聊天导入两个＋B 站/飞书两个，U-2）",
     BLK_WARN2PAGE is not None
-    and re.search(r"const _PL_BUILTIN_PAGES=\['qqChatImpPage','wxChatImpPage'\]",
-                  BLK_WARN2PAGE) is not None,
+    and re.search(r"const _PL_BUILTIN_PAGES=\['qqChatImpPage','wxChatImpPage',"
+                  r"'biliPageHtml','larkPage'\]", BLK_WARN2PAGE) is not None,
     "白名单常量没找到或名字不对")
 chk("PA2 沙箱分支只给「自带 page.js 且文本取到了」的插件",
     BLK_PAGE is not None
@@ -167,10 +167,14 @@ chk("PA4 内置路径只认白名单名字（fn 计算带 !p.page_js 与 _PL_BUI
     BLK_PAGE is not None
     and re.search(r"!p\.page_js&&_PL_BUILTIN_PAGES\.indexOf\(p\.page\.js\)>=0",
                   BLK_PAGE) is not None)
-chk("PA5 沙箱关时的旧注入通道不再给非 page_js 的插件注入脚本",
+chk("PA5 旧注入通道已整体删除（版本对比注入分支、appendChild 注入、_sbEnabled 都不在；"
+    "sbOn 落成字面量）",
     BLK_PAGE is not None
-    and re.search(r"if\(p\.enabled&&p\.page&&p\.page_js&&pjText&&\(verChanged",
-                  BLK_PAGE) is not None)
+    and re.search(r"pjText&&\(verChanged\|\|typeof", BLK_PAGE) is None
+    and "document.body.appendChild(s)" not in BLK_PAGE
+    and "旧路径" not in BLK_PAGE
+    and "_sbEnabled" not in SCRIPT
+    and "const sbOn=true;" in BLK_PAGE)
 
 # ---- B 源码
 chk("PB1 psbBadgeHtml 顶层函数在、vPlugins 里包了一层且卡片行仍在调用",
@@ -247,10 +251,13 @@ chk("PC8 安装/更新确认框（plPermBody）原样：名称版本+能力清�
     and "比当前版本多要的" in BLK_WARN2PAGE)
 chk("PC9 记忆值不在页签表里时复位回「通用」（上次停在 perms 的用户升级后落回通用）",
     "return _ST_TABS.some(x=>x[0]===t)?t:'general'" in UI_NORM)
-chk("PC10 状态标数据：列表渲染存一份 _psbCache，plPage 优先复用、没有缓存才自己拉",
-    "window._psbCache={psb:psb,psbOk:psbOk,masterOn:masterOn}" in UI_NORM
+chk("PC10 状态标数据：列表渲染存一份 _psbCache（带写入时刻），plPage 复用未过期的、"
+    "过期或没有才自己拉并重写缓存",
+    "window._psbCache={psb:psb,psbOk:psbOk,masterOn:masterOn,at:Date.now()}" in UI_NORM
     and BLK_PAGE is not None
     and "let psbC=window._psbCache;" in BLK_PAGE
+    and "_PSB_CACHE_TTL" in BLK_PAGE
+    and "window._psbCache=psbC;" in BLK_PAGE
     and "'/api/plugins/sandbox'" in BLK_PAGE
     and "'/api/app-config'" in BLK_PAGE)
 

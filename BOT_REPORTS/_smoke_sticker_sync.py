@@ -1,18 +1,22 @@
 # -*- coding: utf-8 -*-
 """「同步当前表情库到指定表情库」冒烟（离线：不联网、不读写生产数据目录）。
 
-覆盖（对应 2026-12-02 施工单 B 节）：
+覆盖（对应 2026-12-02 施工单 B 节；2026-12-10 U-2 起端点 job 化，POST 回
+{task:id}、本冒烟轮询 /api/task/status 拿结果）：
+  0 POST 立即回 200 与 {task:id}（不在线程里同步跑完才回）；
   1 合并：源 3 张、目标 1 张（其中一张与源内容相同）→ copied 2 / skipped 1；
     新文件落在目标库自己的目录、id 自增、desc/tags 带过去、uses=0、added 有值；
   2 幂等：再同步一次 → copied 0 / skipped 3；
-  3 校验：from==to / 未知池 / "_settings" / 带路径分隔符 → 400；
+  3 校验：from==to / 未知池 / "_settings" / 带路径分隔符 → 任务失败、result
+    里的 error 如实（不再 400）；
   4 目标 _global 不存在 → 自动建；
   5 源文件缺失 → missing 计数、其余照常；
   6 目标池原有条目与文件一个不少（合并不删不覆盖）；
-  7 界面：页面源码里有「同步当前表情库到」下拉与按钮（字符串断言）。
+  7 界面：页面源码里有「同步当前表情库到」下拉与按钮（字符串断言）；
+  8 长备注与多标签原样照抄（同步是库间复制，不做入口截断：150 字备注、12 个标签）；
   9 人设库同步（2026-12-03）：没建过的人设库当目标 → 自动建（9a/9b 幂等）；
     源库为空或文件全缺失 → 不落空壳库、stickers.json 不变（9c/9d）；
-    未知目标仍 400 且文案「目标库不存在」（9e）；下拉 pools 与同步端同源
+    未知目标任务失败且文案「目标库不存在」（9e）；下拉 pools 与同步端同源
     （9f）；loadStickerPool 函数体内刷新 _stPoolCount（9g）。
 
 隔离方式：import 被测模块前把 QQBOT_DATA_DIR 指到 tempfile.mkdtemp()；服务端
@@ -27,6 +31,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 import urllib.parse
 
 sys.path.insert(0, os.path.join("plugins", "qq-bot", "scripts"))
@@ -125,14 +130,43 @@ def ui_call(method, path, bodyq=None):
     return replies
 
 
-def sync(fr, to):
-    return ui_call("do_POST", "/api/stickers-sync", {"from": fr, "to": to})[0]
+_LAST_POST = (None, {})
+
+
+def sync(fr, to, wait=10.0):
+    """POST /api/stickers-sync（端点 job 化：200 + {task:id}），随后轮询
+    /api/task/status?id= 直到 done，返回 (post_code, result)。失败任务的
+    result 是 {ok: False, error: ...}。"""
+    global _LAST_POST
+    code, b = ui_call("do_POST", "/api/stickers-sync", {"from": fr, "to": to})[0]
+    _LAST_POST = (code, b)
+    if code != 200 or not b.get("task"):
+        return code, b
+    tid = str(b["task"])
+    t0 = time.time()
+    while time.time() - t0 < wait:
+        st = ui_call("do_GET", "/api/task/status?id=" + tid)[0][1]
+        if st.get("done"):
+            return code, st.get("result") or {"ok": st.get("ok")}
+        time.sleep(0.05)
+    return code, {"ok": False, "error": "任务 %s 超时未结束" % tid}
+
+
+def sync_fail(fr, to, needle):
+    """同步任务失败且 error 里有指定文案（校验类失败现在走任务卡，不走 400）。"""
+    _code, res = sync(fr, to)
+    return _code == 200 and res.get("ok") is False \
+        and needle in str(res.get("error", ""))
 
 
 def main():
     setup_ab()
     # ---- 1 合并 ----
     code, b = sync(SRC_POOL, DST_POOL)
+    chk("1-0 POST 立即回 200、{task:id}（job 化：不在请求线程里同步跑完才回）",
+        _LAST_POST[0] == 200 and isinstance(_LAST_POST[1].get("task"), str)
+        and _LAST_POST[1].get("task"),
+        _LAST_POST)
     chk("1a 合并：copied 2 / skipped 1 / missing 0",
         code == 200 and b.get("ok") is True and b.get("copied") == 2
         and b.get("skipped") == 1 and b.get("missing") == 0, (code, b))
@@ -167,16 +201,23 @@ def main():
     chk("2b 目标库仍是 3 条（没有重复入库）",
         len(read_stickers().get(DST_POOL, {}).get("items", [])) == 3)
 
-    # ---- 3 校验 ----
-    chk("3a from == to → 400", sync(SRC_POOL, SRC_POOL)[0] == 400)
-    chk("3b 未知源池 → 400", sync("不存在的库", DST_POOL)[0] == 400)
-    chk("3c 未知目标池 → 400", sync(SRC_POOL, "不存在的库")[0] == 400)
-    chk("3d _settings 不是池 → 400（from）", sync("_settings", DST_POOL)[0] == 400)
-    chk("3e _settings 不是池 → 400（to）", sync(SRC_POOL, "_settings")[0] == 400)
-    chk("3f 池名带 / → 400", sync(SRC_POOL, "a/b")[0] == 400)
-    chk("3g 池名带 \\ → 400", sync(SRC_POOL, "a\\b")[0] == 400)
-    chk("3h 池名带 .. → 400", sync(SRC_POOL, "a..b")[0] == 400)
-    chk("3i 空 from/to → 400", sync("", DST_POOL)[0] == 400 and sync(SRC_POOL, "")[0] == 400)
+    # ---- 3 校验（U-2 起校验失败走任务卡：ok=False、error 如实）----
+    chk("3a from == to → 任务失败「不能相同」",
+        sync_fail(SRC_POOL, SRC_POOL, "源库和目标库不能相同"))
+    chk("3b 未知源池 → 任务失败「源库不存在」",
+        sync_fail("不存在的库", DST_POOL, "源库不存在"))
+    chk("3c 未知目标池 → 任务失败「目标库不存在」",
+        sync_fail(SRC_POOL, "不存在的库", "目标库不存在"))
+    chk("3d _settings 不是池 → 任务失败（from）",
+        sync_fail("_settings", DST_POOL, "_settings 不是表情库"))
+    chk("3e _settings 不是池 → 任务失败（to）",
+        sync_fail(SRC_POOL, "_settings", "_settings 不是表情库"))
+    chk("3f 池名带 / → 任务失败「库名非法」", sync_fail(SRC_POOL, "a/b", "库名非法"))
+    chk("3g 池名带 \\ → 任务失败「库名非法」", sync_fail(SRC_POOL, "a\\b", "库名非法"))
+    chk("3h 池名带 .. → 任务失败「库名非法」", sync_fail(SRC_POOL, "a..b", "库名非法"))
+    chk("3i 空 from/to → 任务失败「要指定源库和目标库」",
+        sync_fail("", DST_POOL, "要指定源库和目标库")
+        and sync_fail(SRC_POOL, "", "要指定源库和目标库"))
 
     # ---- 4 目标 _global 不存在 → 自动建 ----
     setup_ab()
@@ -304,9 +345,8 @@ def main():
         and "人设丙" not in read_stickers()
         and not (DATA_DIR / "stickers" / "人设丙").exists(), (code, b))
 
-    r9e = sync(SRC_POOL, "不存在的库")
-    chk("9e 目标非池/非人设/非_global → 400 且 error=「目标库不存在」",
-        r9e[0] == 400 and r9e[1].get("error") == "目标库不存在", r9e)
+    chk("9e 目标非池/非人设/非_global/_zcode → 任务失败「目标库不存在」",
+        sync_fail(SRC_POOL, "不存在的库", "目标库不存在"))
 
     pools9 = ui_call("do_GET", "/api/stickers")[0][1].get("pools", [])
     results9 = []

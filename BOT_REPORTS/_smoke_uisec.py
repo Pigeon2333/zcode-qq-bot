@@ -17,7 +17,11 @@
     body.appendChild 数脚本、桩 /api/app-config 返回 plugin_page_sandbox:false）
     改为钉沙箱路径（iframe 挂进 #plpage、不再向宿主全局注入）并直接调 _sbEnabled()；
     旧注入路径没有独立函数可直调（内联在 plPage 里，残枝留到下一版删），对应旧用例
-    于 2026-12-02 删除并在本说明登记。
+    于 2026-12-02 删除并在本说明登记。2026-12-10 残枝删净（U-1）：plPage 里的
+    版本对比注入分支与 _sbEnabled 恒真函数已从源码删除、调用点落成 const sbOn=true
+    （与 vPlugins 一致），「_sbEnabled() 恒 true」用例 4s 及夹具里的 sbEnabled 导出
+    一并删除；「旧通道不存在」的静态断言由 _smoke_plugin_page_dispatch 的 PA5 钉，
+    4e'（appendChild 计 0）删码后依然成立、保留。
   5 出站请求钉住地址：连的是校验时的 IP；重定向逐跳重新校验/钉住；
     解析到非公网拒绝；https 的 server_hostname 与 Host 头都用原域名。
   6 设备操控新开关 device_ctrl_open_allow_exe：缺键读出 False、保存后 True。
@@ -525,7 +529,7 @@ const sandbox = {
 };
 const names = Object.keys(sandbox);
 const mod = new Function(...names, input.helpers + '\n' + input.code +
-  '\nreturn {plPage: plPage, mktInstall: mktInstall, plInstall: plInstall, voiceCollect: voiceCollect, voiceKeyClear: voiceKeyClear, sbEnabled: _sbEnabled};')(
+  '\nreturn {plPage: plPage, mktInstall: mktInstall, plInstall: plInstall, voiceCollect: voiceCollect, voiceKeyClear: voiceKeyClear};')(
   ...Object.values(sandbox));
 const out = {};
 (async () => {
@@ -545,9 +549,6 @@ const out = {};
     iframes: calls.iframes.length,
     sandboxAttr: (calls.iframes[0] && calls.iframes[0].attrs) ? calls.iframes[0].attrs.sandbox : null,
     html: view.html, page: els.plpage.innerHTML};
-  // _sbEnabled 收敛后恒真：直接调，且不应再发任何请求
-  calls.api.length = 0;
-  out.sb = {value: await mod.sbEnabled(), apiCalls: calls.api.slice()};
   // mktInstall：确认框拦截（两步制：先 preview 拿权限清单，确认后带 preview_file 装）
   confirmAnswer = false; calls.dlg.length = 0; calls.runTask.length = 0; calls.api.length = 0;
   await mod.mktInstall('uisec_off', false);
@@ -637,9 +638,8 @@ const out = {};
     chk("4e'' 声明式设置区块照常渲染在沙箱外（设置卡 + plSet 保存通道还在）",
         "插件设置" in (on.get("page") or "") and 'onchange="plSet' in (on.get("page") or ""),
         (on.get("page") or "")[:160])
-    sb = out.get("sb") or {}
-    chk("4s _sbEnabled() 直接调恒 true、不再发任何请求",
-        sb.get("value") is True and not sb.get("apiCalls"), sb)
+    # 2026-12-10（U-1）：_sbEnabled 恒真函数与其直调用例 4s 已随旧注入残枝一并删除；
+    # 「旧通道不存在」的静态断言由 _smoke_plugin_page_dispatch 的 PA5 承担。
 
     mno = out.get("mktNo") or {}
     mup = out.get("mktUpd") or {}
