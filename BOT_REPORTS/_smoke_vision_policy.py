@@ -194,7 +194,6 @@ def run_gate(msg, mode):
 
     with patched(A, call_glm_with_fallback=_cg,
                  vision_enabled=lambda: True, vision_mode=lambda: mode,
-                 gate_v2_lean_history_on=lambda: False,
                  out=lambda l: None):
         A._reply_gate_v2(NullDaemon(), msg, [{"role": "system", "content": "S"},
                                              {"role": "user", "content": "U"}], "P")
@@ -504,7 +503,7 @@ def run_cv_real(urls, record=False):
                  vision_model=lambda: "vm-x",
                  _vision_candidates=lambda pref: [("k1", "KEY", "vm-x", 0, 0)],
                  resolve_thinking=lambda m, t="", route="reply": ({}, 600),
-                 _img_to_datauri=lambda u, daemon=None:
+                 _img_to_datauri=lambda u, daemon=None, prep=True:
                  "data:image/png;base64,AAA",
                  _vision_attempt=_attempt):
         try:

@@ -213,7 +213,9 @@ def run_call_vision_rec(urls):
     URI，模型链桩返回固定文本，带回视觉请求的 user 内容（抛异常时存 raised）。"""
     rec = {"attempts": [], "raised": None}
 
-    def _uri(u, daemon=None):
+    def _uri(u, daemon=None, prep=True):
+        # prep 形参：真实 _img_to_datauri 自 A-4 起多了 prep 关键字（转发记录
+        # 路径传 prep=False），桩签名跟着真实签名走
         if "fail" in u:
             return None   # 取不到的图（本地化失败）
         return ("data:image/gif;base64,RRR" if ".gif" in u

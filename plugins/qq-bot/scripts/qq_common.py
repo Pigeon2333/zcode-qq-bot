@@ -33,6 +33,8 @@ APP_VERSION = "0.5.28"         # 发布版本号（更新检查与本页展示�
 #     怎么装配提示词），不是风格；关掉任一项即回到从前。
 #   - vision_caption 默认关：后台识图会把会话里的图片发给模型服务商识别，属于
 #     第三方信息类功能——独立开关、默认关闭。
+#   - vision_shrink_enabled / vision_gif_first_frame 默认关：识图前改写图片
+#     （缩图/取首帧）——关着时送给模型的数据与从前逐字节一致。
 #   - len_follow_group / proactive_mode=reason / nudge_mode=restrained / react_only
 #     默认关或为旧值：这四种是风格偏好（更短、更克制、可以不说话），要用户自己选。
 #   - direct_must_reply 默认开：只保证「被点名了会应一声」，不规定怎么说。
@@ -44,6 +46,9 @@ ARCH_V2_DEFAULTS = {
     "vision_caption_model": "",          # 识图模型；留空＝不指定，按模型链的顺序找能看图的模型。
                                           # 不设内置默认值：不是所有用户都用同一家模型（2026-11-25）
     "vision_caption_daily_cap": 600,     # 每天最多识多少条带图消息（0=不识）
+    "vision_shrink_enabled": False,      # 识图前先把大图缩小（等比缩到长边上限后重编码）
+    "vision_shrink_max_side": 1024,      # 缩图后的长边上限（像素）；合法 256-4096，坏值回默认
+    "vision_gif_first_frame": False,     # 识图前把动图（GIF）转成第一帧静态图
     "direct_must_reply": True,           # 直接@或回复时必须回应（模型沉默时带提示重试一次）
     "len_follow_group": False,           # 向群友的消息长度看齐（关：长度只受「闲聊回复长度上限」约束）
     "proactive_mode": "open",            # 主动消息风格：open=随缘找话头（从前）；reason=有具体由头才发
@@ -53,9 +58,11 @@ ARCH_V2_DEFAULTS = {
     "hist_budget_chars": 5000,           # v2 历史块字符预算，超出时丢最旧的（1000-20000）
 }
 ARCH_V2_BOOL_KEYS = ("prompt_v2", "reply_v2", "reply_json", "vision_caption",
+                     "vision_shrink_enabled", "vision_gif_first_frame",
                      "direct_must_reply", "len_follow_group", "react_only")
 ARCH_V2_MODES = {"proactive_mode": ("open", "reason"), "nudge_mode": ("classic", "restrained")}
-ARCH_V2_RANGES = {"hist_lines": (10, 120), "hist_budget_chars": (1000, 20000)}
+ARCH_V2_RANGES = {"hist_lines": (10, 120), "hist_budget_chars": (1000, 20000),
+                  "vision_shrink_max_side": (256, 4096)}
 
 # 表情回应（QQ 系统表情，NapCat set_msg_emoji_like 的 emoji_id）。
 # agent 教学 / daemon 执行 / 管理台勾选三方共用的全集；默认全开。
@@ -148,12 +155,20 @@ DEFAULT_CONFIG = {
     "zcode_ctx_write_daily": 20,       # 每天最多追加条数
     "ui_allow_sandbox_cors": True,     # 允许 ZCode 侧栏插件面板调用管理台接口（沙箱来源跨域，默认开；跨域仍只放行沙箱来源）
     "plugin_sandbox_enabled": True,  # 插件进程隔离总开关（WP-16）：开＝清单标了 "sandbox": true 的插件在独立宿主进程里跑；关＝全部同进程（回退用）；缺键＝开
+    "plugin_unzip_max_mb": 64,     # 插件包解压后总大小上限（MB）：安装/更新/预览解包时声明字节合计超过就拒绝；0＝不限（合法 0-4096）
+    "plugin_unzip_max_files": 2000,  # 插件包内条目数上限（文件＋目录都算）：超过就拒绝；0＝不限（合法 0-100000）
     "update_check": True,          # 启动时检查 GitHub Release 新版本（只查一次，不自动装）
     "update_repo": DEFAULT_UPDATE_REPO,  # 更新源仓库 owner/name（可改成自己的 fork/镜像）
     "update_token": "",            # 私有仓库读取 Release 用的 GitHub Token（留空=公开仓库匿名读）
     "update_mirror": "auto",       # 下载加速：auto=直连失败自动换镜像 | off=只直连 | 自定义前缀
     "update_skip_version": "",     # 用户选择跳过的版本号（如 0.1.2）
 }
+
+# 取图限频（reply_config 的 risk_limit_image_fetch_per_min / _per_day）的默认值与
+# 上限：daemon 读配置时兜底、管理台显示默认值与保存时钳制都用这一份，别各抄一遍。
+# 每项 (默认, 上限)；0 = 该项不限。取值与从前一致（2026-12-10 只是把散落的字面值收拢）
+IMG_FETCH_PER_MIN = (10, 1000)       # 每分钟最多取几张图
+IMG_FETCH_PER_DAY = (150, 100000)    # 每天最多取几张图
 
 # 备份/恢复统一文件清单（basename 冲突无；子目录文件扁平存放）
 # 备份范围分组（UI 勾选用）。critical=True 的组取消勾选时 UI 弹强提醒

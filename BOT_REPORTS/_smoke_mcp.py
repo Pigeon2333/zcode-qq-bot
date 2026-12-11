@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 """冒烟：qq_mcp / qq_mcp_server 离线回归。
 覆盖：总开关闸门（mcp_allowed/tool_index/call_tool）、SSE POST 鉴权头、
-收件箱目录三级解析、发送预检+投递回执（假 daemon，端口 0）、凭据打码。
+收件箱目录三级解析、发送预检+投递回执（假 daemon，端口 0）、凭据打码、
+qq_pause 暂停/恢复（假管理台：pause/resume/toggle/缺省/非法 action/当前
+状态取不到/管理台连不上，2026-12-10 A-6 起）。
 不连 ws、不碰真实端口（39763/4/5）、不读写 ~/.zcode-qq-bot（QQBOT_DATA_DIR
 在 import 前就指向临时目录）。"""
 import ast
@@ -339,6 +341,113 @@ finally:
     _srv.server_close()
     _thd.join(2)
 
+# ============ E2. qq_pause：暂停/恢复（假管理台，端口 0） ============
+class _FakeAdmin(http.server.BaseHTTPRequestHandler):
+    state = {"broken": False}     # broken=True 时回非 JSON 页面
+    reqs = []                     # (path, body_dict) 记录
+    errors = []
+
+    def log_message(self, *a):
+        pass
+
+    def handle_error(self, request, client_address):
+        _FakeAdmin.errors.append("handler error")
+
+    def _reply(self, obj):
+        body = json.dumps(obj).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        # 先读完请求体再回包（同 D 段的假 daemon：不读就关会 RST）
+        _n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(_n) if _n > 0 else b""
+        try:
+            body = json.loads(raw.decode("utf-8") or "{}")
+        except ValueError:
+            body = {}
+        _FakeAdmin.reqs.append((self.path, body))
+        if _FakeAdmin.state["broken"]:
+            bad = b"<html>not json</html>"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(bad)))
+            self.end_headers()
+            self.wfile.write(bad)
+            return
+        self._reply({"ok": True, "paused": bool(body.get("paused"))})
+
+
+_ui_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeAdmin)
+_ui_srv.daemon_threads = True
+FAKE_UI_PORT = _ui_srv.server_address[1]
+_ui_thd = threading.Thread(target=_ui_srv.serve_forever, daemon=True)
+_ui_thd.start()
+_mc = os.path.join(TMP, "model_chain.json")
+
+try:
+    def _mc_write(cfg):
+        Path(_mc).write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+
+    set_app_cfg({"daemon_port": DEAD_PORT, "agent_admin_port": DEAD_PORT,
+                 "ui_port": FAKE_UI_PORT})
+    _mc_write({"models": [], "paused": False})
+    _FakeAdmin.reqs.clear()
+    r1 = S.t_qq_pause({"action": "pause"})
+    chk("P1 action=pause: 请求体 {paused:true, src:mcp}、回 ok=true paused=true",
+        r1 == {"ok": True, "paused": True} and _FakeAdmin.reqs == [
+            ("/api/pause", {"paused": True, "src": "mcp"})])
+    r2 = S.t_qq_pause({"action": "resume"})
+    chk("P2 action=resume: 请求体 paused=false、回 paused=false",
+        r2 == {"ok": True, "paused": False}
+        and _FakeAdmin.reqs[-1][1] == {"paused": False, "src": "mcp"})
+    _mc_write({"models": [], "paused": True})
+    r3 = S.t_qq_pause({"action": "toggle"})
+    chk("P3 toggle 当前 paused=true: 取反成 false", r3 == {"ok": True, "paused": False}
+        and _FakeAdmin.reqs[-1][1]["paused"] is False)
+    _mc_write({"models": [], "paused": False})
+    r4 = S.t_qq_pause({"action": "toggle"})
+    chk("P4 toggle 当前 paused=false: 取反成 true", r4 == {"ok": True, "paused": True}
+        and _FakeAdmin.reqs[-1][1]["paused"] is True)
+    r5 = S.t_qq_pause({})
+    chk("P5 缺 action: 默认 toggle（当前 false → 请求 paused=true）",
+        r5.get("ok") is True and r5.get("paused") is True
+        and _FakeAdmin.reqs[-1][1]["paused"] is True)
+    _n_before = len(_FakeAdmin.reqs)
+    r6 = S.t_qq_pause({"action": "restart"})
+    chk("P6 action 非法: ok=false、不发请求",
+        r6.get("ok") is False and len(_FakeAdmin.reqs) == _n_before)
+    Path(_mc).write_text("{ broken json", encoding="utf-8")
+    r7 = S.t_qq_pause({"action": "toggle"})
+    chk("P7 当前状态取不到（坏 JSON）: 按未暂停 toggle → paused=true",
+        r7 == {"ok": True, "paused": True})
+    _FakeAdmin.state["broken"] = True
+    try:
+        r8 = S.t_qq_pause({"action": "pause"})
+    finally:
+        _FakeAdmin.state["broken"] = False
+    chk("P8 回非 JSON: ok=false、固定中文文案（不回传服务端原始内容）",
+        r8.get("ok") is False and "暂停操作没有成功" in str(r8.get("error"))
+        and "html" not in str(r8.get("error")).lower())
+    set_app_cfg({"daemon_port": DEAD_PORT, "agent_admin_port": DEAD_PORT,
+                 "ui_port": DEAD_PORT})
+    r9 = S.t_qq_pause({"action": "pause"})
+    chk("P9 管理台连不上: ok=false「机器人服务没有运行」",
+        r9.get("ok") is False and "机器人服务没有运行" in str(r9.get("error")))
+    defs = {t["name"]: t for t in S.TOOL_DEFS}
+    chk("P10 TOOL_DEFS 登记 qq_pause：描述写清暂停语义（私聊也不回）与怎么恢复",
+        "qq_pause" in defs and "暂停或恢复机器人的回复" in defs["qq_pause"]["description"]
+        and "暂停后群聊和私聊都不回" in defs["qq_pause"]["description"]
+        and "聊天里说「恢复」不管用" in defs["qq_pause"]["description"]
+        and S.TOOL_MAP.get("qq_pause") is S.t_qq_pause)
+finally:
+    _ui_srv.shutdown()
+    _ui_srv.server_close()
+    _ui_thd.join(2)
+
 # ============ F. 不变量 ============
 # 用 AST 判定（注释里写着「不 import qq_common」的原因说明，不能拿子串搜）
 _tree = ast.parse(src_server)
@@ -353,6 +462,8 @@ chk("F2 TOOL_DEFS qq_send 描述带投递语义说明",
     and "delivered=true 才表示已发出" in defs.get("qq_send", ""))
 chk("F3 假 daemon 线程已收尾", not _thd.is_alive())
 chk("F4 假 daemon 服务端无处理错误", not _FakeDaemon.errors)
+chk("F5 假管理台线程已收尾、无处理错误", not _ui_thd.is_alive()
+    and not _FakeAdmin.errors)
 
 print()
 print("%d 项通过，%d 项失败" % (passed, len(fails)))

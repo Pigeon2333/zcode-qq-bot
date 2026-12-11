@@ -6,6 +6,7 @@
   qq_status / qq_logs / qq_send / qq_notify / qq_inject
   qq_config_get / qq_config_set / qq_memory_add
   qq_persona_list / qq_persona_switch / qq_task_done / qq_sticker_add
+  qq_pause
 另声明 ZCode 侧栏面板资源 ui://qq-bot/panel.html（内容 = 管理台页面本身）。
 
 安全模型：
@@ -30,6 +31,8 @@ import uuid
 DATA_DIR = os.environ.get("QQBOT_DATA_DIR") or os.path.join(
     os.path.expanduser("~"), ".zcode-qq-bot")
 TOOLS = []
+# 表情包入库（qq_sticker_add）单图大小上限；超过拒收入库，取值不变
+_STICKER_ADD_MAX_BYTES = 8 * 1024 * 1024
 
 
 def _load_cfg():
@@ -341,6 +344,41 @@ def t_qq_task_done(a):
         return {"ok": False, "error": repr(e)}
 
 
+def _zc_entry_id_ok(v):
+    """表情条目 id 必须是整数（bool 不算）——与机器人侧
+    qq_bot_agent._sticker_entry_id_ok 同口径。"""
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _zc_pool_backfill_ids(pool):
+    """给 _zcode 池缺整数 id 的老条目确定性补号（与机器人侧
+    qq_bot_agent._sticker_backfill_ids 同一规则：两个进程各自算、结果相同，
+    先后落盘也拿到同一个号）：nxt = max(池 next_id（非整数忽略）, 现有最大
+    整数 id+1, 1)，按列表顺序给每个 id 不是整数的条目 id=nxt 再自增，最后
+    回写 next_id。"""
+    items = pool.get("items") if isinstance(pool, dict) else None
+    if not isinstance(items, list):
+        return False
+    nxt = pool.get("next_id")
+    if not _zc_entry_id_ok(nxt):
+        nxt = None
+    max_id = 0
+    for it in items:
+        if isinstance(it, dict) and _zc_entry_id_ok(it.get("id")):
+            max_id = max(max_id, it["id"])
+    cur = max(nxt if nxt is not None else 1, max_id + 1, 1)
+    changed = False
+    for it in items:
+        if isinstance(it, dict) and not _zc_entry_id_ok(it.get("id")):
+            it["id"] = cur
+            cur += 1
+            changed = True
+    if not _zc_entry_id_ok(pool.get("next_id")) or cur != pool.get("next_id"):
+        pool["next_id"] = cur
+        changed = True
+    return changed
+
+
 def t_qq_sticker_add(a):
     """表情包入库：复制图片到 stickers/_zcode 池并登记（视觉描述由机器人自动补）。"""
     if not _zcode_on("zcode_sticker_enabled"):
@@ -348,8 +386,9 @@ def t_qq_sticker_add(a):
     src = str(a.get("path") or "").strip()
     if not os.path.isfile(src):
         return {"ok": False, "error": "文件不存在: %s" % src}
-    if os.path.getsize(src) > 8 * 1024 * 1024:
-        return {"ok": False, "error": "图片超过 8MB"}
+    if os.path.getsize(src) > _STICKER_ADD_MAX_BYTES:
+        return {"ok": False, "error": "图片超过 %dMB"
+                % (_STICKER_ADD_MAX_BYTES // (1024 * 1024))}
     import shutil
     pool_dir = os.path.join(DATA_DIR, "stickers", "_zcode")
     os.makedirs(pool_dir, exist_ok=True)
@@ -367,8 +406,16 @@ def t_qq_sticker_add(a):
     pool = data.setdefault("_zcode", {"desc": "ZCode 生产素材", "items": []})
     if "items" not in pool or not isinstance(pool["items"], list):
         pool["items"] = []
-    pool["items"].append({"file": "_zcode/" + name, "desc": str(a.get("desc") or ""),
-                          "tags": ["ZCode"], "uses": 0, "added": int(time.time())})
+    # 早先入库的老条目没有 id：先按与机器人侧相同的规则确定性补号，再给新
+    # 条目发号（= next_id），号不冲突——这样 _zcode 条目才能进聊天的表情菜单/查找
+    _zc_pool_backfill_ids(pool)
+    nid = pool.get("next_id")
+    if not _zc_entry_id_ok(nid):
+        nid = 1
+    pool["items"].append({"id": nid, "file": "_zcode/" + name, "pool": "_zcode",
+                          "desc": str(a.get("desc") or ""), "tags": ["ZCode"],
+                          "uses": 0, "added": int(time.time())})
+    pool["next_id"] = nid + 1
     import pathlib
     tmp = sp + ".mcp.tmp"
     pathlib.Path(tmp).write_text(json.dumps(data, ensure_ascii=False, indent=2),
@@ -376,6 +423,44 @@ def t_qq_sticker_add(a):
     os.replace(tmp, sp)
     return {"ok": True, "file": "_zcode/" + name,
             "note": "已入库 _zcode 池；视觉描述稍后自动生成"}
+
+
+def _paused_read():
+    """当前暂停状态：存 model_chain.json 顶层 paused 键（管理台 /api/pause
+    写、agent 启动时照旧生效的那份）。文件读不到 / 坏 JSON 按未暂停——
+    toggle 拿这个状态取反。直接读盘不走 HTTP：机器人暂停时往往正是
+    agent/daemon 不正常的时刻，resume 不能依赖它们活着。"""
+    try:
+        cfg = json.loads(pathlib.Path(
+            os.path.join(DATA_DIR, "model_chain.json")).read_text(encoding="utf-8"))
+        return bool(cfg.get("paused")) if isinstance(cfg, dict) else False
+    except (OSError, ValueError):
+        return False
+
+
+def t_qq_pause(a):
+    """暂停或恢复机器人的回复（暂停后群聊和私聊都不回；恢复要用本工具或管理台的
+    暂停按钮，聊天里说「恢复」不管用——暂停期间收件循环不拉箱，主人的私聊遥控
+    也到不了机器人）。
+    action：pause / resume / toggle（缺省 toggle）；toggle 先读当前暂停状态
+    再取反。写走管理台 /api/pause（UI 令牌鉴权；管理台负责通知 agent）。"""
+    act = str(a.get("action") or "toggle").strip().lower()
+    if act not in ("pause", "resume", "toggle"):
+        return {"ok": False, "error": "action 只支持 pause / resume / toggle"}
+    if act == "pause":
+        target = True
+    elif act == "resume":
+        target = False
+    else:
+        target = not _paused_read()
+    _d, _ag, ui = _ports()
+    try:
+        r = _req(ui, "POST", "/api/pause", {"paused": target, "src": "mcp"})
+    except OSError:
+        return {"ok": False, "error": "机器人服务没有运行"}
+    if not isinstance(r, dict) or not r.get("ok"):
+        return {"ok": False, "error": "暂停操作没有成功，请到管理台状态页重试"}
+    return {"ok": True, "paused": bool(r.get("paused"))}
 
 
 TOOL_DEFS = [
@@ -422,12 +507,16 @@ TOOL_DEFS = [
      "inputSchema": {"type": "object", "required": ["path"],
          "properties": {"path": {"type": "string", "description": "图片绝对路径"},
                         "desc": {"type": "string", "description": "可选备注（视觉描述会自动补）"}}}},
+    {"name": "qq_pause", "description": "暂停或恢复机器人的回复（暂停后群聊和私聊都不回；恢复要用本工具或管理台的暂停按钮，聊天里说「恢复」不管用）",
+     "inputSchema": {"type": "object", "properties": {
+         "action": {"type": "string", "enum": ["pause", "resume", "toggle"],
+                    "description": "pause=暂停 resume=恢复 toggle=按当前状态取反（缺省）"}}}},
 ]
 TOOL_MAP = {t["name"]: fn for t, fn in zip(
     TOOL_DEFS, [t_qq_status, t_qq_logs, t_qq_send, t_qq_notify, t_qq_inject,
                 t_qq_config_get, t_qq_config_set, t_qq_memory_add,
                 t_qq_persona_list, t_qq_persona_switch, t_qq_task_done,
-                t_qq_sticker_add])}
+                t_qq_sticker_add, t_qq_pause])}
 
 
 # ---------------- 插件侧栏面板（ui.surfaces → resources） ----------------
@@ -695,7 +784,7 @@ def handle(req):
         return {"jsonrpc": "2.0", "id": rid, "result": {
             "protocolVersion": version,
             "capabilities": {"tools": {}, "resources": {}},
-            "serverInfo": {"name": "qq-bot", "version": "0.2.0"}}}
+            "serverInfo": {"name": "qq-bot", "version": "0.2.1"}}}
     if method in ("notifications/initialized", "notifications/cancelled"):
         return None  # 通知无响应
     if method == "ping":

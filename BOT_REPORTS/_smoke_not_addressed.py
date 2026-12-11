@@ -503,7 +503,7 @@ def gate_v2(msg, persona="小测", dm=None, last_age=None, not_asked=None):
     if not_asked is not None:
         msg["_not_asked"] = not_asked
     with patched(A, call_glm_with_fallback=_cg, vision_enabled=lambda: False,
-                 gate_v2_lean_history_on=lambda: False, out=_cap_out,
+                 out=_cap_out,
                  _react_allowed=lambda: False, react_only_on=lambda: False):
         verdict = A._reply_gate_v2(dm, msg,
                                    [{"role": "system", "content": "S"},

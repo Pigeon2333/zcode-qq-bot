@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """冒烟：qq_mcp_server 插件侧栏面板（ui.surfaces → resources）离线回归。
-覆盖：initialize 协议版本回显与 capabilities.resources、tools/list 与改动前
-逐字节一致（内嵌旧版输出的固定字符串）、resources/list 与插件清单一致、
+覆盖：initialize 协议版本回显与 capabilities.resources、tools/list 逐字节
+一致（内嵌固定字符串：旧 12 工具字节不动 + 2026-12-10 追加的 qq_pause）、
+resources/list 与插件清单一致、
 resources/read 全部出口（正常页 / 机器人没运行 / 配置或令牌缺失 / 跨域没开
 404·501·超时 / 令牌不对锁定页）、令牌只出现在服务端替换位。
 隔离：QQBOT_DATA_DIR 指临时目录（import 前设置）；假管理台是只起在
@@ -77,8 +78,9 @@ def read_panel(uri=S.PANEL_URI):
 
 
 # 旧版（改动前）qq_mcp_server 的 tools/list 输出固定串：由 git HEAD 版本驱动
-# 导出（json.dumps(ensure_ascii=False)）。钉住：现有 12 个工具一个不许动。
-PINNED_TOOLS_LIST = '''{"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "qq_status", "description": "查看 QQ 机器人运行状态（daemon/agent/登录/统计）", "inputSchema": {"type": "object", "properties": {}}}, {"name": "qq_logs", "description": "看机器人运行日志（最近 n 条，默认40）", "inputSchema": {"type": "object", "properties": {"n": {"type": "number", "description": "条数 5-200"}}}}, {"name": "qq_send", "description": "让机器人发一条 QQ 消息（群或私聊）；ok=true 只表示已入队；delivered=true 才表示已发出", "inputSchema": {"type": "object", "required": ["chat_type", "chat_id", "text"], "properties": {"chat_type": {"type": "string", "enum": ["group", "private"]}, "chat_id": {"type": "string", "description": "群号或QQ号"}, "text": {"type": "string"}}}}, {"name": "qq_notify", "description": "向机器人主人 QQ 发一条通知（长任务完成/重要事件）", "inputSchema": {"type": "object", "required": ["text"], "properties": {"text": {"type": "string"}}}}, {"name": "qq_inject", "description": "注入测试消息（不经过真实 QQ，调试人设/触发用）", "inputSchema": {"type": "object", "required": ["chat_type", "chat_id", "text"], "properties": {"chat_type": {"type": "string", "enum": ["group", "private"]}, "chat_id": {"type": "string"}, "user_id": {"type": "number", "description": "发送者QQ（默认主人）"}, "name": {"type": "string", "description": "发送者昵称"}, "text": {"type": "string"}}}}, {"name": "qq_config_get", "description": "读机器人回复配置（kind=app 读应用配置）", "inputSchema": {"type": "object", "properties": {"kind": {"type": "string", "enum": ["reply", "app"]}}}}, {"name": "qq_config_set", "description": "改机器人回复配置单项（key/value）", "inputSchema": {"type": "object", "required": ["key", "value"], "properties": {"key": {"type": "string"}, "value": {}}}}, {"name": "qq_memory_add", "description": "给机器人加一条长期记忆", "inputSchema": {"type": "object", "required": ["scope", "id", "text"], "properties": {"scope": {"type": "string", "enum": ["group", "contact"]}, "id": {"type": "string"}, "text": {"type": "string"}}}}, {"name": "qq_persona_list", "description": "列出机器人的人设与当前激活项", "inputSchema": {"type": "object", "properties": {}}}, {"name": "qq_persona_switch", "description": "切换机器人人设", "inputSchema": {"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}}}}, {"name": "qq_task_done", "description": "回执 ZCode 收件箱任务完成（结果会自动转发主人QQ）；不传 task_file 自动取最早待办", "inputSchema": {"type": "object", "properties": {"task_file": {"type": "string", "description": "zcode-tasks 里的文件名"}, "result": {"type": "string", "description": "结果说明/成果摘要"}}}}, {"name": "qq_sticker_add", "description": "把本地图片入库为机器人表情包（_zcode 池，自动生成描述）", "inputSchema": {"type": "object", "required": ["path"], "properties": {"path": {"type": "string", "description": "图片绝对路径"}, "desc": {"type": "string", "description": "可选备注（视觉描述会自动补）"}}}}]}}'''
+# 导出（json.dumps(ensure_ascii=False)）。钉住：原有 12 个工具一个字节不许动；
+# 2026-12-10 A-6 在末尾追加第 13 个工具 qq_pause（串已同步）。
+PINNED_TOOLS_LIST = '''{"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "qq_status", "description": "查看 QQ 机器人运行状态（daemon/agent/登录/统计）", "inputSchema": {"type": "object", "properties": {}}}, {"name": "qq_logs", "description": "看机器人运行日志（最近 n 条，默认40）", "inputSchema": {"type": "object", "properties": {"n": {"type": "number", "description": "条数 5-200"}}}}, {"name": "qq_send", "description": "让机器人发一条 QQ 消息（群或私聊）；ok=true 只表示已入队；delivered=true 才表示已发出", "inputSchema": {"type": "object", "required": ["chat_type", "chat_id", "text"], "properties": {"chat_type": {"type": "string", "enum": ["group", "private"]}, "chat_id": {"type": "string", "description": "群号或QQ号"}, "text": {"type": "string"}}}}, {"name": "qq_notify", "description": "向机器人主人 QQ 发一条通知（长任务完成/重要事件）", "inputSchema": {"type": "object", "required": ["text"], "properties": {"text": {"type": "string"}}}}, {"name": "qq_inject", "description": "注入测试消息（不经过真实 QQ，调试人设/触发用）", "inputSchema": {"type": "object", "required": ["chat_type", "chat_id", "text"], "properties": {"chat_type": {"type": "string", "enum": ["group", "private"]}, "chat_id": {"type": "string"}, "user_id": {"type": "number", "description": "发送者QQ（默认主人）"}, "name": {"type": "string", "description": "发送者昵称"}, "text": {"type": "string"}}}}, {"name": "qq_config_get", "description": "读机器人回复配置（kind=app 读应用配置）", "inputSchema": {"type": "object", "properties": {"kind": {"type": "string", "enum": ["reply", "app"]}}}}, {"name": "qq_config_set", "description": "改机器人回复配置单项（key/value）", "inputSchema": {"type": "object", "required": ["key", "value"], "properties": {"key": {"type": "string"}, "value": {}}}}, {"name": "qq_memory_add", "description": "给机器人加一条长期记忆", "inputSchema": {"type": "object", "required": ["scope", "id", "text"], "properties": {"scope": {"type": "string", "enum": ["group", "contact"]}, "id": {"type": "string"}, "text": {"type": "string"}}}}, {"name": "qq_persona_list", "description": "列出机器人的人设与当前激活项", "inputSchema": {"type": "object", "properties": {}}}, {"name": "qq_persona_switch", "description": "切换机器人人设", "inputSchema": {"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}}}}, {"name": "qq_task_done", "description": "回执 ZCode 收件箱任务完成（结果会自动转发主人QQ）；不传 task_file 自动取最早待办", "inputSchema": {"type": "object", "properties": {"task_file": {"type": "string", "description": "zcode-tasks 里的文件名"}, "result": {"type": "string", "description": "结果说明/成果摘要"}}}}, {"name": "qq_sticker_add", "description": "把本地图片入库为机器人表情包（_zcode 池，自动生成描述）", "inputSchema": {"type": "object", "required": ["path"], "properties": {"path": {"type": "string", "description": "图片绝对路径"}, "desc": {"type": "string", "description": "可选备注（视觉描述会自动补）"}}}}, {"name": "qq_pause", "description": "暂停或恢复机器人的回复（暂停后群聊和私聊都不回；恢复要用本工具或管理台的暂停按钮，聊天里说「恢复」不管用）", "inputSchema": {"type": "object", "properties": {"action": {"type": "string", "enum": ["pause", "resume", "toggle"], "description": "pause=暂停 resume=恢复 toggle=按当前状态取反（缺省）"}}}}]}}'''
 
 # 假管理台页面：占位符 3 处（属性 / 文本 / 脚本字符串），结构仿真页面头部
 FAKE_PAGE = """<!DOCTYPE html>
@@ -176,11 +178,14 @@ chk("A4 capabilities 声明 resources 且保留 tools",
     "resources" in caps and "tools" in caps)
 
 # ============ B. tools/list 与改动前逐字节一致 ============
-# 固定串由旧版以 id=1 驱动导出，这里也用 id=1 发请求，整帧逐字节比对
+# 固定串由旧版以 id=1 驱动导出，这里也用 id=1 发请求，整帧逐字节比对。
+# 2026-12-10 A-6 起新增第 13 个工具 qq_pause（追加在末尾，前 12 个字节不动）。
 out = json.dumps(S.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
                  ensure_ascii=False)
-chk("B1 tools/list 输出与旧版固定串逐字节一致", out == PINNED_TOOLS_LIST)
-chk("B2 工具数量仍为 12", len(rpc("tools/list")["result"]["tools"]) == 12)
+chk("B1 tools/list 输出与固定串逐字节一致（旧 12 工具字节不动 + qq_pause）",
+    out == PINNED_TOOLS_LIST)
+chk("B2 工具数量 13（旧 12 + qq_pause）",
+    len(rpc("tools/list")["result"]["tools"]) == 13)
 
 # ============ C. 清单一致性 ============
 plugin = json.loads(Path(os.path.join(
@@ -191,8 +196,8 @@ mcp_json = json.loads(Path(os.path.join(
     BASE, "plugins", "qq-bot", ".mcp.json")).read_text(encoding="utf-8"))
 mkt_item = [p for p in market.get("plugins", []) if p.get("name") == "qq-bot"]
 surfaces = (plugin.get("ui") or {}).get("surfaces") or []
-chk("C1 清单 JSON 合法、版本 0.2.0、ui.surfaces 恰一个面板",
-    plugin.get("version") == "0.2.0" and len(surfaces) == 1)
+chk("C1 清单 JSON 合法、版本 0.2.1、ui.surfaces 恰一个面板",
+    plugin.get("version") == "0.2.1" and len(surfaces) == 1)
 chk("C2 市场清单 qq-bot 版本与清单版本一致",
     len(mkt_item) == 1 and mkt_item[0].get("version") == plugin.get("version"))
 chk("C3 面板 id=admin、availability=session",
@@ -208,7 +213,7 @@ chk("C6 resources/list 声明的地址与清单一致、MIME 为 mcp-app profile
     and res0.get("mimeType") == "text/html;profile=mcp-app" == S.PANEL_MIME)
 chk("C7 resources/list 响应不含假令牌", TOK not in json.dumps(rl, ensure_ascii=False))
 init_result = rpc("initialize", {"protocolVersion": "2025-06-18"})["result"]
-chk("C8 serverInfo.name=qq-bot 且 version 与清单版本一致（0.2.0）",
+chk("C8 serverInfo.name=qq-bot 且 version 与清单版本一致（qq_mcp_server 侧需同步清单版本）",
     init_result["serverInfo"]["name"] == plugin.get("name")
     and init_result["serverInfo"]["version"] == plugin.get("version"))
 
