@@ -30,9 +30,9 @@ ERR_TYPES = ("timeout", "denied", "noent", "remote", "down", "proto")
 
 # 动作类方法 → 受强制权限 ID（None＝隐含允许）。键覆盖 PluginAPI 的全部
 # 动作类方法＋21.2 新增的六个（owner_qq/call_model/history/group_names/
-# search_web/enabled_groups）。注册类方法（on_tick/every/inject_context/
-# on_message/on_observe/route）不在此表——它们留在宿主进程本地登记，
-# 不产生反向请求（受强制权限在 REGISTER_PERMS）。
+# search_web/enabled_groups）＋P-2b 的 persona_info。注册类方法（on_tick/
+# every/inject_context/on_message/on_observe/route）不在此表——它们留在
+# 宿主进程本地登记，不产生反向请求（受强制权限在 REGISTER_PERMS）。
 API_PERMS = {
     "send":             "message.send",
     "send_image":       "message.send",
@@ -51,6 +51,7 @@ API_PERMS = {
     "group_names":      "history.read",
     "search_web":       "network",
     "enabled_groups":   "history.read",
+    "persona_info":     "persona.read",
 }
 
 # 注册类方法 → 受强制权限 ID。注册在宿主进程本地完成、不经过 agent，

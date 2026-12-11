@@ -11,15 +11,9 @@
 - 注入块精简（≤320 字），页面显示预计 token 消耗增幅
 """
 
-import json
 import re
-import os
 import threading
 import time
-
-DATA_DIR = os.environ.get("QQBOT_DATA_DIR") or os.path.join(
-    os.path.expanduser("~"), ".zcode-qq-bot")
-GROUPS_PATH = os.path.join(DATA_DIR, "group_whitelist.json")
 
 _BUF_CAP = 600          # 每群样本环形上限
 _LEARN_MIN = 60         # 触发一次蒸馏所需的新样本数（可在页面调）
@@ -46,7 +40,7 @@ def register(api):
     api.route("estimate", lambda args: _estimate(api))
     api.route("learn_now", lambda args: _learn_now(api, args or {}))
     api.route("status", lambda args: _status(api))
-    api.route("persona_names", lambda args: _persona_names())
+    api.route("persona_names", lambda args: _persona_names(api))
     api.route("dbg", lambda args: {"name": repr(getattr(api, "name", None)),
                                    "type": type(getattr(api, "name", None)).__name__,
                                    "host_type": type(api).__name__})
@@ -72,15 +66,10 @@ def _cfg(api):
     return c
 
 
-def _persona_names():
-    """人设卡名单（原始 collection：跳过 _ 开头键）；供「喂给谁」勾选。"""
+def _persona_names(api):
+    """人设卡名单（走 api.persona_info：跳过 _ 开头键、跳过空内容）；供「喂给谁」勾选。"""
     try:
-        import qq_style_store as _SS
-        data = _SS._load_coll()
-        names = sorted(k for k in data.keys()
-                       if not k.startswith("_") and str(data.get(k) or "").strip())
-        return {"ok": True, "personas": names,
-                "active": str(data.get("_active", "") or "")}
+        return api.persona_info()
     except Exception as e:
         return {"ok": False, "error": repr(e)}
 
@@ -233,8 +222,7 @@ def _learn_now(api, args):
 
 def _gname(api, gid):
     try:
-        daemon = api._host.daemon
-        names = daemon.group_names() if daemon else {}
+        names = api.group_names()
         return str((names or {}).get(gid) or "")
     except Exception:
         return ""
@@ -248,10 +236,9 @@ def _distill(api, gid):
             return
         sample = list(b["msgs"][-_DISTILL_N:])
     try:
-        import qq_bot_agent as A
         msgs = [{"role": "system", "content": _LEARN_SYS},
                 {"role": "user", "content": "\n".join(sample)[:5000]}]
-        _m, reply = A.call_glm_with_fallback(msgs, "")
+        reply = api.call_model(msgs)
         lines = [ln.strip().lstrip("-•·").strip()[:70]
                  for ln in str(reply or "").splitlines()]
         lines = [ln for ln in lines if 6 <= len(ln) <= 70][:8]
@@ -297,10 +284,9 @@ def _inject(api, chat_type, chat_id, **kw):
     if scope == "persona":
         allowed = [str(x) for x in (c.get("personas") or [])]
         try:
-            import qq_style_store as _SS
-            cur_active = str(_SS._load_coll().get("_active", "") or "")
+            cur_active = str(api.persona_info().get("active", "") or "")
         except Exception:
-            cur_active = ""
+            cur_active = ""    # 取不到＝按「当前人设名为空」处理（与改前一致）
         if cur_active not in allowed:
             return ""
     elif scope == "global":
@@ -382,18 +368,14 @@ def _record_del(api, args):
 # ---------------- 群消息白名单联动 ----------------
 
 def _wl_groups(api):
-    """读群消息白名单（供页面展示/勾选）；群名走 daemon 缓存。"""
+    """读机器人启用的群名单（供页面展示/勾选）；群名走 api.group_names()。"""
     try:
-        with open(GROUPS_PATH, "r", encoding="utf-8") as f:
-            d = json.load(f)
-        gids = [str(g) for g in (d.get("groups") or []) if str(g).strip()]
-    except (OSError, ValueError):
+        gids = [str(g) for g in (api.enabled_groups() or []) if str(g).strip()]
+    except Exception:
         return {"ok": False, "error": "群消息白名单读取失败"}
     names = {}
     try:
-        daemon = api._host.daemon
-        if daemon:
-            names = daemon.group_names() or {}
+        names = api.group_names() or {}
     except Exception:
         pass
     return {"ok": True, "groups": [{"id": g, "name": str(names.get(g) or "")} for g in gids]}
@@ -402,10 +384,8 @@ def _wl_groups(api):
 def _wl_sync(api, args):
     """一键从群消息白名单同步到学习群（默认合并；replace=true 整体替换）。"""
     try:
-        with open(GROUPS_PATH, "r", encoding="utf-8") as f:
-            d = json.load(f)
-        wl = [str(g) for g in (d.get("groups") or []) if str(g).strip()]
-    except (OSError, ValueError):
+        wl = [str(g) for g in (api.enabled_groups() or []) if str(g).strip()]
+    except Exception:
         return {"ok": False, "error": "群消息白名单读取失败"}
     c = _cfg(api)
     if (args or {}).get("replace"):

@@ -6,6 +6,7 @@
 
 import json
 import os
+import threading
 import time
 
 DATA_DIR = os.environ.get("QQBOT_DATA_DIR") or os.path.join(
@@ -13,6 +14,14 @@ DATA_DIR = os.environ.get("QQBOT_DATA_DIR") or os.path.join(
 BRIEF_PATH = os.path.join(DATA_DIR, "hot_brief.json")
 HIST_DIR = os.path.join(DATA_DIR, "hot_history")
 _API = None          # register 存下句柄，供 _line 读开关（inject 签名没有 api）
+# 沙箱里定时回调上限 15 秒、页面接口上限 55 秒，而刷新整链（两处各 12 秒
+# 联网＋搜索＋最多两次模型提炼）远超这两个上界——定时回调与页面接口都只
+# 负责起后台线程，重活 _refresh 在线程里干（同进程模式也一并受益：原先
+# 同步刷新会占住 agent 的定时器线程）。refresh_now 与到点自动共用同一个
+# 任务：已有任务在跑时不重复起；last 记最近一次结果（ts/ok/error），
+# 页面轮询 refresh_status 拿结果。
+_JOB = {"running": False, "last": None}
+_JOB_LOCK = threading.Lock()
 # 注入截断上限（字符）。400 时 10+ 条的清单尾部整段被切（实测：模型收不到
 # 第 10 条之后的新闻，用户问"总结里明明有"的条目它真没见过）。800 字符
 # ≈ 470 token，覆盖 15+ 条完整清单；≈ 相对典型上下文 +10%
@@ -24,7 +33,8 @@ def register(api):
     _API = api
     api.on_tick(api.every(1, lambda d: _auto_check(api)))   # 每分钟检查到点
     api.route("estimate", lambda args: _estimate())
-    api.route("refresh_now", lambda args: _refresh(api))
+    api.route("refresh_now", lambda args: _route_refresh_now(api))
+    api.route("refresh_status", lambda args: _route_refresh_status())
     api.route("history", lambda args: _history_list())
     api.route("get_day", lambda args: _get_day(str((args or {}).get("date") or "")))
     api.route("delete_day", lambda args: _delete_day(str((args or {}).get("date") or "")))
@@ -118,8 +128,63 @@ def _clean_history(api):
     return removed
 
 
+def _start_refresh(api):
+    """起一次后台刷新任务；已有任务在跑时不重复起（返回 False）。
+    线程没起来时把「正在刷新」的标志复位再抛给调用方（别让它永远占着）。"""
+    with _JOB_LOCK:
+        if _JOB["running"]:
+            return False
+        _JOB["running"] = True
+    try:
+        threading.Thread(target=_refresh_job, args=(api,), daemon=True).start()
+    except Exception:
+        with _JOB_LOCK:
+            _JOB["running"] = False
+        raise
+    return True
+
+
+def _refresh_job(api):
+    """后台刷新任务体：跑完把结果（含失败原因）记进 _JOB["last"]，再清
+    running。先记 last 后清 running——状态查询要看到「跑完＋结果」一起出现。"""
+    last = None
+    try:
+        res = _refresh(api)
+        ok = bool(res.get("ok"))
+        last = {"ts": time.time(), "ok": ok,
+                "error": None if ok else str(res.get("error") or "")[:200]}
+    except Exception as e:      # _refresh 理论上不抛；兜一层防标志卡在 running
+        last = {"ts": time.time(), "ok": False, "error": repr(e)[:200]}
+    finally:
+        with _JOB_LOCK:
+            _JOB["last"] = last
+            _JOB["running"] = False
+
+
+def _route_refresh_now(api):
+    """页面「立刻总结」：起后台任务立即返回；已有任务在跑时回「正在刷新」，
+    不重复跑（定时到点与手动共用同一任务）。"""
+    try:
+        started = _start_refresh(api)
+    except Exception as e:
+        return {"ok": False, "error": "起刷新任务失败：%r" % (e,)}
+    if not started:
+        return {"ok": False, "running": True, "error": "正在刷新"}
+    return {"ok": True, "started": True}
+
+
+def _route_refresh_status(_args=None):
+    """页面轮询用的只读状态：running＋最近一次结果（没跑过时 last 为 null）。"""
+    with _JOB_LOCK:
+        running = bool(_JOB["running"])
+        last = _JOB["last"]
+    return {"ok": True, "running": running,
+            "last": dict(last) if last else None}
+
+
 def _auto_check(api):
-    """到点自动总结：每天在配置的 时:分 之后跑一次（错过开机则启动后补跑）。"""
+    """到点自动总结：每天在配置的 时:分 之后跑一次（错过开机则启动后补跑）。
+    到点只起后台任务就返回（沙箱里定时回调上限 15 秒，刷新整链远超）。"""
     if not api.load("auto_enabled", True):
         return
     try:
@@ -136,16 +201,16 @@ def _auto_check(api):
     if api.load("last_auto_day", "") == today:
         return
     api.store("last_auto_day", today)
-    api.log("auto refresh @%02d:%02d" % (hh, mm))
-    _refresh(api)
+    try:
+        started = _start_refresh(api)
+    except Exception:
+        return          # 线程没起来：今天不补跑（与原来失败即等明天一致）
+    if started:
+        api.log("auto refresh @%02d:%02d" % (hh, mm))
 
 
 def _search_text(api):
     """按用户配置的来源关键词搜索（、/,/分隔，最多 3 组），合并结果。"""
-    try:
-        import qq_bot_agent as A
-    except Exception as e:
-        return "搜索失败：%r" % (e,)
     raw = str(api.load("query", "") or "").strip()
     if not raw:
         return ""          # 未配置自定义关键词时跳过搜索（默认来源=热榜直抓）
@@ -154,8 +219,7 @@ def _search_text(api):
     parts = []
     for q in queries:
         try:
-            res, _backend = A.search_web(q)
-            res = str(res or "").strip()
+            res = str(api.search_web(q) or "").strip()
             if res:
                 parts.append("【%s】\n%s" % (q, res))
         except Exception as e:
@@ -259,12 +323,6 @@ def _refine(api, raw_text):
     模型偶发 429/超时会静默失败——重试一次并把原因写进插件日志。"""
     import re as _re
     import time as _t
-    try:
-        import qq_bot_agent as A
-    except Exception as e:
-        if api:
-            api.log("refine unavailable %r" % e)
-        return raw_text
     msgs = [{"role": "system", "content": _SUM_SYS},
             {"role": "user", "content": str(raw_text)[:4000]}]
     junk = _re.compile(
@@ -274,8 +332,7 @@ def _refine(api, raw_text):
     for attempt in (1, 2):
         lines = []
         try:
-            _m, reply = A.call_glm_with_fallback(msgs, "")
-            reply = str(reply or "").strip()
+            reply = str(api.call_model(msgs) or "").strip()
             lines = [ln.strip() for ln in reply.splitlines() if ln.strip()]
             lines = [ln for ln in lines if ln.startswith("-") or ln.startswith("•")]
             lines = [ln for ln in lines if not junk.search(ln)]

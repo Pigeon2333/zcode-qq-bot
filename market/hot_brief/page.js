@@ -62,10 +62,23 @@ async function hbSetOldTitles(on){
  toast(on?'已保存：往日热点只留标题（今天的速览不受影响），下条回复起生效':'已保存：往日热点恢复完整要点，下条回复起生效');
 }
 async function hbRefresh(){
+ // 刷新改成了后台任务（1.5.2 起）：refresh_now 只负责「起任务就返回」，
+ // 结果要轮询 refresh_status 拿（页面接口上限 55 秒，刷新整链跑不完）。
  const m=document.getElementById('hb-msg');m&&(m.textContent='总结中…（搜索+提炼约 10-30 秒）');
  const r=await api('/api/plugins/call',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:'hot_brief',method:'refresh_now'})}).catch(()=>({ok:false}));
- if(m)m.textContent=r.ok?'✓ 已更新今日速览':'失败：'+(r.error||'');
- if(r.ok)plPage('hot_brief');
+ const busy=r&&r.running===true;   // 已有任务在跑（回「正在刷新」）：同样进轮询
+ if(!r.ok&&!busy){m&&(m.textContent='失败：'+(r.error||''));return}
+ for(let i=0;i<300;i++){
+  await new Promise(res=>setTimeout(res,1000));
+  const st=await api('/api/plugins/call',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:'hot_brief',method:'refresh_status'})}).catch(()=>null);
+  if(!st||st.ok!==true)continue;   // 单次轮询失败不算数，下一秒再问
+  if(st.running)continue;
+  const last=st.last||{};
+  if(last.ok){m&&(m.textContent='✓ 已更新今日速览');plPage('hot_brief');}
+  else m&&(m.textContent='失败：'+(last.error||'原因不明'));
+  return;
+ }
+ m&&(m.textContent='后台仍在刷新（极端情况下要几分钟；稍后重开本页可看结果）');
 }
 async function hbSetAuto(on){
  await api('/api/plugins/call',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:'hot_brief',method:'set_auto',args:{enabled:on}})});

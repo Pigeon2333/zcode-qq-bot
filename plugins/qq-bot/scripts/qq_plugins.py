@@ -73,6 +73,8 @@ PERM_TABLE = {
                        "desc": "往机器人的提示词里加内容", "enforced": True},
     "http.route":     {"methods": ("route",),
                        "desc": "在管理台里提供自己的页面和接口", "enforced": True},
+    "persona.read":   {"methods": ("persona_info",),
+                       "desc": "读取机器人的人设名单与当前人设名", "enforced": True},
     "network":        {"methods": (), "desc": "自己联网（如调用第三方服务）",
                        "enforced": False},
     "system.read":    {"methods": (), "desc": "读取系统信息（如电脑状态）",
@@ -84,14 +86,16 @@ PERM_TABLE = {
 IMPLIED_METHODS = ("log", "store", "load", "setting")   # 只碰插件自己的存储与设置
 _METHOD_PERM = {m: pid for pid, e in PERM_TABLE.items() if e["enforced"]
                 for m in e["methods"]}
-# 六个新方法（WP-16 D2；表与 qq_plugin_proto.API_PERMS 一致）：同进程下也要
-# 声明才能用（清单完全没写 permissions 的旧插件照旧全放行——_guard 只在
-# declared=True 时查表）。owner_qq 是 None＝隐含允许（_guard 不拦它，方法体
-# 也不调 _guard）。
+# 新方法（WP-16 D2 六个＋P-2b 的 persona_info；表与 qq_plugin_proto.API_PERMS
+# 一致）：同进程下也要声明才能用（清单完全没写 permissions 的旧插件照旧全
+# 放行——_guard 只在 declared=True 时查表）。owner_qq 是 None＝隐含允许
+# （_guard 不拦它，方法体也不调 _guard）。persona_info 同时在 PERM_TABLE 的
+# persona.read 方法组里，两处映射同值，update 是幂等的。
 _EXTRA_METHOD_PERM = {"owner_qq": None, "call_model": "model.call",
                       "history": "history.read", "group_names": "history.read",
                       "search_web": "network",
-                      "enabled_groups": "history.read"}
+                      "enabled_groups": "history.read",
+                      "persona_info": "persona.read"}
 # update 时滤掉 None：owner_qq 隐含允许、没有 _guard 调用点，让它进
 # _METHOD_PERM 会让「_guard 调用点与映射一致且全部受强制」的既有静态检查
 # （_smoke_market_perms B0，本单不可改）失真。
@@ -383,6 +387,12 @@ class PluginAPI:
         self._guard("enabled_groups")
         return self._host.cap_enabled_groups()
 
+    def persona_info(self):
+        """人设名单与当前人设名（P-2b 新增；需要权限 persona.read）。
+        只回名字，不回人设卡内容。"""
+        self._guard("persona_info")
+        return self._host.cap_persona_info()
+
 
 _ACTIVE_HOST = None   # agent 进程里最近一次 load_all 的宿主（plugin-call 端点用）
 
@@ -527,6 +537,26 @@ class PluginHost:
             raise RuntimeError("宿主未提供 groups 能力")
         r = fn()
         return [str(g) for g in r] if isinstance(r, list) else []
+
+    def cap_persona_info(self):
+        """人设名单与当前人设名（P-2b 新增；只回名字，不回人设卡内容）。
+        数据来源与 qq_style_store._load_coll() 相同（DATA_DIR/personas/
+        collection.json）：跳过 _ 开头的键、跳过内容为空的人设，_active 是
+        当前人设名（没有就是空串）；读不到/坏 JSON 时按空名单＋空当前人设
+        处理（与插件迁移前的异常分支一致）。qq_common 函数内延迟 import：
+        本模块在界面进程也被 import，顶层不许挂宿主 qq_* 模块。"""
+        import qq_common as C
+        try:
+            d = json.loads((pathlib.Path(C.DATA_DIR) / "personas"
+                            / "collection.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            d = {}
+        data = d if isinstance(d, dict) else {}
+        names = sorted(str(k) for k in data.keys()
+                       if not str(k).startswith("_")
+                       and str(data.get(k) or "").strip())
+        return {"ok": True, "personas": names,
+                "active": str(data.get("_active", "") or "")}
 
     def cap_search_web(self, query):
         """联网搜索，返回结果文本（str；没结果是空串）。"""
@@ -961,6 +991,8 @@ class PluginHost:
             return self.cap_search_web(args.get("query"))
         if method == "enabled_groups":
             return self.cap_enabled_groups()
+        if method == "persona_info":
+            return self.cap_persona_info()
         raise qq_plugin_sandbox.SandboxRemote(
             "noent", "agent 侧没有实现反向方法 %s" % method)
 
@@ -1308,16 +1340,50 @@ def _safe_name(name):
     return bool(_re.fullmatch(r"[a-z0-9_]{2,32}", str(name)))
 
 
+def _unzip_limits():
+    """解压上限（plugin_unzip_max_mb / plugin_unzip_max_files，见 qq_common）。
+    每次调用现读 app_config（改了立即生效）；坏值/越界值钳回合法范围。
+    返回 (max_mb, max_files)；0 ＝ 不限。"""
+    def _clamp(v, lo, hi, default):
+        try:
+            v = int(v)
+        except (TypeError, ValueError):
+            return default
+        return max(lo, min(hi, v))
+    try:
+        import qq_common as C
+        cfg = C.load_app_config()
+    except Exception:
+        return (64, 2000)
+    return (_clamp(cfg.get("plugin_unzip_max_mb"), 0, 4096, 64),
+            _clamp(cfg.get("plugin_unzip_max_files"), 0, 100000, 2000))
+
+
 # ---------------- 安装 / 卸载 / 预览 ----------------
 
 def _unzip_to_temp(zip_path, tmp):
     """zip 安全解包（zip 内路径逐条校验：禁绝对路径/../盘符、只允许安全字符集）
+    + 解压上限（条目数 / 声明的解压后总字节，超限在解任何文件之前拒绝）
     + 定位 manifest（根或单层子目录）。安装与预览共用；错误串是对外文案，别改。
     返回 (错误串或 None, manifest 所在目录)。"""
     import re as _re
     import zipfile
     with zipfile.ZipFile(zip_path) as zf:
-        for info in zf.infolist():
+        infos = zf.infolist()
+        # 两道上限先于任何 extract：zipfile 解单条目最多产出声明的字节数
+        # （读满即停），按 info.file_size 合计判就是实际上界。
+        max_mb, max_files = _unzip_limits()
+        if max_files and len(infos) > max_files:
+            return ("插件包里的条目数超过上限（上限 %d，这个包有 %d 条）。"
+                    "确属正常插件的话，可以在插件页的设置里调高上限。"
+                    % (max_files, len(infos)), None)
+        if max_mb:
+            total = sum(i.file_size for i in infos)
+            if total > max_mb * 1024 * 1024:
+                return ("插件包解压后超过上限（上限 %d MB，这个包解压后约 %d MB）。"
+                        "确属正常插件的话，可以在插件页的设置里调高上限。"
+                        % (max_mb, -(-total // (1024 * 1024))), None)
+        for info in infos:
             n = info.filename.replace("\\", "/")
             if not n or n.startswith("/") or ".." in n.split("/") \
                     or ":" in n or not _re.fullmatch(
@@ -1384,6 +1450,10 @@ def install_from_zip(zip_path):
                 "note": note}
     except zipfile.BadZipFile:
         return {"ok": False, "error": "zip 包损坏"}
+    except (RuntimeError, NotImplementedError):
+        # 加密条目（zipfile 抛 RuntimeError）、条目用了不支持的压缩方法或
+        # 版本（NotImplementedError）：同当包损坏拒收，不让内部异常穿到界面。
+        return {"ok": False, "error": "zip 包损坏"}
     except OSError as e:
         return {"ok": False, "error": repr(e)}
     finally:
@@ -1439,6 +1509,9 @@ def preview_from_zip(zip_path):
                 "installed_version": installed_version,
                 "would_reject": would}
     except zipfile.BadZipFile:
+        return {"ok": False, "error": "zip 包损坏"}
+    except (RuntimeError, NotImplementedError):
+        # 同 install_from_zip：加密条目/未知压缩方法当包损坏拒收。
         return {"ok": False, "error": "zip 包损坏"}
     except OSError as e:
         return {"ok": False, "error": repr(e)}

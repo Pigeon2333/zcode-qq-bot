@@ -396,6 +396,12 @@ class RemotePluginAPI:
         """机器人启用的群号列表（str）；需要权限 history.read。"""
         return self._rpc("enabled_groups")
 
+    def persona_info(self):
+        """人设名单与当前人设名（P-2b 新增；需要权限 persona.read）。
+        只回名字，不回人设卡内容。权限在 agent 侧反向执行器按 API_PERMS 强制
+        （与其他动作类方法一致）。"""
+        return self._rpc("persona_info")
+
 
 # ---------------- 宿主进程主体 ----------------
 

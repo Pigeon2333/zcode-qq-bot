@@ -38,6 +38,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 
 _TMP = tempfile.mkdtemp(prefix="qqbot_mkt_iso_")
 _HOME = os.path.join(_TMP, "home")
@@ -95,10 +96,10 @@ def patched(obj, **names):
 
 # 派单定的 11 个插件：新补丁版本号 + 应声明权限（底稿 5.12 汇总表）
 EXPECT = {
-    "hot_brief":      {"version": "1.5.1", "enforced": ["hooks.tick", "http.route", "context.inject"],
+    "hot_brief":      {"version": "1.5.2", "enforced": ["hooks.tick", "http.route", "context.inject"],
                        "advisory": ["network", "model.call", "files.write"]},
-    "style_learn":    {"version": "1.0.2", "enforced": ["hooks.tick", "hooks.message", "context.inject", "http.route"],
-                       "advisory": ["model.call"]},
+    "style_learn":    {"version": "1.0.3", "enforced": ["hooks.tick", "hooks.message", "context.inject", "http.route", "persona.read"],
+                       "advisory": ["model.call", "history.read"]},
     "qq_daily_word":  {"version": "1.0.3", "enforced": ["hooks.tick", "context.inject"],
                        "advisory": ["network", "files.write"]},
     "humanizer_zh":   {"version": "1.0.1", "enforced": ["context.inject"],
@@ -219,9 +220,14 @@ for name in NAMES:
         {"declared": False, "enforced": (), "advisory": (), "unknown": (),
          "invalid": False}
     declared_enf = set(pp_now["enforced"])
+    # P-2a：api.search_web / api.call_model 的 pid（network / model.call）在
+    # PERM_TABLE 里是仅告知，声明落 advisory；_guard 的语义是「advisory 也
+    # 算声明了」（同进程与沙箱同判），所以这里按 enforced∪advisory 收
+    declared_all = declared_enf | set(pp_now["advisory"])
     missing = {m: ENFORCED_BY_METHOD[m] for m in used_enforced
-               if ENFORCED_BY_METHOD[m] not in declared_enf}
-    chk("B1 %s 实际调用的受强制方法 id ⊆ 声明（扫 %s）"
+               if ENFORCED_BY_METHOD[m] not in declared_all}
+    chk("B1 %s 实际调用的受强制方法 id ⊆ 声明（扫 %s；advisory 也算声明，"
+        "与 _guard 语义一致）"
         % (name, ",".join(scanned) or "-"), not missing,
         missing or sorted(used_enforced))
     # daemon / _host 直用（guard 管不到的路径，打印供人工核对）
@@ -407,6 +413,15 @@ with patched(A, call_glm_with_fallback=lambda msgs, s, **k: (None, ""),
         print("INFO C6 直调非权限异常（网络桩/参数不足，逐条供核对）：")
         for l in route_errs:
             print("INFO C6   " + l)
+    # P-2a：hot_brief 1.5.2 起定时回调与 refresh_now 只起后台任务——撤网络桩
+    # （退出 with）之前等它的后台线程跑完，免得线程在桩撤掉后碰真网络
+    _hb = sys.modules.get("qqplugin_hot_brief")
+    if _hb is not None and getattr(_hb, "_JOB", None) is not None:
+        _deadline = time.time() + 30
+        while _hb._JOB.get("running") and time.time() < _deadline:
+            time.sleep(0.1)
+        print("INFO C6b hot_brief 后台任务已收尾（running=%s，last=%s）"
+              % (_hb._JOB.get("running"), _hb._JOB.get("last")))
     no_bad_logs("C7 全程日志无 PERM_DENY / PluginPermissionError",
                 "PLUGIN_PERM_DENY", "PluginPermissionError")
 

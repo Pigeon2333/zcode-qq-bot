@@ -221,6 +221,7 @@ manifest 加可选字段 `permissions`（字符串列表，词表里的 ID）：
 | `hooks.message` | on_message / on_observe | 读取聊天消息（含没人 @ 机器人的消息） | 是 |
 | `context.inject` | inject_context | 往机器人的提示词里加内容 | 是 |
 | `http.route` | route | 在管理台里提供自己的页面和接口 | 是 |
+| `persona.read` | persona_info | 读取机器人的人设名单与当前人设名 | 是 |
 | `network` | —（自己联网） | 自己联网（如调用第三方服务） | 否，仅告知 |
 | `system.read` | —（读系统信息） | 读取系统信息（如电脑状态） | 否，仅告知 |
 | `model.call` | —（import 宿主调模型） | 直接调用模型 | 否，仅告知 |
@@ -248,10 +249,10 @@ manifest 加可选字段 `permissions`（字符串列表，词表里的 ID）：
 ### 插件沙箱（进程隔离）
 
 manifest.json 加 `"sandbox": true`，声明这个插件支持在独立进程里运行。含义：这个插件只用
-`register(api)` 给你的 api 接口（含下面六个新方法）与 tick 参数上的 daemon 代理，能在宿主
+`register(api)` 给你的 api 接口（含下面七个新方法）与 tick 参数上的 daemon 代理，能在宿主
 进程里跑；实际跑在哪里由管理台插件页的总开关决定（关掉＝所有插件回主进程）。
 
-**能用什么**：api 的全部方法不变，另有六个新方法：
+**能用什么**：api 的全部方法不变，另有七个新方法：
 
 | 方法 | 所需权限 | 说明 |
 | --- | --- | --- |
@@ -261,6 +262,7 @@ manifest.json 加 `"sandbox": true`，声明这个插件支持在独立进程里
 | `api.group_names()` | `history.read` | 群名表 |
 | `api.search_web(query)` | `network` | 联网搜索 |
 | `api.enabled_groups()` | `history.read` | 机器人启用的群号列表（str） |
+| `api.persona_info()` | `persona.read` | 人设名单与当前人设名（只回名字，不回人设卡内容） |
 
 tick 回调收到的 daemon 只有白名单里的方法：`history / send / send_image / send_voice /
 send_record / set_msg_reaction / get_voice_file / set_qq_status / set_typing / group_names`。

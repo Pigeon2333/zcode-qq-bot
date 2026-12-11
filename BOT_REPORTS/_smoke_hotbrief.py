@@ -249,7 +249,8 @@ chk("E6 切分：冒号在开头→保留整句",
 # --- 场景F：manifest 版本与 page.js 接线 ---
 mf = json.loads((REPO / "market" / "hot_brief" / "manifest.json").read_text(encoding="utf-8"))
 # 2026-12-06：随包市场 11 个插件补权限声明时各升了一个补丁号（1.5.0 → 1.5.1），钉住的版本跟着改
-chk("F1 manifest 版本 1.5.1", mf.get("version") == "1.5.1")
+# 2026-12-10：迁入沙箱（定时回调与页面接口改成起后台任务）再升一个补丁号（1.5.1 → 1.5.2）
+chk("F1 manifest 版本 1.5.2", mf.get("version") == "1.5.2")
 page = (REPO / "market" / "hot_brief" / "page.js").read_text(encoding="utf-8")
 chk("F2 page.js 已接新开关（路由名+控件 id）",
     "set_old_titles_only" in page and "hb-oldtitles" in page)
