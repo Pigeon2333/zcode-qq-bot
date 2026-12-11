@@ -122,6 +122,61 @@ def ensure_ws_token(path=None):
     return t
 
 
+def ensure_ctl_token(path=None):
+    """确保控制令牌存在且非空，返回令牌（daemon 控制口、管理台、agent、qqctl
+    共用的 X-QQBot-Token）。
+
+    全新安装时数据目录是空的，这个文件以前没有任何代码创建——daemon 永远
+    起不来，提示里那条「首次请用控制台初始化」的路早已不存在（2026-12-11 读
+    代码查出；本机没暴露是因为这个文件是桌面应用之前手工建的）。与
+    ensure_ws_token 同一做法：不存在或内容为空 → 生成 32 hex 原子写入；已有
+    内容 → 原样返回，不改写文件。写不成时返回空串（调用方据此报未启动，
+    绝不拿一个别的进程读不到的令牌去起 daemon）。path 供离线测试注入。
+
+    生成这一步要经得起两处同时拉 daemon（桌面的自动启动线程与管理台的启动接口，
+    组件互斥锁等超时放行时都会走到这里）：两方各写各的临时文件（名字带进程号），
+    再用「建硬链接」把临时文件挂成目标名——目标已经存在就挂不上，于是只有一个
+    方建得成，另一方读到的是对方写的那个；最后都以盘上内容为准返回，不会出现
+    「daemon 拿着一个令牌起、管理台读到另一个」。文件系统不支持硬链接时退回
+    整份替换。"""
+    import secrets as _secrets
+    p = pathlib.Path(path) if path is not None else C.DATA_ROOT / "token"
+
+    def _read():
+        """盘上的令牌（去掉首尾空白）；读不到或不是合法文本返回空串。"""
+        try:
+            return p.read_text(encoding="utf-8").strip()
+        except (OSError, ValueError):     # ValueError：内容不是合法文本，等同没有
+            return ""
+
+    t = _read()
+    if t:
+        return t
+    t = _secrets.token_hex(16)
+    tmp = p.with_name("%s.qqbot.%d.tmp" % (p.name, os.getpid()))
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(t, encoding="utf-8")
+        try:
+            os.link(str(tmp), str(p))
+        except FileExistsError:
+            # 目标已经在了：是刚才那个没有可用内容的旧文件就整份换掉；
+            # 是别的进程刚建好的有效令牌就沿用它
+            if not _read():
+                os.replace(str(tmp), str(p))
+        except OSError:
+            os.replace(str(tmp), str(p))     # 不支持硬链接的文件系统
+    except OSError:
+        return ""
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+    # 以盘上为准：建不成目标的那一方在这里拿到对方写的令牌
+    return _read() or t
+
+
 # ---------------- 启动路径：组件不等协议端、系统查询限时、拉起互斥 ----------------
 #
 # 2026-12-08 部署 0.5.28 那晚，「打开应用自动启动机器人」走了约 150 秒才
@@ -533,9 +588,9 @@ def ensure_daemon(cfg):
         elif port_open(port):
             return "daemon 已在运行"
         ws_token = ensure_ws_token()
-        ctl_token = read_token_file("token")
+        ctl_token = ensure_ctl_token()
         if not ctl_token:
-            return "daemon 未启动：缺少控制 token（首次请用控制台初始化）"
+            return "daemon 未启动：控制 token 没写成（看数据目录是否可写）"
         # 协议框架分发：daemon 是标准 OneBot 11 WS 客户端——只换连接地址，
         # 框架本身（NapCat/LLOneBot/…）对 daemon 完全透明
         ws_port = protocol_ws_port(cfg)
