@@ -355,7 +355,7 @@ def t_next_id():
         U._sticker_pool_next_id({"p": {"items": [{"id": 6}, {"id": "x"}, {"id": True}, {}]}}, "p") == 7)
     chk("5b2 最大的「整数」是布尔（True）不算数：只有它时下一个仍是 1；next_id 是 True 也按坏值处理",
         U._sticker_pool_next_id({"p": {"items": [{"id": True}]}}, "p") == 1
-        and U._sticker_pool_next_id({"p": {"next_id": True, "items": []}}, "p") == 1)
+        and U._sticker_pool_next_id({"p": {"next_id": True, "items": [{"id": 5}]}}, "p") == 6)
     chk("5c next_id 是坏值（非整数）→ 同样从最大整数 id + 1 起",
         U._sticker_pool_next_id({"p": {"next_id": "9", "items": [{"id": 4}]}}, "p") == 5)
     chk("5d 一个条目都没有才是 1（含池不存在）",

@@ -1092,6 +1092,15 @@ chk("NE11 同名同成败但不相邻的不合并（中间隔着别的工具）"
     callable(_tdl) and _tdl([{"tool": "t", "ok": True}, {"tool": "u", "ok": True},
                              {"tool": "t", "ok": True}])
     == "已经做了：t（成功）；u（成功）；t（成功）。", "")
+chk("NE12 同名同成败、但原因不同的不合并（逐个列）",
+    callable(_tdl) and _tdl([{"tool": "t", "ok": False, "summary": "甲"},
+                             {"tool": "t", "ok": False, "summary": "乙"}])
+    == "已经做了：t（没做成：甲）；t（没做成：乙）。",
+    _tdl([{"tool": "t", "ok": False, "summary": "甲"},
+          {"tool": "t", "ok": False, "summary": "乙"}]) if callable(_tdl) else "缺 _tool_done_line")
+chk("NE13 顿号是路径扫描的停字符：路径到顿号为止，顿号后面的另算",
+    callable(_rd) and _rd("找不到 C:\\x、y\\z.txt") == "找不到 <路径>、<路径>",
+    _rd("找不到 C:\\x、y\\z.txt") if callable(_rd) else "缺 _tool_done_reason")
 
 # ============ RE 组（第四轮·交代带与主回复同取法的引用） ============
 set_cfg(tool_loop_enabled=True)

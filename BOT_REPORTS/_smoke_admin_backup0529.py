@@ -412,6 +412,26 @@ def t_single_flight():
     chk("7h 导入恢复正常后再点：200、带 task（不是 409）",
         r7[0] == 200 and isinstance((r7[1] or {}).get("task"), str), r7)
     wait_task((r7[1] or {}).get("task"))
+    # 任务启动这一步自己失败：名额也要还回去（下一次照常 200，不是 409）
+    _orig_ts = UI.task_start
+
+    def _ts_boom(*a, **k):
+        raise RuntimeError("测试夹具：任务启动失败")
+
+    UI.task_start = _ts_boom
+    raised2 = ""
+    try:
+        ui_call("do_POST", "/api/backup-now", {})
+    except Exception as e:
+        raised2 = type(e).__name__
+    finally:
+        UI.task_start = _orig_ts
+        held2 = UI._BACKUP_JOB_LOCK.locked()
+    chk("7i 任务启动自己失败的那一次不占名额（处理器抛了异常、闸没锁着）",
+        raised2 == "RuntimeError" and not held2, (raised2, held2))
+    r8 = ui_call("do_POST", "/api/backup-now", {})[0]
+    chk("7j 之后照常能点：200、带 task", r8[0] == 200 and isinstance((r8[1] or {}).get("task"), str), r8)
+    wait_task((r8[1] or {}).get("task"))
 
 
 # ============================================================ 8 页面行为（node）
