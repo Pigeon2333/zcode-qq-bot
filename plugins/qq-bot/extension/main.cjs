@@ -26,6 +26,8 @@ const VIEW_ID = "console";           // plugin.json extension.contributes.views 
 const COMMAND_ID = "open-console";   // plugin.json extension.contributes.commands 的 id
 const POLL_MS = 15000;               // 状态轮询周期
 const HTTP_TIMEOUT_MS = 1500;        // 单次 HTTP 超时（照 t_qq_status 的口径收紧）
+const HTTP_TOTAL_TIMEOUT_MS = 5000;  // 整轮总时限：空闲超时管「对端不回」，这个管「对端一直慢慢回」
+const WARN_WINDOW_MS = 60 * 60 * 1000; // 同一原因告警的降频窗口（1 小时内最多一条）
 const FAIL_STREAK_DOWN = 2;          // 连续失败这么多次后按「没在运行」显示
 
 const TEXTS = {
@@ -37,6 +39,8 @@ const TEXTS = {
 
 let pollTimer = null;        // setInterval 句柄（unref，不吊住进程）
 let failStreak = 0;          // 连续查询失败次数
+let deactivated = false;     // 停用标志：deactivate 后在途轮询落地不再写 slots、不再排下一轮
+let armedTotalTimers = 0;    // 已布防未拆的总时限计时器数（pendingTotalTimers 测试缝读它）
 let updateScopeTried = false; // 是否已找到可用的 slots.update 第三参形态
 let updateScope;             // 记住的第三参（宿主各版本口径不一，试出能用的就用它）
 
@@ -62,6 +66,30 @@ function safeWarn(ctx, msg) {
 
 function safeInfo(ctx, msg) {
   safeLog(ctx, "info", msg);
+}
+
+/* 时间源：module.exports._now 可注入假时钟（返回毫秒数的函数；null = Date.now），
+ * 供测试验证降频窗口而不真等 1 小时。 */
+function nowMs() {
+  const f = module.exports._now;
+  return typeof f === "function" ? f() : Date.now();
+}
+
+/* slots.update 持续被宿主拒绝时的告警降频（Z1-F-4）：同一原因（同一条消息）
+ * 第一次记一条，之后 1 小时内不再重复；原因变了立即重新记。不降频的代价：
+ * 状态条长时间不被接受就是约每天 5760 行日志。不走 safeLog——safeLog 只去重
+ * 「连续相同」，1 小时后的重记会因与上一条同文被吞，降频会退化成永久去重。 */
+const warnLastByMsg = Object.create(null); // 消息原文 → 上次放行时刻
+
+function warnThrottled(ctx, msg) {
+  try {
+    const now = nowMs();
+    const last = warnLastByMsg[msg];
+    if (typeof last === "number" && now - last < WARN_WINDOW_MS) return;
+    warnLastByMsg[msg] = now;
+    const fn = ctx && ctx.log && ctx.log.warn;
+    if (typeof fn === "function") fn.call(ctx.log, String(msg));
+  } catch (e) { /* 宿主日志不可用就算了 */ }
 }
 
 function dataDir() {
@@ -106,13 +134,24 @@ function loadPorts(dataDirOverride) {
 
 /* ---------------- 状态查询 ---------------- */
 
-/* GET http://127.0.0.1:<port><path>，带 X-QQBot-Token；resolve 解析后的 JSON，失败 reject。 */
+/* GET http://127.0.0.1:<port><path>，带 X-QQBot-Token；resolve 解析后的 JSON，失败 reject。
+ * 两道时限：timeout 选项只是 socket 空闲超时，管「对端不回」；整轮总时限
+ * （HTTP_TOTAL_TIMEOUT_MS，_totalTimeoutMs 测试缝可调）管「对端一直慢慢回」——
+ * 对端每隔不到 1.5 秒吐一点就能把一轮拖到无限长，到点强拆、走同一条失败路径。
+ * 四条落定路径（成功、JSON 解析失败、空闲超时、总时限）都走 finish：落定即拆
+ * 总时限计时器，不让每轮成功都挂一个 5 秒的空计时器。 */
 function fetchJson(port, token, pathname) {
   return new Promise((resolve, reject) => {
     let settled = false;
+    let totalTimer = null; // 整轮总时限句柄（落定即拆，不吊住进程）
     const finish = (fn, arg) => {
       if (settled) return;
       settled = true;
+      if (totalTimer) {
+        clearTimeout(totalTimer);
+        totalTimer = null;
+        armedTotalTimers -= 1;
+      }
       fn(arg);
     };
     let req;
@@ -130,8 +169,8 @@ function fetchJson(port, token, pathname) {
           res.on("data", (c) => chunks.push(c));
           res.on("end", () => {
             try {
-              resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
-            } catch (e) { reject(e); }
+              finish(resolve, JSON.parse(Buffer.concat(chunks).toString("utf8")));
+            } catch (e) { finish(reject, e); }
           });
           res.on("error", (e) => finish(reject, e));
         },
@@ -139,13 +178,28 @@ function fetchJson(port, token, pathname) {
     } catch (e) { finish(reject, e); return; }
     req.on("timeout", () => { try { req.destroy(new Error("timeout")); } catch (e) { finish(reject, e); } });
     req.on("error", (e) => finish(reject, e));
+    totalTimer = setTimeout(() => {
+      const err = new Error("overall timeout");
+      try { req.destroy(err); } catch (e) { finish(reject, err); }
+    }, intOr(module.exports._totalTimeoutMs, HTTP_TOTAL_TIMEOUT_MS));
+    armedTotalTimers += 1;
+    if (typeof totalTimer.unref === "function") totalTimer.unref(); // 不吊住宿主进程
   });
+}
+
+/* 测试缝：当前挂着未拆的总时限计时器数（布防 +1，finish 拆 −1）。
+ * 成功路径若绕过 finish，这个数在请求成功后不会回落——③u 断言钉的就是它。 */
+function pendingTotalTimers() {
+  return armedTotalTimers;
 }
 
 /* 一轮轮询：daemon 查不到 → 失败计数（连续达标显示「没在运行」，否则保持原文字）；
  * daemon 正常但 ws_connected 为假 → 连接中；agent.paused → 已暂停；否则在线。
- * agent 查询失败只影响「已暂停」的判定，不推翻 daemon 的结论。 */
+ * agent 查询失败只影响「已暂停」的判定，不推翻 daemon 的结论。
+ * 每个 await 之后先查停用标志：deactivate 清不掉已在途的一轮，落地时若已停用
+ * 就直接放弃——宿主侧会拒绝多余的 slots.update，无害但没必要发出去。 */
 async function pollOnce(ctx) {
+  if (deactivated) return;
   try {
     const ports = loadPorts();
     const token = readTrimmed(path.join(dataDir(), "token"));
@@ -154,16 +208,19 @@ async function pollOnce(ctx) {
       daemonResp = await fetchJson(ports.daemon, token, "/status");
       if (!daemonResp || daemonResp.ok !== true) throw new Error("bad status payload");
     } catch (e) {
+      if (deactivated) return;
       failStreak += 1;
       if (failStreak >= FAIL_STREAK_DOWN) applyStatus(ctx, { state: "down" });
       return;
     }
+    if (deactivated) return;
     failStreak = 0;
     let agentResp = null;
     try {
       agentResp = await fetchJson(ports.agent, token, "/admin/status");
       if (!agentResp || agentResp.ok !== true) agentResp = null;
     } catch (e) { agentResp = null; }
+    if (deactivated) return;
     const stats = daemonResp.stats && typeof daemonResp.stats === "object" ? daemonResp.stats : {};
     applyStatus(ctx, {
       state: daemonResp.ws_connected ? (agentResp && agentResp.paused ? "paused" : "online") : "connecting",
@@ -193,7 +250,7 @@ function updateSlotSafe(ctx, patch) {
         return;
       } catch (e) { /* 换下一形态再试 */ }
     }
-    safeWarn(ctx, "[qq-bot] slots.update rejected all scopes");
+    warnThrottled(ctx, "[qq-bot] slots.update rejected all scopes");
   } catch (e) {
     safeWarn(ctx, "[qq-bot] slots.update failed: " + (e && e.message ? e.message : e));
   }
@@ -321,6 +378,7 @@ function activate(ctx) {
   }
   try {
     failStreak = 0;
+    deactivated = false; // 重新激活：放行轮询（在途轮询的停用判废只到本轮为止）
     lastAppliedState = null; // 重新激活视为首查，首条状态日志照常打
     void pollOnce(ctx); // 启动先查一次；异步，内部自兜底
     pollTimer = setInterval(function () { void pollOnce(ctx); }, module.exports._pollMs);
@@ -332,6 +390,7 @@ function activate(ctx) {
 
 function deactivate() {
   try {
+    deactivated = true; // 停用标志：在途轮询落地时按它放弃写 slots
     if (pollTimer) {
       clearInterval(pollTimer);
       pollTimer = null;
@@ -341,4 +400,8 @@ function deactivate() {
 
 module.exports = { activate, deactivate, openConsole, buildAdminUrl, openBrowser };
 module.exports._pollMs = POLL_MS; // 测试可改小轮询周期（改回 15000 才是生产行为）
-module.exports._internal = { STATUS_ID, VIEW_ID, COMMAND_ID, POLL_MS, HTTP_TIMEOUT_MS, FAIL_STREAK_DOWN, TEXTS };
+module.exports._totalTimeoutMs = HTTP_TOTAL_TIMEOUT_MS; // 测试可调小整轮总时限加速（改回 5000 才是生产行为）
+module.exports._now = null; // 测试可注入假时钟（返回毫秒数的函数）；null = Date.now
+module.exports._internal = { STATUS_ID, VIEW_ID, COMMAND_ID, POLL_MS, HTTP_TIMEOUT_MS,
+  HTTP_TOTAL_TIMEOUT_MS, FAIL_STREAK_DOWN, TEXTS, fetchJson, warnThrottled, pollOnce,
+  pendingTotalTimers };

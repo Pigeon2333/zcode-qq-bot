@@ -13,6 +13,9 @@ node 跑、跑完删；仓库里不留 .cjs、不依赖任何仓库外文件。
   python BOT_REPORTS/_smoke_zcode_ext.py --base <git提交号|已导出的插件目录>
       额外跑基线对照：基线应当出 FAIL（RED），工作区应当全 PASS（GREEN），
       结果打一行 PASS/FAIL 汇总，FAIL 明细以 DETAIL 跟在后面。施工证据用。
+  python BOT_REPORTS/_smoke_zcode_ext.py --plugin <插件目录>
+      对指定插件目录（变异副本）跑同一套内嵌断言并逐条转发，变异对照用；
+      默认不带此参数＝只跑仓库工作区，不依赖任何仓库外路径。
 
 不连 3001/39763/39764/39765；假状态服务监听系统分配的临时端口；QQBOT_DATA_DIR
 由内嵌脚本指向其自建的一次性目录并在结束前删除，不读写真实数据目录。
@@ -67,9 +70,9 @@ const baselineJsonPath = process.argv[3] ? path.resolve(process.argv[3]) : null;
 
 let passCount = 0;
 let failCount = 0;
-function chk(name, cond) {
+function chk(name, cond, detail) {
   if (cond) { passCount += 1; console.log("PASS " + name); }
-  else { failCount += 1; console.log("FAIL " + name); }
+  else { failCount += 1; console.log("FAIL " + name + (detail !== undefined ? " | " + detail : "")); }
 }
 function eq(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
@@ -77,6 +80,19 @@ async function waitFor(fn, ms) {
   const deadline = Date.now() + ms;
   while (Date.now() < deadline) { if (fn()) return true; await sleep(20); }
   return fn();
+}
+/* 等 p 落定，最多等 ms 毫秒；返回 {done, er}（超时未落定 done=false，不吊死整个测试）。 */
+async function settleWithin(p, ms) {
+  let done = false; let er = null;
+  const t = p.then(() => { done = true; }, (e) => { done = true; er = e; });
+  await Promise.race([t, sleep(ms)]);
+  return { done, er };
+}
+/* 记录 server 收下的连接，close 时移除；收尾统一 destroy，防 keep-alive 挂住进程。 */
+function trackSocks(srv) {
+  srv._socks = new Set();
+  srv.on("connection", (s) => { srv._socks.add(s); s.on("close", () => srv._socks.delete(s)); });
+  return srv;
 }
 
 /* ---------------- ① 清单 ---------------- */
@@ -191,6 +207,17 @@ const THREE_FAILS = [
   "③h command 回调把正确地址交给打开函数；桩失败时退回 ctx.views.open",
   "③i 状态变化才打日志：在线→没在运行→在线 恰两条 info、持续失败期间不刷",
   "③i slots.update 持续被拒时同因 warn 只打一次（不刷屏）",
+  "③t 总时限常量为 5000（生产值不被测试改动覆盖）",
+  "③t 慢吐对端在总时限内失败返回（总时限收场，不无限拖轮）",
+  "③w 同因首次记一条、1 小时内不重复、过窗重记；换因立即记（假时钟）",
+  "③w 轮询实测：持续被拒时降频为窗口首条（首条+过窗重记=2，窗内 3 轮零新增）",
+  "③z 在途轮询落地不再写 slots（slots/日志零新增）",
+  "③z 停用后不排下一轮（放行后零新请求打到假服务）",
+  "③z2 停用后在途失败轮落地：failStreak 不虚增到 2、不翻状态不写 slots",
+  "③z2 停用后放行失败不产生新请求",
+  "③u 计时器计数缝存在（_internal.pendingTotalTimers）",
+  "③u 成功路径落定后总时限计时器已拆",
+  "③u 解析失败路径落定后计时器也已拆",
 ];
 
 function makeCtx(withSlots) {
@@ -218,6 +245,7 @@ async function main() {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "z1iso_"));
   const tmpNoTok = fs.mkdtempSync(path.join(os.tmpdir(), "z1iso2_"));
   let server = null;
+  let trickle = null; // 慢吐对端（③t 用）
   let ext = null;
   try {
     ext = require(path.join(pluginDir, "extension", "main.cjs"));
@@ -232,11 +260,31 @@ async function main() {
     return;
   }
 
-  /* 假状态服务：一次监听、按 mode 应答（daemon /status 与 agent /admin/status 同端口不同路径）。 */
-  let mode = "online"; // online | connecting | paused | err
+  /* 假状态服务：一次监听、按 mode 应答（daemon /status 与 agent /admin/status 同端口不同路径）。
+   * mode=hang：读掉请求体后挂起不回（③z「在途请求时停用」用），releaseHangs() 放行。 */
+  let mode = "online"; // online | connecting | paused | err | hang
   let hits = 0;
-  server = http.createServer((req, res) => {
+  const hangRes = []; // hang 模式下挂起未答的 res
+  function releaseHangs() {
+    while (hangRes.length) {
+      const res = hangRes.pop();
+      try {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, ws_connected: true, paused: false,
+                                 stats: { received: 1, sent: 1 } }));
+      } catch (e) { /* 客户端已走就算了 */ }
+    }
+  }
+  function destroyHangs() { // 放行＝失败收场（③z2：在途轮以 fetch reject 落地）
+    while (hangRes.length) {
+      const res = hangRes.pop();
+      try { if (res.socket) res.socket.destroy(); } catch (e) { /* 尽力拆 */ }
+    }
+  }
+  server = trackSocks(http.createServer((req, res) => {
+    req.resume(); // 回包前读掉请求体（GET 无体也吞到 end）
     hits += 1;
+    if (mode === "hang") { hangRes.push(res); return; }
     if (mode === "err") { req.socket.destroy(); return; }
     const ok = mode !== "err";
     if (req.url === "/status") {
@@ -248,12 +296,29 @@ async function main() {
     } else if (req.url === "/admin/status") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok, paused: mode === "paused" }));
+    } else if (req.url === "/badjson") {
+      // ③u 用：200 但不是 JSON → 客户端 JSON.parse 抛错走解析失败路径
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end("not-json{");
     } else {
       res.writeHead(404); res.end("{}");
     }
-  });
+  }));
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const port = server.address().port;
+
+  /* 慢吐对端（③t）：回 200 头后每 300ms 吐一个空格、永远不 end。300ms < 1500ms
+   * socket 空闲超时，空闲超时永远不会触发；能把这一轮收场的只有整轮总时限。 */
+  trickle = trackSocks(http.createServer((req, res) => {
+    req.resume();
+    try { res.writeHead(200, { "Content-Type": "application/json" }); } catch (e) { return; }
+    const iv = setInterval(() => {
+      try { res.write(" "); } catch (e) { /* 客户端断了就算了 */ }
+    }, 300);
+    res.on("close", () => clearInterval(iv));
+  }));
+  await new Promise((r) => trickle.listen(0, "127.0.0.1", r));
+  const tricklePort = trickle.address().port;
   fs.writeFileSync(path.join(tmp, "app_config.json"),
     JSON.stringify({ daemon_port: port, agent_admin_port: port, ui_port: 45680 }));
   fs.writeFileSync(path.join(tmp, "token"), "smoketoken");
@@ -351,6 +416,153 @@ async function main() {
   await sleep(300); // ≥5 轮
   chk("③i slots.update 持续被拒时同因 warn 只打一次（不刷屏）",
     !threwC && C.rec.warns.filter((w) => w.includes("slots.update rejected")).length === 1);
+  ext.deactivate(); // 收掉 C 的定时器，后面的人工驱动测试不再有真时钟轮询掺和
+
+  /* ③t 整轮总时限（Z1-F-3）：慢吐对端永远不结束响应，每 300ms 有数据，
+   * 1500ms 的 socket 空闲超时永不触发；只有整轮总时限能把这一轮收场。
+   * 总时限经 ext._totalTimeoutMs 调小到 700ms 加速（写明做法：生产常量另用
+   * 静态断言钉住为 5000，测试缝只在本块内生效、用完还原）。 */
+  chk("③t 总时限常量为 5000（生产值不被测试改动覆盖）",
+    !!(ext._internal && ext._internal.HTTP_TOTAL_TIMEOUT_MS === 5000));
+  if (typeof (ext._internal || {}).fetchJson === "function") {
+    ext._totalTimeoutMs = 700; // 测试缝：整轮总时限调小加速（生产读常量 5000）
+    const t0 = Date.now();
+    const out = await settleWithin(ext._internal.fetchJson(tricklePort, "tok", "/status"), 2500);
+    const dt = Date.now() - t0;
+    ext._totalTimeoutMs = 5000; // 还原生产值
+    chk("③t 慢吐对端在总时限内失败返回（700ms+余量，实测 " + dt + "ms）",
+      out.done && out.er instanceof Error && dt >= 550 && dt <= 2400,
+      "done=" + out.done + " er=" + (out.er && out.er.message));
+  } else {
+    chk("③t 慢吐对端在总时限内失败返回（总时限收场，不无限拖轮；基线无 fetchJson 导出）", false);
+  }
+
+  /* ③w 告警降频（Z1-F-4）：同一原因（同一条消息）第一次记一条，之后 1 小时内
+   * 不再重复；过了窗口重记；原因变了立即记。用假时钟（ext._now 注入），不真等
+   * 1 小时。单元块直接调 warnThrottled；轮询块让 activate 的真实路径走一遍。 */
+  const W = makeCtx(false);
+  if (typeof (ext._internal || {}).warnThrottled === "function") {
+    let wf = Date.now();
+    ext._now = () => wf; // 假时钟
+    ext._internal.warnThrottled(W.ctx, "③w 单元-原因甲"); // 首次 → 记
+    ext._internal.warnThrottled(W.ctx, "③w 单元-原因甲"); // 同因同窗 → 不记
+    wf += 30 * 60000;
+    ext._internal.warnThrottled(W.ctx, "③w 单元-原因甲"); // 30min → 仍窗内不记
+    wf += 31 * 60000;
+    ext._internal.warnThrottled(W.ctx, "③w 单元-原因甲"); // 累计 61min → 重记
+    ext._internal.warnThrottled(W.ctx, "③w 单元-原因乙"); // 换原因 → 立即记
+    ext._now = null; // 还原真时钟
+    const wa = W.rec.warns.filter((m) => m.includes("单元-原因甲"));
+    const wb = W.rec.warns.filter((m) => m.includes("单元-原因乙"));
+    chk("③w 同因首次记一条、1 小时内不重复、过窗重记；换因立即记（甲 2 条 / 乙 1 条）",
+      wa.length === 2 && wb.length === 1,
+      "甲=" + wa.length + " 乙=" + wb.length + " 全部=" + JSON.stringify(W.rec.warns));
+  } else {
+    chk("③w 同因首次记一条、1 小时内不重复、过窗重记；换因立即记（基线无 warnThrottled 导出）", false);
+  }
+
+  if (typeof (ext._internal || {}).pollOnce === "function") {
+    mode = "online"; // 每轮都成功 → 每轮都尝试写 slots → 每轮都撞「被拒」告警，降频只由窗口决定
+    let fakeD = Date.now() + 2 * 3600000; // 比之前真时钟告警晚 2 小时：不被真时钟那次的窗口压住
+    const D = makeCtx(true);
+    D.ctx.slots.update = function () { throw new Error("host rejected"); };
+    ext._now = () => fakeD;
+    ext._pollMs = 600000; // interval 拉到 10 分钟：测试窗口内不会自己跳，轮次全由手工驱动
+    let threwD = false;
+    try { ext.activate(D.ctx); } catch (e) { threwD = true; } // activate 顺带清掉上面 C 留下的停用标志
+    await sleep(100); // activate 自带首轮落地：成功 → 写 slots 被拒 → 告警 #1（记在 fakeD）
+    const cnt = () => D.rec.warns.filter((w) => w.includes("slots.update rejected")).length;
+    const w1 = cnt();
+    fakeD += 30 * 60000;
+    await ext._internal.pollOnce(D.ctx); // 30min：同窗不记
+    const w2 = cnt();
+    fakeD += 31 * 60000;
+    await ext._internal.pollOnce(D.ctx); // 累计 61min：过窗重记
+    const w3 = cnt();
+    fakeD += 10 * 60000;
+    await ext._internal.pollOnce(D.ctx); // 新窗内不记
+    const w4 = cnt();
+    ext._now = null;
+    ext.deactivate(); // 收掉 D 的 interval（下一块的 activate 会清停用标志）
+    chk("③w 轮询实测：持续被拒时降频为窗口首条（首条+过窗重记=2，窗内 3 轮零新增）",
+      !threwD && w1 === 1 && w2 === 1 && w3 === 2 && w4 === 2,
+      "threw=" + threwD + " w1=" + w1 + " w2=" + w2 + " w3=" + w3 + " w4=" + w4);
+  } else {
+    chk("③w 轮询实测：持续被拒时降频为窗口首条（基线无 pollOnce 导出）", false);
+  }
+
+  /* ③z 停用标志（Z1-F-7）：请求在途时停用，放行后不得再写 slots、不得再起新轮。
+   * 顺序照规矩：假对端卡住请求 → deactivate → 放行。 */
+  mode = "hang";
+  const E = makeCtx(true);
+  ext._pollMs = 600000; // 人工控制节奏，interval 不参战
+  let threwE = false;
+  try { ext.activate(E.ctx); } catch (e) { threwE = true; }
+  const reached = await waitFor(() => hangRes.length > 0, 2000); // 等请求真到阻塞点
+  ext.deactivate(); // 停用：清定时器 + 置停用标志（此刻轮询还在途）
+  const hitsZ = hits; // 此刻在途的 daemon 请求已计入；放行后不该再有任何新请求
+  mode = "online";
+  releaseHangs(); // 放行：在途请求拿到正常应答
+  await sleep(150); // 让在途轮询落地
+  await sleep(250); // 若误发 agent 查询或误排新轮，都会打到假服务上
+  chk("③z 在途轮询落地不再写 slots（slots/状态日志零新增）",
+    !threwE && reached && E.rec.slots.length === 0 && E.rec.infos.length === 0,
+    "reached=" + reached + " slots=" + E.rec.slots.length + " infos=" + E.rec.infos.length);
+  chk("③z 停用后不排下一轮（放行后零新请求打到假服务）", hits === hitsZ,
+    "hits " + hitsZ + "→" + hits);
+
+  /* ③z2 停用标志的失败路径（Z1-F-7）：先造一轮失败把 failStreak 顶到 1，
+   * 再让一轮卡在途 → deactivate → 放行＝销毁连接（fetch reject 落地）。
+   * 停用判废在：failStreak 不虚增到 2、不按「没在运行」翻状态、不写 slots。
+   * 判废不在（变异）：failStreak 到 2 → applyStatus(down) → slots 被写 → 本块红。 */
+  if (typeof (ext._internal || {}).pollOnce === "function") {
+    mode = "err";
+    const F = makeCtx(true);
+    ext._pollMs = 600000; // interval 拉到 10 分钟，轮次全手工驱动
+    let threwF = false;
+    try { ext.activate(F.ctx); } catch (e) { threwF = true; } // 清停用标志；首轮 err：failStreak 0→1（<2 不写）
+    await sleep(100); // 首轮落地
+    mode = "hang";
+    const pF = ext._internal.pollOnce(F.ctx); // 手工第二轮：卡在途
+    const reachedF = await waitFor(() => hangRes.length > 0, 2000); // 等到阻塞点
+    ext.deactivate(); // 停用：标志置位，此刻轮询还在途
+    const hitsF = hits;
+    destroyHangs(); // 放行＝失败收场（销毁连接 → fetch reject）
+    await pF; // 让这轮落地
+    await sleep(200);
+    chk("③z2 停用后在途失败轮落地：failStreak 不虚增到 2、不翻状态不写 slots",
+      !threwF && reachedF && F.rec.slots.length === 0 && F.rec.infos.length === 0,
+      "threw=" + threwF + " reached=" + reachedF +
+      " slots=" + F.rec.slots.length + " infos=" + F.rec.infos.length);
+    chk("③z2 停用后放行失败不产生新请求", hits === hitsF, "hits " + hitsF + "→" + hits);
+    mode = "online";
+  } else {
+    chk("③z2 停用后在途失败轮落地：failStreak 不虚增到 2、不翻状态不写 slots（基线无 pollOnce 导出）", false);
+    chk("③z2 停用后放行失败不产生新请求（基线无 pollOnce 导出）", false);
+  }
+
+  /* ③u 成功/解析失败路径也拆总时限计时器（审查可留项）：四条落定路径都走
+   * finish，「落定即拆」不只对失败路径成立。测试缝 _internal.pendingTotalTimers()
+   * 读「布防未拆」计数：请求落定后马上看计数回落，不真等 5 秒。 */
+  chk("③u 计时器计数缝存在（_internal.pendingTotalTimers）",
+    typeof (ext._internal || {}).pendingTotalTimers === "function");
+  if (typeof (ext._internal || {}).pendingTotalTimers === "function") {
+    mode = "online"; // 此刻没有别的轮询在途（各 ctx 均已 deactivate），计数只受本块请求影响
+    const before = ext._internal.pendingTotalTimers();
+    const okv = await settleWithin(ext._internal.fetchJson(port, "tok", "/status"), 2000);
+    const afterOk = ext._internal.pendingTotalTimers();
+    chk("③u 成功路径落定后总时限计时器已拆（计数 " + before + "→" + afterOk + "）",
+      okv.done && !okv.er && afterOk === before,
+      "done=" + okv.done + " er=" + (okv.er && okv.er.message) + " 计数 " + before + "→" + afterOk);
+    const bad = await settleWithin(ext._internal.fetchJson(port, "tok", "/badjson"), 2000);
+    const afterBad = ext._internal.pendingTotalTimers();
+    chk("③u 解析失败路径落定后计时器也已拆（计数 " + afterOk + "→" + afterBad + "）",
+      bad.done && bad.er instanceof Error && afterBad === afterOk,
+      "done=" + bad.done + " er=" + (bad.er && bad.er.message) + " 计数 " + afterOk + "→" + afterBad);
+  } else {
+    chk("③u 成功路径落定后总时限计时器已拆（基线无计数缝）", false);
+    chk("③u 解析失败路径落定后计时器也已拆（基线无计数缝）", false);
+  }
 
   /* ③e ctx 缺 slots 时 activate 不抛（放最后：它会再起一个定时器，结尾统一收） */
   const B = makeCtx(false);
@@ -364,11 +576,15 @@ async function main() {
   chk("③g 令牌不出现在任何 log 字符串",
     !allWarns.includes(DANGER_TOK) && !allWarns.includes("smoketoken") && !allWarns.includes(wantUrl));
 
-  cleanup(server, [tmp, tmpNoTok]);
+  cleanup([server, trickle], [tmp, tmpNoTok]);
 }
 
-function cleanup(server, dirs) {
-  try { server.close(); } catch (e) { /* 进程退出兜底 */ }
+function cleanup(servers, dirs) {
+  for (const srv of servers) {
+    if (!srv) continue;
+    try { srv.close(); } catch (e) { /* 进程退出兜底 */ }
+    try { for (const sk of srv._socks || []) sk.destroy(); } catch (e) { /* 尽力拆 */ }
+  }
   for (const d of dirs) {
     try { fs.rmSync(d, { recursive: true, force: true }); } catch (e) { /* 尽力删 */ }
   }
@@ -416,9 +632,10 @@ def node_available():
         return False
 
 
-def run_workspace(base_json):
-    """工作区一遍：把内嵌脚本的每条断言转发成 PASS/FAIL 行。返回有无 FAIL。"""
-    cur_plugin = BASE / "plugins" / "qq-bot"
+def run_workspace(base_json, plugin_dir=None):
+    """工作区一遍：把内嵌脚本的每条断言转发成 PASS/FAIL 行。返回有无 FAIL。
+    plugin_dir 缺省＝仓库工作区的插件目录；--plugin 传变异副本目录。"""
+    cur_plugin = pathlib.Path(plugin_dir) if plugin_dir else BASE / "plugins" / "qq-bot"
     r = run_node(JS_TEST, "z1_cur", cur_plugin, base_json)
     if r is None:
         print("FAIL Z1 node 无法启动（FileNotFoundError），工作区轮未跑")
@@ -498,6 +715,8 @@ def main(argv=None):
     ap.add_argument("--base", default="",
                     help="基线（git 提交号或已导出的 plugins/qq-bot 目录）；"
                          "缺省不跑基线对照、不碰 git")
+    ap.add_argument("--plugin", default="",
+                    help="被测插件目录（变异副本对照用）；缺省＝仓库工作区")
     args = ap.parse_args(argv)
 
     if not node_available():
@@ -510,7 +729,7 @@ def main(argv=None):
         base_json.write_text(EMBEDDED_BASE_MANIFEST, encoding="utf-8")
         if args.base:
             return base_compare(tmp, args.base)
-        return 1 if run_workspace(base_json) else 0
+        return 1 if run_workspace(base_json, args.plugin or None) else 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
