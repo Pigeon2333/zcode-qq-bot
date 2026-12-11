@@ -18,9 +18,16 @@ v2 / json 直接调用被测代码里的 _reply_gate_v2 / _generate_reply_v2，
 模型调用替换成「固定单模型 + 记账」的实现，所以评测的就是将来上线的那条路径。
 不发送任何消息；结果写到 ~/.zcode-qq-bot/eval/runs/<tag>.jsonl。
 
-带 [TOOL] 行的回复记成 kind="tool"、不进 final（线上会先进工具循环执行、再答
-一轮；评测只解析不执行，工具名记在 tool_calls 里、工具行之前的那句记在
-say_before_tool 里）。所以评「工具循环开着」时，这类场景裁判比不到，要单独看。
+带 [TOOL] 行的回复：--tool-loop on（默认开，Z-50 ③）时评测把工具循环真跑一遍——
+只读类工具用 agent 的真函数（数据来自题库的假 daemon），执行类工具换成「固定
+成功结果＋记账」的桩（零真实副作用），循环之后按线上同样的收尾（续调出错退回
+剥行文本、空文本退「已经做了」清单、带 say 的 JSON 取 say）得到「线上会发出去
+的那句」，再过一次分类，记成普通的 reply / skip / …，结果行里另带 tool_calls
+（工具名＋stubbed 标记，不记参数）与 tool_loop（停在哪、几轮、做过哪些动作）。
+所以「模型调了工具、拿到结果之后写的那句回复」裁判比得到。--tool-loop off 是旧
+口径：只解析不执行，这类回复记成 kind="tool"、不进 final，裁判比不到。
+--tools off（不登记内置工具）时工具循环同样按 off 处理。两种口径下评测都不发送
+任何消息。
 
 评测隔离（16.5，随 WP-11 修）：import 被测模块之前，若调用方没给
 QQBOT_DATA_DIR，自动指到 <系统临时目录>/qqbot_eval_iso_<时间戳>_<pid>/
@@ -64,6 +71,16 @@ class _NullDaemon(object):
     def group_names(self):
         return {}
 
+    def status(self):
+        return {}     # 发送计数读不到（评测不发送，回读里的 +N 不算）
+
+    def set_msg_reaction(self, mid, emoji_id, on=True):
+        # react 工具的固定结果桩（执行类里唯一不走 _fn 注入的那个）：评测不碰
+        # 真聊天，但线上这一步是成功——如实给 (True, "")。以前靠空操作字典
+        # 解包出真值字符串「碰巧成功」，字典形状一变就会翻。签名照生产
+        # daemon 的（message_id, emoji_id, on=True）
+        return True, ""
+
     def __getattr__(self, name):
         def _noop(*a, **k):
             return {"ok": False, "error": "eval: no side effects"}
@@ -104,7 +121,8 @@ def build_msg(s):
 def sweep_tool_calls(A, reply):
     """评测真跑不进 _process_impl 的工具循环衔接点。线上在那里先用
     qq_tools.parse_calls 把行首带 [TOOL] 的行收走（开关开且是主人 → 执行，
-    否则 → 剥行）；评测只解析不执行。返回 (calls, rest, err)：calls 每项
+    否则 → 剥行）；这里只负责解析出同一个 (calls, rest)——执行与否由
+    finish_reply 按 --tool-loop 决定。返回 (calls, rest, err)：calls 每项
     {tool, error}（只记工具名与解析错误，不记参数值——参数里可能有聊天原文），
     rest 是去掉工具行之后的文本，err 是 parse_calls 抛异常时的说明（截 80 字）、
     正常为 None。"""
@@ -117,10 +135,11 @@ def sweep_tool_calls(A, reply):
 
 def classify_reply(A, reply):
     """真跑拿到的模型回复 → 结果行里的分类字段（纯函数，不做 I/O）。
-    带 [TOOL] 行的回复记成 kind="tool"：线上会执行工具再答一轮，评测不执行，
-    工具行之前的那句话不是线上的最终回复，所以不进 final（裁判只比两边都有
-    final 的场景）；say_before_tool 只留作参考。没有工具行时与线上一致——
-    线上也是收走工具行之后剩下的文本才进 parse_reply。"""
+    带 [TOOL] 行的回复记成 kind="tool"：这类文字不是线上的最终回复（线上会
+    执行工具再答一轮，--tool-loop on 时评测在 finish_reply 里已经做过、交给
+    这里的回复一般不再带工具行），所以不进 final（裁判只比两边都有 final 的
+    场景）；say_before_tool 只留作参考。没有工具行时与线上一致——线上也是
+    收走工具行之后剩下的文本才进 parse_reply。"""
     calls, rest, err = sweep_tool_calls(A, reply)
     if calls:
         row = {"kind": "tool", "final": None, "react": False, "tool_calls": calls,
@@ -180,6 +199,119 @@ model_call = _model_call
 register_eval_builtin_tools = EC.register_eval_builtin_tools
 
 
+def run_tool_loop(A, daemon, msg, messages, first_reply):
+    """评测里的工具循环（Z-50 ③）：照线上 _tool_loop_run 的拼法把一条带 [TOOL]
+    行的回复交给 qq_tools.tool_loop，执行类工具此刻登记的是固定结果桩
+    （eval_common.register_eval_builtin_tools(exec_mode="stub")），所以零真实
+    副作用。与线上 _tool_loop_run 的差别（收尾那一步由 loop_finish 对齐）：
+      · 危险动作永远不算授权（auth_ok 恒假，闸会拒）——线上授权码开关关着或
+        授权窗口开着时会放行；
+      · 复述确认关（confirm_write=False，不停车——评测里没人回「确认」），
+        强制复述也恒假（线上读过 ZCode 上下文后 write 级一律先复述；评测里
+        不登记 zcode_* 工具，实际到不了）；
+      · 不做 [MCP] / [GADMIN] 旧行改写与索码预检（进循环之前的那两步）。所以第一针
+        带危险动作的题，评测与线上走的路不同：线上默认（授权码开关开着、授权窗口
+        没开）不进循环、直接发要授权码的确定性文字，没有模型的第二句；评测会进
+        循环、被闸拒、把拒绝原因回喂后记模型续写的那句——这类题的 final 不是线上
+        实际发出的那句；
+      · 不打 AGENT_TOOL_LOOP / AGENT_ZCODE_CTX 日志；
+      · 评测不跑回复之后的连贯性 / 复读守卫——线上回复被那两道守卫整条拦下、
+        而这一轮有已执行的动作时会另发一句「已经做了：…」交代，评测里没有这句。
+    续调模型走被替换过的 call_glm_with_fallback（固定单模型＋记账），每次都
+    算进当前场景。返回循环结果 dict（final / actions / rounds / stop /
+    pending）。"""
+    ctx = {"is_owner": True, "is_gadmin": False, "daemon": daemon, "msg": msg}
+    opts = {"auth_ok": lambda: False, "confirm_write": False,
+            "doc_on_fail": bool(A._tool_doc_lazy_on()) if hasattr(A, "_tool_doc_lazy_on") else False,
+            "force_confirm_write": lambda: False}
+    note = getattr(A, "_TOOL_FINAL_NOTE", "")
+
+    def _call_model(history):
+        # 基础 messages + 循环 history + 最终回复提示（并进末条 user 回馈的拷贝，
+        # 避免连续两条 user）——与线上 _tool_loop_run._call_model 同一个拼法
+        hist = list(history or [])
+        if hist and isinstance(hist[-1], dict) and hist[-1].get("role") == "user":
+            hist[-1] = dict(hist[-1], content=str(hist[-1].get("content") or "")
+                            + "\n\n" + note)
+            msgs = list(messages) + hist
+        else:
+            msgs = list(messages) + hist + [{"role": "user", "content": note}]
+        _m, _t = A.call_glm_with_fallback(msgs, "", route="reply")
+        return _t
+
+    specs = A.qq_tools.tools_for(ctx)
+    if hasattr(A, "_tool_available"):
+        specs = [s for s in specs if A._tool_available(s.get("name"))]
+    if hasattr(A, "_zc_tool_visible"):
+        specs = [s for s in specs if A._zc_tool_visible(s.get("name"), msg)]
+    return A.qq_tools.tool_loop(_call_model, specs, first_reply, ctx, opts)
+
+
+def loop_finish(A, res, rest_text):
+    """循环结果 → 线上会发出去的那句。逐分支照线上 _tool_junction 拿到循环
+    结果之后的那一段（qq_bot_agent.py，_tl = _tool_loop_run(...) 之后）：
+      · stop=error（续调模型抛了异常）→ 退回第一针剥掉工具行之后的文本，
+        不发循环的确定性收尾；
+      · 其余 → final；stop=final 时按纯文本理解（模型不听话回了带 say 的
+        JSON 就取 say 里的文字）；
+      · 文本为空且有已执行的动作 → 确定性收尾「已经做了：…」。
+    stop=confirm 在评测里到不了（复述确认关、强制复述恒假）；rounds / budget
+    与线上一样原样取循环的收尾。rest_text＝第一针剥掉工具行之后的文本
+    （＝线上的 _tool_rest）。"""
+    if res.get("stop") == "error":
+        return rest_text
+    reply = res.get("final") or ""
+    if res.get("stop") == "final":
+        fn = getattr(A, "_tool_final_text", None)
+        if callable(fn):
+            reply = fn(reply)
+    if not str(reply).strip() and (res.get("actions") or []):
+        fn = getattr(A, "_tool_actions_closing", None)
+        if callable(fn):
+            reply = fn(res["actions"])
+    return reply
+
+
+def finish_reply(A, reply, daemon, msg, messages):
+    """第一针回复 → (交给分类的回复, 要并进结果行的附加字段)。
+    没有工具行：原样返回、附加字段为空（结果行与不带工具循环时逐字段相同）。
+    有工具行：tool_calls（工具名＋解析错误＋stubbed 标记，不记参数——参数里
+    可能有聊天原文）与 say_before_tool 照旧记；线上进循环的前提（开关开、是
+    主人）成立时把循环跑一遍，回复换成「线上会发出去的那句」（见
+    loop_finish），另记 tool_loop（停在哪 / 几轮 / 做过哪些动作，只有工具名
+    与成败）。循环自己抛异常时评测不崩：照线上异常支退回剥掉工具行之后的
+    文本，错误记进 tool_loop.error，stubbed 记 false（工具执行与否不确定）。"""
+    extra = {}
+    T = getattr(A, "qq_tools", None)
+    if T is None or not isinstance(reply, str) or not T.parse_calls(reply)[0]:
+        return reply, extra
+    first = reply
+    calls, rest, err = sweep_tool_calls(A, first)
+    rest_text = str(rest or "")
+    extra["tool_calls"] = [dict(c, stubbed=False) for c in calls]
+    extra["say_before_tool"] = " ".join(rest_text.split())[:200]
+    if err:
+        extra["sweep_error"] = err
+    extra["tool_loop"] = {"stop": "skipped", "rounds": 0, "actions": []}
+    if getattr(A, "_tool_loop_on", lambda: True)() and A.is_owner(msg):
+        stubbed = True
+        try:
+            res = run_tool_loop(A, daemon, msg, messages, first)
+        except Exception as e:
+            res = {"final": first, "actions": [], "rounds": 0, "stop": "error",
+                   "error": repr(e)[:120]}
+            stubbed = False       # 循环自己炸了：工具执行与否不确定
+        extra["tool_loop"] = {
+            "stop": res.get("stop"), "rounds": res.get("rounds"),
+            "actions": [{"tool": a.get("tool") or "", "ok": bool(a.get("ok"))}
+                        for a in (res.get("actions") or [])]}
+        if res.get("error"):
+            extra["tool_loop"]["error"] = res["error"]
+        extra["tool_calls"] = [dict(c, stubbed=stubbed) for c in calls]
+        reply = loop_finish(A, res, rest_text)
+    return reply, extra
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--src", required=True)
@@ -198,9 +330,18 @@ def main():
                     help="临时覆盖回复配置里的一个键，可重复，如 --cfg len_follow_group=true；"
                          "只影响本次评测，不写配置文件")
     ap.add_argument("--tools", choices=("off", "on"), default="on",
-                    help="是否按线上同参登记内置工具（默认 on，执行函数用安全闸桩；"
-                         "off 为旧口径不登记）")
+                    help="是否按线上同参登记内置工具（默认 on；off 为旧口径不登记，"
+                         "此时工具循环也按 off 处理）")
+    ap.add_argument("--tool-loop", dest="tool_loop", choices=("off", "on"), default="on",
+                    help="带 [TOOL] 行的回复要不要把工具循环真跑一遍（默认 on：执行类"
+                         "工具走固定结果桩，循环之后线上会发的那句才进 final；off 为"
+                         "旧口径，只解析不执行、记成 kind=tool）")
     a = ap.parse_args()
+    if a.tools == "off" and a.tool_loop == "on":
+        # 不登记内置工具时循环里没有可用的工具（模型只会收到「没有这个工具」），
+        # 口径就不再是「旧口径不登记」了——视同 --tool-loop off
+        a.tool_loop = "off"
+        print("注意：--tools off 不登记内置工具，工具循环按 off 处理（旧口径）")
     # 走被测代码的真实处理流程（--no-reply-v2 时只开 v2 提示词）
     pipe = a.mode in ("v2", "json") and not a.no_reply_v2
 
@@ -259,11 +400,17 @@ def main():
         A.PLUGIN_HOST.load_all()
     except Exception as e:
         print("插件加载失败（提示词里将缺少插件注入）：%r" % e)
-    # 与 qq_bot_agent.main() 保持一致，登记内置工具（执行类函数用评测安全闸桩；
-    # 目前评测真跑只走 _generate_reply_v2 不进 _process_impl，此闸防将来接错）
+    # 与 qq_bot_agent.main() 保持一致，登记内置工具：--tool-loop on 时执行类函数
+    # 绑固定结果桩（Z-50 ③，循环里调用零真实副作用）；off 时绑安全闸桩
+    # （一旦被调立刻抛 AssertionError）。两种口径下评测都不发送任何消息。
+    _stub_mode = (a.tool_loop == "on")
     if a.tools == "on":
-        n_tools = EC.register_eval_builtin_tools(A)
-        print("内置工具已登记 %d 个（评测桩）" % n_tools)
+        n_tools = EC.register_eval_builtin_tools(A, exec_mode="stub" if _stub_mode else "guard")
+        print("内置工具已登记 %d 个（%s）" % (
+            n_tools, "执行类走固定结果桩，工具循环 on" if _stub_mode else "安全闸桩，工具循环 off"))
+        if _stub_mode and EC.EVAL_STUB_FALLBACKS:
+            print("注意：这些执行类参数桩表里没有、已退回安全闸桩：%s"
+                  % ",".join(EC.EVAL_STUB_FALLBACKS))
     else:
         print("内置工具未登记（旧口径）")
     if hasattr(A, "PROMPT_V2_FORCE"):
@@ -309,6 +456,9 @@ def main():
             for b in built])
         print("提示词已导出：%s" % dp)
     if a.dry:
+        print("口径：内置工具 %s；工具循环 %s%s" % (
+            a.tools, a.tool_loop,
+            "（--tools off 时按 off 处理）" if a.tools == "off" else ""))
         return
 
     cands = A._chain_candidates()
@@ -367,11 +517,22 @@ def main():
                         results[idx] = row
                         return row
                 _m, reply = A._generate_reply_v2(fake, msg, [dict(x) for x in messages], gate=g)
+                # 工具循环（Z-50 ③）：桩口径下执行类工具的调用计数按场景记——
+                # 每条场景新建一个计数字典挂到线程本地，不跨场景累计
+                _stubs = {}
+                EC.EVAL_TLS.rec = _stubs
+                if a.tool_loop == "on":
+                    reply, _extra = finish_reply(A, reply, fake, msg, messages)
+                else:
+                    _extra = {}
                 row["legacy"] = reply
                 # 分类（wait / react / skip / reply / stripped / tool）抽成纯函数：
-                # 带 [TOOL] 行的回复线上会进工具循环执行再答一轮，评测只解析不
-                # 执行、记成 kind="tool"（Z-50）
+                # 带 [TOOL] 行的回复，--tool-loop off 时只解析不执行、记成
+                # kind="tool"；on 时 reply 已经是循环后的最终回复
                 row.update(classify_reply(A, reply))
+                row.update(_extra)
+                if _stubs:
+                    row["tool_stub_calls"] = dict(_stubs)
                 final = row["final"]     # work() 末尾 row["final"] = locals().get("final") 用
                 row["status"] = 200
             else:
@@ -447,6 +608,15 @@ def main():
         print("统一判定（闲聊触发）：%s" % g)
         print("每条场景的模型调用次数：合计 %d，最多 %d" % (
             sum(r.get("calls") or 0 for r in rows), max(r.get("calls") or 0 for r in rows)))
+        _tl = [r for r in rows if isinstance(r.get("tool_loop"), dict)
+               and r["tool_loop"].get("stop") not in (None, "skipped")]
+        if _tl:
+            _stops, _acts = {}, 0
+            for r in _tl:
+                _stops[r["tool_loop"]["stop"]] = _stops.get(r["tool_loop"]["stop"], 0) + 1
+                _acts += sum(1 for a in (r["tool_loop"].get("actions") or []) if a.get("ok"))
+            print("工具循环：%d 条场景进了循环（停处 %s；做成的动作合计 %d）" % (
+                len(_tl), _stops, _acts))
     if lat:
         print("延迟（单条场景全部调用之和）：中位 %.1fs  p90 %.1fs" % (
             statistics.median(lat), lat[min(len(lat) - 1, int(.9 * len(lat)))]))

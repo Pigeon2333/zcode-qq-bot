@@ -26,6 +26,7 @@ import re
 import shutil
 import statistics
 import tempfile
+import threading
 import time
 
 EVAL_DIR = pathlib.Path.home() / ".zcode-qq-bot" / "eval"
@@ -356,17 +357,150 @@ def build_eval_tool_kwargs(agent_mod, register_builtin_fn=None):
     return kw
 
 
-def register_eval_builtin_tools(agent_mod):
-    """按 qq_bot_agent.main() 同参把内置工具登记进 qq_tools（执行类用安全闸桩）。
-    目前评测真跑只走 _generate_reply_v2、不进 _process_impl，工具行不会被执行；
-    执行类全部换成立刻抛 AssertionError('评测环境不执行工具') 的桩，防止日后
-    评测接到 _process_impl 时触发真实副作用。返回登记表里的内置工具总数。"""
+def register_eval_builtin_tools(agent_mod, exec_mode="guard"):
+    """按 qq_bot_agent.main() 同参把内置工具登记进 qq_tools。返回登记表里的
+    内置工具总数。
+    exec_mode="guard"（旧口径）：执行类全部换成立刻抛 AssertionError
+        ('评测环境不执行工具') 的安全闸桩——评测不进工具循环时用它，防止日后
+        评测接到 _process_impl 时触发真实副作用。
+    exec_mode="stub"（Z-50 ③）：执行类换成「固定成功结果＋记账」的桩，让
+        eval_run 能把工具循环真跑一遍（见文件末尾那一节）；只读 / 开关类
+        参数两种口径都绑 agent 侧真实函数。"""
     try:
         import qq_tools as T
         import qq_tools_builtin as TB
     except ImportError:
         return 0
-    kw = build_eval_tool_kwargs(agent_mod, TB.register_builtin)
+    if exec_mode == "stub":
+        kw = build_eval_tool_stub_kwargs(agent_mod, TB.register_builtin)
+    else:
+        kw = build_eval_tool_kwargs(agent_mod, TB.register_builtin)
     TB.register_builtin(**kw)
     return len(T.tools_for({"is_owner": True}))
+
+
+# ---------------- 评测里的工具循环（Z-50 ③，2026-12-10） ----------------
+# eval_run 拿到第一针回复后可以把工具循环真跑一遍（--tool-loop on，默认开）：
+# 执行类参数换成「固定成功结果＋记账」的桩，只读 / 开关类参数仍绑 agent 侧
+# 真函数。桩的返回形状照 capability_run.build_tool_stubs（那一套是和真实函数
+# 的返回形状对过的），文案全部是合成内容，不涉及任何真实站点或群。
+# 桩只记「哪个执行参数被调了几次」，不记参数值——参数里可能有聊天原文。
+
+EVAL_TLS = threading.local()     # rec：当前场景的桩调用计数（eval_run 按场景清零）
+
+
+def _stub_rec(param):
+    rec = getattr(EVAL_TLS, "rec", None)
+    if rec is not None:
+        rec[param] = rec.get(param, 0) + 1
+
+
+def _stub_search_web(query):
+    _stub_rec("search_web_fn")
+    return "没有找到相关结果（评测桩：不联网，固定回空结果）。", "stub"
+
+
+def _stub_send_group(daemon, msg, target, text):
+    _stub_rec("send_group_fn")
+    return True, "已发送（评测桩：没有真的发到群里）", ""
+
+
+def _stub_draw(daemon, msg, prompt):
+    _stub_rec("draw_fn")
+    return True
+
+
+def _stub_cron_add(t, content):
+    _stub_rec("cron_add_fn")
+    return "已设定时（评测桩：没有真的登记）"
+
+
+def _stub_cron_list():
+    _stub_rec("cron_list_fn")
+    return "（评测桩：没有定时任务）"
+
+
+def _stub_devctrl_step(daemon, reply_to, action, arg):
+    _stub_rec("devctrl_step_fn")
+    return "评测桩：动作已执行（零真实设备动作）"
+
+
+def _stub_mcp_call(server, tool, args):
+    _stub_rec("mcp_call_fn")
+    return "评测桩外部工具 %s.%s 返回：ok" % (server, tool)
+
+
+def _stub_gadmin_exec(daemon, op, payload):
+    _stub_rec("gadmin_exec_fn")
+    return {"ok": True, "detail": "评测桩：%s 已执行（零真实群管动作）" % op}
+
+
+def _stub_web_fetch(url):
+    _stub_rec("web_fetch_fn")
+    return {"ok": True, "final_url": str(url), "status": 200, "title": "评测桩页面",
+            "text": "这是评测桩返回的合成网页正文，不含任何真实站点内容。"}
+
+
+def _stub_group_files(daemon, group, folder, count):
+    _stub_rec("group_files_fn")
+    import qq_tools as T
+    return T.make_result(True, "评测桩：群 %s 根目录共 1 个文件" % group,
+                         data={"content": "文件：说明.txt（id=fa1，12KB）"})
+
+
+def _stub_group_file_url(daemon, group, file_id):
+    _stub_rec("group_file_url_fn")
+    import qq_tools as T
+    return T.make_result(True, "评测桩：文件下载链接（示例域名）",
+                         data={"content": "https://example.com/files/%s" % file_id})
+
+
+# register_builtin 的每个执行类参数对应的桩（键＝参数名）。新增执行类参数时
+# 要在这里补一条——冒烟 _smoke_eval_toolloop 会对照签名检查这张表全不全。
+EVAL_STUB_TOOL_PARAMS = {
+    "search_web_fn": _stub_search_web,
+    "send_group_fn": _stub_send_group,
+    "draw_fn": _stub_draw,
+    "cron_add_fn": _stub_cron_add,
+    "cron_list_fn": _stub_cron_list,
+    "devctrl_step_fn": _stub_devctrl_step,
+    "mcp_call_fn": _stub_mcp_call,
+    "gadmin_exec_fn": _stub_gadmin_exec,
+    "web_fetch_fn": _stub_web_fetch,
+    "group_files_fn": _stub_group_files,
+    "group_file_url_fn": _stub_group_file_url,
+}
+
+# 最近一次按桩口径登记时，签名里有、桩表里没有的执行类参数（这些退回了
+# 安全闸桩）。空列表＝表是全的。
+EVAL_STUB_FALLBACKS = []
+
+
+def build_eval_tool_stub_kwargs(agent_mod, register_builtin_fn=None):
+    """对照 qq_tools_builtin.register_builtin 当前签名构造「桩口径」的登记参数：
+    执行类参数绑固定结果桩，只读开关/辅助参数绑 agent 侧真实函数（同
+    build_eval_tool_kwargs）。签名里出现桩表没有的执行类参数时退回安全闸桩
+    （循环里这条调用会记成「没做成」），并把参数名记进 EVAL_STUB_FALLBACKS。"""
+    global EVAL_STUB_FALLBACKS
+    if register_builtin_fn is None:
+        import qq_tools_builtin as TB
+        register_builtin_fn = TB.register_builtin
+    sig_names = [
+        p.name for p in inspect.signature(register_builtin_fn).parameters.values()
+        if p.name.endswith("_fn")
+    ]
+    kw = {}
+    missing = []
+    for name in sig_names:
+        if name in EVAL_STUB_TOOL_PARAMS:
+            kw[name] = EVAL_STUB_TOOL_PARAMS[name]
+        elif name in EVAL_READONLY_TOOL_ATTRS:
+            fn = getattr(agent_mod, EVAL_READONLY_TOOL_ATTRS[name], None)
+            if fn is not None:
+                kw[name] = fn
+        else:
+            missing.append(name)
+            kw[name] = _make_eval_tool_guard(name)
+    EVAL_STUB_FALLBACKS = missing
+    return kw
 

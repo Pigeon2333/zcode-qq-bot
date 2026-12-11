@@ -14,7 +14,8 @@
      - 工具循环开着且是主人时（tool_loop_enabled=true），注册与否提示词不同，
        注册后含「你能用的工具」且清单非空（含具体工具条目）。
   4. eval_run.py 子进程 --dry 端到端（全隔离假主目录与临时 QQBOT_DATA_DIR）：
-     - 默认（--tools on）退出码 0，打印「内置工具已登记 N 个（评测桩）」且 N > 0；
+     - 默认（--tools on）退出码 0，打印「内置工具已登记 N 个（执行类走固定结果桩，
+       工具循环 on）」且 N > 0；--tool-loop off 时后半句是「安全闸桩，工具循环 off」；
      - --tools off 退出码 0，打印「内置工具未登记（旧口径）」；
      - --cfg tool_loop_enabled=true 下 on/off 导出的 dump 不同，on 的 system 含
        「你能用的工具」且工具清单非空，off 的清单为空；
@@ -280,9 +281,16 @@ def main():
                               "--cfg", "tool_loop_enabled=false",
                               "--dump", "d_ctl_off.jsonl"])
 
+    # 2026-12-10（Z-50 ③）：默认 --tool-loop on 之后执行类走固定结果桩，登记行的
+    # 后半句跟着变；旧的安全闸口径要带 --tool-loop off 才出现（E3c）
     chk("E3a eval_run --dry 默认（--tools on）退出码 0 且打印已登记行",
-        rc_on == 0 and ("内置工具已登记 " in out_on) and ("（评测桩）" in out_on),
+        rc_on == 0 and ("内置工具已登记 " in out_on)
+        and ("（执行类走固定结果桩，工具循环 on）" in out_on),
         "rc=%s out=%s" % (rc_on, out_on[-240:]))
+    rc_g, out_g = _run_dry(["--tool-loop", "off"])
+    chk("E3c eval_run --dry --tool-loop off 打印安全闸口径的登记行",
+        rc_g == 0 and ("（安全闸桩，工具循环 off）" in out_g),
+        "rc=%s out=%s" % (rc_g, out_g[-240:]))
     chk("E3b eval_run --dry --tools off 退出码 0 且打印未登记行",
         rc_off == 0 and ("内置工具未登记（旧口径）" in out_off),
         "rc=%s out=%s" % (rc_off, out_off[-240:]))
