@@ -29,7 +29,9 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 _REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_REPO / "plugins" / "qq-bot" / "scripts"))
 
-_ISO_DIR = tempfile.mkdtemp(prefix="qqbot_sched_nl_smoke_")
+# 目录名要带 iso：脚本自己的 rmtree 常因 usage_log 句柄没关而静默失败，
+# 回归跑器（_run_all_smoke.py）只清本轮新建的 qqbot_*iso* 目录。
+_ISO_DIR = tempfile.mkdtemp(prefix="qqbot_sched_nl_iso_")
 os.environ["QQBOT_DATA_DIR"] = _ISO_DIR
 
 import qq_bot_agent as A  # noqa: E402
