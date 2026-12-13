@@ -15,9 +15,10 @@
     因此本文件不包含任何文件写入操作，天然无路径穿越与数据破坏面。
   - 发送图片仅接受位于约定数据目录（~/.zcode-qq-bot 下 cache/images、stickers）
     内的图片文件（resolve_media_file 白名单校验，防本机进程借接口外传任意文件）。
-  - WS 握手校验 101 状态与 Upgrade 头；Sec-WebSocket-Accept 值校验（RFC 6455 要求
-    基于 SHA-1 的握手校验算法）在本地回环/受信内网目标场景下无实际防护价值，故跳过，
-    wss 场景由 TLS 提供信道保护。
+  - WS 客户端按 RFC 6455 校验握手：状态行 101、Upgrade/Connection 头、
+    Sec-WebSocket-Accept（SHA-1 派生值，防握手降级与跨协议劫持）；入口对 URL 路径
+    与令牌做可打印 ASCII 白名单，防换行混进握手请求行；帧层校验服务端帧不带掩码、
+    不带扩展位，控制帧必须短小完整，心跳超时与分帧中途断流一律按断线重连处理。
 
 用法：python qq_daemon.py [--ws-url ws://127.0.0.1:3001] [--port 39763] [--token xxx]
 """
@@ -25,6 +26,7 @@
 import argparse
 import base64
 import errno
+import hashlib
 import hmac
 import http.server
 import ipaddress
@@ -334,20 +336,56 @@ class WSClient:
         self.refresh_token()
         p = urllib.parse.urlsplit(self.url)
         if p.scheme not in ("ws", "wss"):
-            raise ValueError("ws_url 必须是 ws:// 或 wss://，当前: %s" % self.url)
+            raise ValueError("ws_url 必须是 ws:// 或 wss://")
+        if p.username is not None or p.password is not None or p.fragment:
+            raise ValueError("OneBot WebSocket URL 不允许携带用户信息或片段")
         host = p.hostname or "127.0.0.1"
         port = p.port or (443 if p.scheme == "wss" else 80)
+        # 请求行与令牌都要拼进握手请求头，混进空格/换行/非 ASCII 会注入或打散
+        # HTTP 头：入口先做字符白名单。查询串可能带 access_token，异常文案一律
+        # 不回显 URL 与令牌内容。
+        path = p.path or "/"
+        if p.query:
+            path += "?" + p.query
+        if any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in path):
+            raise ValueError("OneBot WebSocket URL 路径含有空格或非 ASCII 字符，需要先做 URL 编码")
+        if any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in self.token):
+            raise ValueError("OneBot WebSocket 令牌只允许可打印 ASCII 字符")
         raw = socket.create_connection((host, port), timeout=10)
-        if p.scheme == "wss":
-            ctx = ssl.create_default_context()
-            raw = ctx.wrap_socket(raw, server_hostname=host)
+        try:
+            if p.scheme == "wss":
+                ctx = ssl.create_default_context()
+                raw = ctx.wrap_socket(raw, server_hostname=host)
+            leftover = self._handshake(raw, p, host, port)
+        except BaseException:
+            # 失败路径先关底层 socket 再把异常交给上层重连（原先握手失败不关，
+            # socket 泄漏到下一轮）
+            try:
+                raw.close()
+            except OSError:
+                pass
+            raise
+        if self._stop.is_set():
+            try:
+                raw.close()
+            except OSError:
+                pass
+            raise ConnectionError("stopping")
+        self.sock = raw
+        self.connected = True
+        self._initial_buf = leftover
+        # detail 只到 host:port：路径与查询串（可能带 token）不进日志与回调
+        self.on_status("connected", "%s://%s:%d" % (p.scheme, host, port))
+
+    def _handshake(self, raw, p, host, port):
+        """发握手请求并按 RFC 6455 校验响应，返回头部之后的剩余字节。"""
         key = base64.b64encode(os.urandom(16)).decode("ascii")
         path = p.path or "/"
         if p.query:
             path += "?" + p.query
         headers = [
             "GET %s HTTP/1.1" % path,
-            "Host: %s:%d" % (host, port),
+            "Host: %s:%d" % (("[%s]" % host) if ":" in host else host, port),
             "Upgrade: websocket",
             "Connection: Upgrade",
             "Sec-WebSocket-Key: %s" % key,
@@ -365,28 +403,46 @@ class WSClient:
             if len(resp) > 65536:
                 raise ConnectionError("握手响应过大")
         head, _, leftover = resp.partition(b"\r\n\r\n")
-        head_text = head.decode("latin-1")
-        status_line = head_text.split("\r\n", 1)[0]
-        if " 101 " not in status_line:
-            raise ConnectionError("WS 握手被拒绝: %s" % status_line)
-        if "upgrade: websocket" not in head_text.lower():
-            raise ConnectionError("WS 握手响应缺少 Upgrade 头")
-        # RFC 6455 另要求校验 Sec-WebSocket-Accept（SHA-1 派生值）；本实现面向
-        # 本机回环/受信内网服务端，仅校验 101+Upgrade（见文件头设计说明）。
-        self.sock = raw
-        self.connected = True
-        self._initial_buf = leftover
-        self.on_status("connected", self.url)
+        status_line, *header_lines = head.decode("latin-1").split("\r\n")
+        parts = status_line.split()
+        if len(parts) < 2 or parts[0] != "HTTP/1.1" or parts[1] != "101":
+            # 只回三位状态码，不把对端状态行原文放进异常
+            code = parts[1] if len(parts) > 1 and parts[1].isdigit() else "invalid"
+            raise ConnectionError("WS 握手被拒绝: %s" % code)
+        resp_headers = {}
+        for line in header_lines:
+            name, sep, value = line.partition(":")
+            if not sep:
+                raise ConnectionError("WS 握手响应头无效")
+            resp_headers.setdefault(name.lower(), []).append(value.strip())
+        for name, expected in (("Upgrade", "websocket"), ("Connection", "upgrade")):
+            values = [part.strip().lower()
+                      for item in resp_headers.get(name.lower(), [])
+                      for part in item.split(",")]
+            if expected not in values:
+                raise ConnectionError("WS 握手响应缺少 %s 头" % name)
+        expected_accept = base64.b64encode(hashlib.sha1(
+            (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+        ).decode("ascii")
+        if resp_headers.get("sec-websocket-accept") != [expected_accept]:
+            raise ConnectionError("WS 握手响应 Sec-WebSocket-Accept 无效")
+        return leftover
 
     def _read_exact(self, n):
-        buf = self._initial_buf
-        self._initial_buf = b""
+        buf = bytearray(self._initial_buf[:n])
+        self._initial_buf = self._initial_buf[n:]
         while len(buf) < n:
-            chunk = self.sock.recv(n - len(buf))
+            try:
+                chunk = self.sock.recv(n - len(buf))
+            except socket.timeout as exc:
+                if buf:
+                    # 半帧中途断流不能当空闲：帧界已错位，继续读只会错到别处
+                    raise ConnectionError("WS 在分帧中途超时") from exc
+                raise
             if not chunk:
                 raise ConnectionError("连接断开")
-            buf += chunk
-        return buf
+            buf.extend(chunk)
+        return bytes(buf)
 
     def _recv_frame(self):
         b1, b2 = self._read_exact(2)
@@ -394,16 +450,19 @@ class WSClient:
         opcode = b1 & 0x0F
         masked = bool(b2 & 0x80)
         length = b2 & 0x7F
+        if b1 & 0x70 or masked or opcode not in (0, 1, 2, 8, 9, 10):
+            # RFC 6455：服务端→客户端的帧不掩码、不用扩展、opcode 只许
+            # 数据帧(0/1/2)与控制帧(8/9/10)——违反即协议错位，立即断线
+            raise ConnectionError("WS 服务端帧无效")
+        if opcode >= 8 and (not fin or length > 125):
+            raise ConnectionError("WS 控制帧无效")
         if length == 126:
             length = int.from_bytes(self._read_exact(2), "big")
         elif length == 127:
             length = int.from_bytes(self._read_exact(8), "big")
         if length > _WS_FRAME_MAX_BYTES:
             raise ConnectionError("帧过大(%d)" % length)
-        mask = self._read_exact(4) if masked else None
         payload = self._read_exact(length) if length else b""
-        if mask:
-            payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
         return fin, opcode, payload
 
     def _send_frame(self, opcode, payload):
@@ -431,9 +490,11 @@ class WSClient:
         self._send_frame(0x9, b"hb")
 
     def recv_message(self):
-        """聚合分片返回一条消息（text），自动应答 ping，空闲时主动探活。"""
+        """聚合分片返回一条消息（text），自动应答 ping。空闲满 idle_timeout 发一次
+        ping 并转入「在等回应」；再空闲一轮仍一帧未到即心跳超时，按断线重连。"""
         parts = []
-        last_active = time.time()
+        total = 0
+        awaiting_pong = False
         while True:
             if self._stop.is_set():
                 raise ConnectionError("stopping")
@@ -442,12 +503,13 @@ class WSClient:
             self.sock.settimeout(max(1.0, self.idle_timeout))
             try:
                 fin, opcode, payload = self._recv_frame()
-                last_active = time.time()
             except socket.timeout:
-                if time.time() - last_active >= self.idle_timeout:
-                    self.send_ping()
-                    last_active = time.time()
+                if awaiting_pong:
+                    raise ConnectionError("OneBot WebSocket 心跳超时")
+                self.send_ping()
+                awaiting_pong = True
                 continue
+            awaiting_pong = False    # 任何一帧到达都算对端活着，清掉「在等回应」
             if opcode == 0x8:
                 raise ConnectionError("对端关闭连接")
             if opcode == 0x9:
@@ -455,27 +517,33 @@ class WSClient:
                 continue
             if opcode == 0xA:
                 continue
-            if opcode in (0x0, 0x1, 0x2):
-                if opcode != 0x0:
-                    parts = [payload]
-                else:
-                    parts.append(payload)
-                if fin:
-                    return b"".join(parts).decode("utf-8", "replace")
+            if opcode != 0x0:
+                if parts:
+                    raise ConnectionError("WS 收到未结束分片中的新消息")
+                parts = [payload]
+                total = len(payload)
+            else:
+                if not parts:
+                    raise ConnectionError("WS 收到缺少起始帧的分片")
+                parts.append(payload)
+                total += len(payload)
+            if total > _WS_FRAME_MAX_BYTES:
+                raise ConnectionError("WS 消息过大")
+            if fin:
+                return b"".join(parts).decode("utf-8", "replace")
 
     def close(self):
         self._stop.set()
-        self.connected = False
         try:
-            if self.sock:
+            # 只有真连着才发 close 帧（码 1000）：原先先把 connected 置假，
+            # _send_frame 直接拒发，close 帧从来没出去过
+            if self.connected and self.sock:
                 self._send_frame(0x8, (1000).to_bytes(2, "big"))
-        except OSError:
+        except (OSError, AttributeError):
+            # AttributeError：另一线程刚好 reset() 把 sock 置空——这次 close 帧
+            # 发不出去就算了（连接本来就在断）
             pass
-        try:
-            if self.sock:
-                self.sock.close()
-        except OSError:
-            pass
+        self.reset()
 
     def reset(self):
         """硬复位：断开当前 socket（不置 _stop），让 run_forever 走重连。
@@ -535,7 +603,8 @@ class WSClient:
                 if self._stop.is_set():
                     break
                 out("AGENT_LOG {\"msg\": \"ws_disconnected\", \"detail\": %s}" % json.dumps(str(e), ensure_ascii=False))
-                if "401" in str(e) and self.on_401:
+                # 精确匹配整句文案：子串包含会把 4401 这类状态码也当成令牌不一致
+                if str(e).endswith("握手被拒绝: 401") and self.on_401:
                     # NapCat 侧 token 与我们不一致（重登/WebUI 改配置后常见）：
                     # 请管理台跑一次 token 同步（采纳 NapCat 的新值），下次重连即通
                     try:

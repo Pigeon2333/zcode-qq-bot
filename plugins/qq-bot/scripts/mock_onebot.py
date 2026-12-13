@@ -3,19 +3,24 @@
 """mock_onebot.py — 模拟 OneBot v11 服务端（NapCat 替身，用于本地联调/冒烟测试）
 
 功能：
-  1. WS 服务端（默认 ws://127.0.0.1:3300）：完成 RFC 6455 握手并收发 text 帧
-     （配套 qq_daemon.py 的客户端不校验 Sec-WebSocket-Accept，故握手响应省略该头）
+  1. WS 服务端（默认 ws://127.0.0.1:3300）：完成 RFC 6455 标准握手并收发 text 帧
+     （Sec-WebSocket-Accept 按 SHA-1(Key + GUID) 计算，与 qq_daemon.py 严格校验的
+     客户端配套）；请求缺 Sec-WebSocket-Key 或不带 upgrade 头回 400 后关连接；
+     带 --token 时校验 Authorization，不是 Bearer <token> 回 401 后关连接
   2. HTTP 控制 API（默认 127.0.0.1:18000）：
      POST /inject {event}   -> 向已连接的 WS 客户端推送一条事件（模拟 QQ 消息）
      GET  /sent             -> 返回已收到的 OneBot 动作列表（send_group_msg 等）
      POST /reset            -> 清空动作记录
-  3. 收到动作 {action, params, echo} 后回执 {status: "ok", retcode: 0, echo, data}
+  3. 收到动作 {action, params, echo} 后回执 {status: "ok", retcode: 0, echo, data}：
+     get_login_info / get_version_info / can_send_* 回对应沙盒数据，列表类动作回
+     []，其余动作回 {"message_id": 负整数}
 
-用法：python mock_onebot.py [--ws-port 3300] [--api-port 18000]
+用法：python mock_onebot.py [--ws-port 3300] [--api-port 18000] [--token xxx]
 """
 
 import argparse
 import base64
+import hashlib
 import http.server
 import json
 import os
@@ -33,9 +38,10 @@ def log(msg):
 
 
 class MockOneBot:
-    def __init__(self, ws_port, api_port):
+    def __init__(self, ws_port, api_port, token=""):
         self.ws_port = int(ws_port)
         self.api_port = int(api_port)
+        self.token = token or ""
         self.client_sock = None
         self.client_lock = threading.Lock()
         self.sent_actions = []
@@ -71,16 +77,26 @@ class MockOneBot:
                     return
                 req += chunk
             head = req.split(b"\r\n\r\n", 1)[0].decode("latin-1")
-            if "upgrade: websocket" not in head.lower():
-                conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
-                conn.close()
-                return
             key = ""
             for line in head.split("\r\n"):
                 if line.lower().startswith("sec-websocket-key:"):
                     key = line.split(":", 1)[1].strip()
-            # 配套客户端不校验 Accept，返回占位值即可完成握手
-            accept = base64.b64encode(("mock-" + key).encode()).decode()[:24]
+            if "upgrade: websocket" not in head.lower() or not key:
+                conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                conn.close()
+                return
+            if self.token:
+                auth = ""
+                for line in head.split("\r\n"):
+                    if line.lower().startswith("authorization:"):
+                        auth = line.split(":", 1)[1].strip()
+                if auth != "Bearer %s" % self.token:
+                    conn.sendall(b"HTTP/1.1 401 Unauthorized\r\n\r\n")
+                    conn.close()
+                    return
+            # RFC 6455 标准 Accept：SHA-1(Key + GUID) 的 base64
+            accept = base64.b64encode(hashlib.sha1(
+                (key + WS_MAGIC_GUID).encode("ascii")).digest()).decode("ascii")
             resp = (
                 "HTTP/1.1 101 Switching Protocols\r\n"
                 "Upgrade: websocket\r\n"
@@ -180,12 +196,26 @@ class MockOneBot:
     def _handle_action(self, conn, msg):
         action = msg.get("action")
         echo = msg.get("echo")
-        with self.client_lock:
-            pass
         self.sent_actions.append({"ts": int(time.time()), "action": action, "params": msg.get("params")})
         log("action: %s" % action)
-        resp = {"status": "ok", "retcode": 0, "echo": echo, "data": {"message_id": rand_msg_id()}}
+        resp = {"status": "ok", "retcode": 0, "echo": echo,
+                "data": self._action_data(action)}
         self._ws_send(conn, 0x1, json.dumps(resp, ensure_ascii=False).encode("utf-8"))
+
+    @staticmethod
+    def _action_data(action):
+        """动作应答的 data：常用查询回对应沙盒数据，列表类回 []，其余回负数消息 id。"""
+        if action == "get_login_info":
+            return {"user_id": 10000, "nickname": "mock"}
+        if action == "get_version_info":
+            return {"app_name": "mock-onebot", "app_version": "0",
+                    "protocol_version": "v11"}
+        if action in ("can_send_image", "can_send_record"):
+            return {"yes": True}
+        if action in ("get_group_list", "get_friend_list", "get_group_member_list",
+                      "get_forward_msg", "_get_group_notice"):
+            return []
+        return {"message_id": rand_msg_id()}
 
     def push_event(self, event):
         with self.client_lock:
@@ -279,8 +309,10 @@ def main():
     ap = argparse.ArgumentParser(description="mock OneBot v11 server")
     ap.add_argument("--ws-port", type=int, default=3300)
     ap.add_argument("--api-port", type=int, default=18000)
+    ap.add_argument("--token", default="",
+                    help="给定后校验 Authorization: Bearer <token>，不匹配回 401；不给则不校验")
     args = ap.parse_args()
-    mock = MockOneBot(args.ws_port, args.api_port)
+    mock = MockOneBot(args.ws_port, args.api_port, args.token)
     threading.Thread(target=mock.ws_serve, daemon=True).start()
     mock.api_serve()
 
