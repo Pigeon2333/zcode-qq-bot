@@ -426,6 +426,16 @@ def _wd_check_once():
             healthy, detail = False, "daemon /status 异常"
         elif not r.get("ws_connected"):
             healthy, detail = False, "WS 未连接（daemon 会自动重连）"
+            # daemon 新版带 ws_error（断开原因分类）时给一句短语，告警里能看出
+            # 是协议端没在跑还是令牌不对；没有该字段或属普通断线（connection）
+            # 时维持原文案。只改文案：恢复动作、分级、strikes 一律不动。
+            _we = r.get("ws_error")
+            _we_cn = {"authentication": "令牌不一致", "refused": "协议端没有在运行",
+                      "handshake": "握手失败", "timeout": "连接超时",
+                      "tls": "证书校验失败", "config": "地址或令牌格式不对"}.get(_we) \
+                if isinstance(_we, str) else None
+            if _we_cn:
+                detail = "WS 未连接（%s；daemon 会自动重连）" % _we_cn
         elif r.get("ws_alive") is False:  # 老版本 daemon 无此字段时不误报
             healthy, detail = False, "WS 半死（动作通道无响应）"
             scope = "full"
@@ -984,12 +994,24 @@ async function vStatus(){
   +'<div style="margin-top:8px"><button class="act" onclick="goSettings(\'model\')">去填 Key</button></div></div>':'';
  // 掉线提醒：daemon 在跑、但和协议框架的连接断了超过 1 分钟，状态页顶部常驻一条。
  // 刚启动、重连中的那几十秒不打扰（状态页每 10 秒刷新一次，_wsDownSince 跨刷新保留）
+ // daemon 新版带 ws_error（断开原因分类）：按原因补一句「为什么断、怎么办」；
+ // 老版本 daemon 没这个字段、为空、或原因未知（connection）时维持原文案不动。
  const wsDown=!!(d.ok&&ws!==true);
  if(wsDown){if(!window._wsDownSince)window._wsDownSince=Date.now();}else window._wsDownSince=0;
+ const _wsErrCn={authentication:['协议端拒绝了连接（令牌不一致）','正在自动同步令牌后重试；一直不行就先点「停止大脑与管道（保留登录）」、再点「启动机器人」，启动时会重新对齐令牌'],
+  refused:['协议端没有在运行（端口不通）','点「启动机器人」，或到「框架管理」页看协议端的状态'],
+  handshake:['握手没通过，这个地址可能不是 OneBot 的 WebSocket 服务','到「框架管理」页核对地址和端口'],
+  timeout:['连接协议端超时','检查地址、防火墙或网络'],
+  tls:['加密连接的证书校验没通过','检查证书，或改用不加密的本机地址'],
+  config:['协议端的地址或令牌格式不对','到「框架管理」页核对后重新保存']};
+ const _wsErrK=(typeof d.ws_error==='string'&&_wsErrCn[d.ws_error])?d.ws_error:'';
  const wsBanner=(wsDown&&Date.now()-window._wsDownSince>60000)?
   '<div class="card" style="border:1px solid var(--err);display:flex;gap:10px;align-items:center;flex-wrap:wrap">'
   +'<span class="badge b-bad">未连接</span><span class="k">机器人和 '+esc(BE_NAME)+' 的连接已经断了 '
-  +Math.round((Date.now()-window._wsDownSince)/60000)+' 分钟，这期间的消息没有收到，也发不出去。账号掉线的话，到「'+esc(BE_NAME)+' 登录密钥」卡片重新扫码或快速登录</span></div>':'';
+  +Math.round((Date.now()-window._wsDownSince)/60000)+' 分钟，这期间的消息没有收到，也发不出去。'
+  +(_wsErrK?('原因：'+_wsErrCn[_wsErrK][0]+'。'+_wsErrCn[_wsErrK][1])
+            :('账号掉线的话，到「'+esc(BE_NAME)+' 登录密钥」卡片重新扫码或快速登录'))
+  +'</span></div>':'';
  // 识图不可用提醒：用户开着识图，但模型链里一个能看图的模型都没有（实际试出来的结论，不看名字）
  const vv=(a&&a.vision)||null;
  const visionBanner=(vv&&vv.wanted&&(vv.state==='no_vision_model'||vv.state==='no_model'))?
@@ -2032,6 +2054,12 @@ async function vBackend(){
  const cur=B.current||'napcat';
  const backends=B.backends||{};
  const curMeta=backends[cur]||{};
+ // daemon 实测能力（协议端自报的版本与发图/发语音支持）：只在 daemon 在线、
+ // WS 已连上且至少探到一项时，在「当前使用」卡片的能力行下面加一行小字；
+ // 否则（含老版本 daemon 没有该字段）完全不渲染，卡片与从前一致。
+ const ds=await api('/api/daemon-status').catch(()=>({}));
+ const dsc=(ds&&ds.ok===true&&ds.ws_connected===true&&ds.onebot_capabilities
+   &&Object.keys(ds.onebot_capabilities).length>0)?ds.onebot_capabilities:null;
  const cards=Object.keys(backends).map(k=>{
   const m=backends[k];
   const active=k===cur;
@@ -2039,12 +2067,16 @@ async function vBackend(){
   const cons=(m.cons||[]).map(x=>'<div style="color:#c62828">－ '+esc(x)+'</div>').join('');
   const caps=m.capabilities||{};
   const capLine='<span class="k" style="font-size:11.5px">'+(caps.notice?'公告✓':'公告✗')+' '+(caps.emoji_like?'表情回应✓':'表情回应✗')+' '+(caps.image_fetch?'识图✓':'识图✗')+' '+(caps.group_admin?'群管✓':'群管✗')+'</span>';
+  const liveCaps=(active&&dsc)?('<div class="k" style="font-size:11.5px;margin-top:4px">实测：'
+   +esc([dsc.version&&dsc.version.app_name,dsc.version&&dsc.version.app_version].filter(Boolean).join(' ')||'（协议端未报版本）')
+   +'　发图'+(dsc.image===true?'✓':(dsc.image===false?'✗':'—'))+'　发语音'+(dsc.record===true?'✓':(dsc.record===false?'✗':'—'))+'</div>'):'';
   return '<div class="card" style="'+(active?'border-color:var(--acc,#4f7cff)':'')+'">'
   +'<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b>'+esc(m.title)+'</b>'
   +(active?'<span style="font-size:11px;padding:1px 8px;border-radius:10px;background:var(--acc,#4f7cff);color:#fff">当前使用</span>':'')
   +'<span class="k" style="font-size:12px">'+esc(m.status||'')+'</span>'
   +(active?'':'<button class="act" style="margin:0 0 0 auto" onclick="__beSwitch(\''+k+'\')">切换到此框架</button>')+'</div>'
   +'<div class="k" style="font-size:12px;margin-top:4px">'+esc(m.mechanism||'')+'　'+capLine+'</div>'
+  +liveCaps
   +'<div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:6px;font-size:12.5px">'+pros+cons+'</div></div>';
  }).join('');
  const isNC=cur==='napcat';

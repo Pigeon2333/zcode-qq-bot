@@ -1078,6 +1078,18 @@ def send_voice(daemon, chat_type, chat_id, texts):
             pass
     if sender is None:
         return False
+    # 合成前先问 daemon 协议端支不支持发语音（daemon /status 的 onebot_capabilities）：
+    # 实测不支持就不浪费合成——调用方拿 False 照常回退发文字，模型的话不会丢。
+    # 旧宿主没有 status 方法、或调用抛任何异常 → 当作能力未知，照旧往下走。
+    try:
+        st = getattr(sender, "status", None)
+        if callable(st):
+            st = st()
+            caps = st.get("onebot_capabilities") if isinstance(st, dict) else None
+            if isinstance(caps, dict) and caps.get("record") is False:
+                return False
+    except Exception:
+        pass
     for t in (texts or [])[:3]:
         try:
             mp3 = synthesize(t, voice_cfg())
@@ -1087,7 +1099,9 @@ def send_voice(daemon, chat_type, chat_id, texts):
             except TypeError:
                 # 旧宿主 DaemonClient 没有 text 参数（插件更新先于应用时的兼容）
                 res = sender.send_record(chat_type, chat_id, str(mp3))
-            if res:
+            # 拒绝应答 {"ok": false} 不算发成功：算成功会把被拒语音后面的
+            # 文字回退吞掉（本函数自己的「失败回退文字」约定）
+            if isinstance(res, dict) and res.get("ok"):
                 ok += 1
             # 不立即删文件：发送队列是异步的，NapCat 真正发的时候文件必须还在。
             # 由 _cleanup_old() 统一清理（保留最近 12 个）

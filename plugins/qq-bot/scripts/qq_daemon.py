@@ -317,6 +317,7 @@ class WSClient:
         self.idle_timeout = idle_timeout
         self.sock = None
         self.connected = False
+        self.last_error = None  # 最近一次断开的异常对象（_on_ws_status 分类用）
         self._send_lock = threading.Lock()
         self._stop = threading.Event()
         self._initial_buf = b""
@@ -373,6 +374,7 @@ class WSClient:
             raise ConnectionError("stopping")
         self.sock = raw
         self.connected = True
+        self.last_error = None  # 连上了：上一次断开的原因不再算数
         self._initial_buf = leftover
         # detail 只到 host:port：路径与查询串（可能带 token）不进日志与回调
         self.on_status("connected", "%s://%s:%d" % (p.scheme, host, port))
@@ -599,6 +601,7 @@ class WSClient:
                         continue
             except (ConnectionError, OSError, ValueError, ssl.SSLError) as e:
                 self.connected = False
+                self.last_error = e  # 原样留给状态回调分类（文案只从类名来，不带地址）
                 self.on_status("disconnected", str(e))
                 if self._stop.is_set():
                     break
@@ -621,6 +624,48 @@ class WSClient:
                         self.sock.close()
                 except OSError:
                     pass
+
+
+def ws_error_kind(exc):
+    """连接层异常 → 断开原因分类（/status 的 ws_error 字段）。
+
+    分类供两处消费：管理台状态页的掉线横幅（qq_admin_ui vStatus 的 _wsErrCn 表）
+    与看门狗 detail 短语（_wd_check_once）——界面上每句原因都来自这里的某个
+    取值，对应关系如下：
+      config         入口校验拒绝（ws_url/ws_token 格式不对，connect 抛 ValueError）
+                     → 界面说「协议端的地址或令牌格式不对」
+      authentication 握手被 401/403 拒 → 界面说「令牌不一致」
+      tls            证书校验失败（ssl.SSLError）→ 界面说「证书校验没通过」
+      refused        端口不通（协议端没在跑）→ 界面说「协议端没有在运行」
+      timeout        连接或读取超时 → 界面说「连接协议端超时」
+      handshake      其余握手失败 → 界面说「这个地址可能不是 OneBot 的 WebSocket 服务」
+      connection     其余断开 → 界面维持「未连接」原文案，不解释原因
+    返回 None 表示不算故障：主动停止（"stopping"）或拿不到异常对象，界面不换文案。
+    """
+    if exc is None:
+        return None
+    # tls 必须排在 config 前面：证书校验失败（SSLCertVerificationError）同时是
+    # SSLError 和 ValueError 的子类，先判 ValueError 会把它归成「地址或令牌格式不对」
+    if isinstance(exc, ssl.SSLError):
+        return "tls"
+    if isinstance(exc, ValueError):
+        return "config"
+    s = str(exc)
+    if s.startswith(("WS 握手被拒绝: 401", "WS 握手被拒绝: 403")):
+        return "authentication"
+    if isinstance(exc, ConnectionRefusedError):
+        return "refused"
+    if isinstance(exc, socket.timeout):
+        return "timeout"
+    if s in ("OneBot WebSocket 心跳超时", "WS 在分帧中途超时"):
+        # 连上以后对端不再应答、或一帧收到一半停住：WSClient 把这两种读超时包成
+        # 带固定文案的 ConnectionError，界面按「超时」解释
+        return "timeout"
+    if s.startswith(("WS 握手", "握手")):
+        return "handshake"
+    if s == "stopping":
+        return None
+    return "connection"
 
 
 # ---------------------------------------------------------------------------
@@ -975,6 +1020,9 @@ class Daemon:
         self._peer_talk = {}    # 群友对话中标记：chat_id → 最后一次群友间@/引用的时间
         self._out_dedup = {}    # 出站去重："chat_key\norm_text" → ts（防任何机制重发同文）
         self.ws_last_ok = time.time()  # 动作通道最近一次成功响应
+        self.ws_error = None           # 最近一次 WS 断开原因分类（ws_error_kind；连上时清回 None）
+        self.onebot_capabilities = {}  # 协议端实测能力（_query_capabilities；断开即清空）
+        self._caps_probes = 0          # 当前这条连接已补探能力的次数（上限 5，连接建立时清零）
         self._group_names = None       # {group_id: group_name} 缓存
         self._group_names_ts = 0.0
         self._friend_names = None      # {qq: nickname} 缓存
@@ -1023,8 +1071,25 @@ class Daemon:
     def _on_ws_status(self, st, detail):
         out("AGENT_LOG {\"msg\": \"ws_%s\", \"detail\": %s}" % (st, json.dumps(str(detail), ensure_ascii=False)))
         if st == "connected":
+            with self.lock:
+                self.ws_error = None
+                self._caps_probes = 0  # 新连接重新计补探次数
             self.ws_last_ok = time.time()  # 新连接先记活，探活随后接管
             threading.Thread(target=self._query_login, daemon=True).start()
+            threading.Thread(target=self._query_capabilities,
+                             args=(self.ws.sock,), daemon=True).start()
+        elif st == "disconnected":
+            err = getattr(self.ws, "last_error", None)
+            kind = ws_error_kind(err)
+            with self.lock:
+                if kind is not None:
+                    self.ws_error = kind
+                # 断开即视为能力未知：连不上就谈不上支不支持发图/发语音
+                self.onebot_capabilities = {}
+            if kind is not None:
+                # 只记异常类名不记原文：原文可能带地址（ws_disconnected 已记过截断版）
+                out("AGENT_LOG {\"msg\": \"ws_error\", \"kind\": %s}"
+                    % json.dumps(type(err).__name__))
 
     def _sync_ws_token(self):
         """WS 401 时请管理台同步 token（采纳 NapCat 侧新值写回 ws_token）。
@@ -1073,6 +1138,39 @@ class Daemon:
                 return
             except Exception:
                 time.sleep(2)
+
+    def _query_capabilities(self, connection):
+        """连接建立后探测协议端能力（版本/发图/发语音），结果进
+        onebot_capabilities：/status 展示 + 发送前判能力（不支持就立刻回绝，
+        不再入队后在后台失败）。每项 3s 超时；一项抛异常或返回不是字典 →
+        不记、继续下一项；探测期间连接换人则放弃写入。日志只记结果，
+        不带任何账号信息。"""
+        data = {}
+        for action, field in (("get_version_info", "version"),
+                              ("can_send_image", "image"),
+                              ("can_send_record", "record")):
+            if self.stop_flag.is_set() or not self.ws.connected \
+                    or self.ws.sock is not connection:
+                return  # 这条连接已作废：继续探测没有意义
+            try:
+                result = self._call_action(action, {}, timeout=3)
+                if not isinstance(result, dict):
+                    continue
+                if field == "version":
+                    # 只取展示要用的三个键；空值不记（页面上没有可显示的内容）
+                    data[field] = {k: str(result[k])[:100]
+                                   for k in ("app_name", "app_version",
+                                             "protocol_version")
+                                   if result.get(k)}
+                elif isinstance(result.get("yes"), bool):
+                    data[field] = result["yes"]
+            except Exception:
+                continue
+        with self.lock:
+            if self.ws.sock is connection and self.ws.connected:
+                self.onebot_capabilities = data
+        out("AGENT_LOG {\"msg\": \"onebot_caps\", \"detail\": %s}"
+            % json.dumps(data, ensure_ascii=False))
 
     # ---------- 收消息 ----------
 
@@ -2872,6 +2970,10 @@ class Daemon:
             raise ValueError("语音文件必须位于 %s 之下" % ", ".join(AUDIO_SUBDIRS))
         if not os.path.isfile(p):
             raise FileNotFoundError("文件不存在: %s" % p)
+        with self.lock:
+            if self.onebot_capabilities.get("record") is False:
+                # 能力已实测为不支持：入队前就回绝，不让调用方等一个注定失败的发送
+                raise RuntimeError("当前协议端不支持发送语音")
         chat_key = "%s_%s" % (chat_type, chat_id)
         if not self._rate_ok(chat_key):
             raise RuntimeError("触发每分钟限流，请稍后再发")
@@ -2967,6 +3069,10 @@ class Daemon:
             p = ap
         else:
             p = resolve_media_file(file_path)
+        with self.lock:
+            if self.onebot_capabilities.get("image") is False:
+                # 能力已实测为不支持：入队前就回绝，不让调用方等一个注定失败的发送
+                raise RuntimeError("当前协议端不支持发送图片")
         chat_key = "%s_%s" % (chat_type, chat_id)
         if not self._rate_ok(chat_key):
             raise RuntimeError("触发每分钟限流，请稍后再发")
@@ -3239,11 +3345,18 @@ class Daemon:
         if job.get("reply_to"):
             segs.append({"type": "reply", "data": {"id": job["reply_to"]}})
         if job["kind"] == "image":
+            with self.lock:
+                if self.onebot_capabilities.get("image") is False:
+                    # 兜住能力探到之前就已入队的任务：出队时再判一次
+                    raise RuntimeError("当前协议端不支持发送图片")
             file_uri = "file:///" + job["file"].replace("\\", "/")
             segs.append({"type": "image", "data": {"file": file_uri}})
             if job.get("text"):
                 segs.append({"type": "text", "data": {"text": job["text"]}})
         elif job["kind"] == "record":
+            with self.lock:
+                if self.onebot_capabilities.get("record") is False:
+                    raise RuntimeError("当前协议端不支持发送语音")
             file_uri = "file:///" + job["file"].replace("\\", "/")
             segs.append({"type": "record", "data": {"file": file_uri}})
         else:
@@ -3298,6 +3411,9 @@ class Daemon:
     def status(self):
         last_ok = self.ws_last_ok
         entry = self._group_whitelist()  # 首次访问触发加载（sig 缓存，之后只是 stat）
+        with self.lock:
+            ws_error = self.ws_error
+            caps = dict(self.onebot_capabilities)
         return {
             "running": True,
             "pid": os.getpid(),
@@ -3307,7 +3423,11 @@ class Daemon:
             "ws_last_ok": last_ok,
             # 动作通道探活：120s 内无成功响应 = 半死（探活独立于消息流量）
             "ws_alive": bool(last_ok) and (now_ts() - last_ok) < 120,
+            # 最近一次断开原因分类（ws_error_kind）：连上时清回 None，界面据此换文案
+            "ws_error": ws_error,
             "login": self.login,
+            # 协议端实测能力（版本/发图/发语音）；断开或未探到时为空
+            "onebot_capabilities": caps,
             "inbox_pending": len(self.inbox),
             "stats": self.stats,
             # 群白名单状态（S20）：file 正常读文件 / default_all 没有配置文件、
@@ -3421,6 +3541,19 @@ class Daemon:
                 self._call_action("get_login_info", {}, timeout=8)
                 self.ws_last_ok = time.time()
                 fails = 0
+                # 登录晚于连接时的能力补探：探活通了、能力表还空 → 再探一次。
+                # 每条连接最多 5 次（_on_ws_status connected 时清零计数），
+                # 防止协议端不支持这几个动作时每 45 秒空转三发。
+                with self.lock:
+                    do_probe = False
+                    if self.ws.connected and not self.onebot_capabilities \
+                            and self._caps_probes < 5:
+                        self._caps_probes += 1
+                        connection = self.ws.sock
+                        do_probe = True
+                if do_probe:
+                    threading.Thread(target=self._query_capabilities,
+                                     args=(connection,), daemon=True).start()
             except Exception as e:
                 fails += 1
                 out("AGENT_LOG {\"msg\": \"ws_probe_fail\", \"detail\": %s, \"fails\": %d}"

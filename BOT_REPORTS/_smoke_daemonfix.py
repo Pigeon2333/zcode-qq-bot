@@ -816,7 +816,9 @@ chk("3-3g 总开关关(disabled) → 如实报文件内容 ([A], True)",
 s = st(fresh())
 want_keys = {"running", "pid", "uptime", "ws_url", "ws_connected", "ws_last_ok",
              "ws_alive", "login", "inbox_pending", "stats", "wl_state",
-             "wl_error", "data_dir", "wl_groups", "wl_allow_all"}
+             "wl_error", "data_dir", "wl_groups", "wl_allow_all",
+             # 协议状态上报（断开原因分类、协议端实测能力）
+             "ws_error", "onebot_capabilities"}
 chk("3-3h /status 字段不增不减", set(s) == want_keys, sorted(set(s) ^ want_keys))
 
 # ================= X. /send 出站去重如实回报与 bypass_dedupe =================
