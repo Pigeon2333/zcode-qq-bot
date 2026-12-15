@@ -56,6 +56,12 @@ AUDIO_EXTS = {".mp3", ".wav", ".silk", ".amr", ".m4a"}
 _WS_FRAME_MAX_BYTES = 16 * 1024 * 1024    # 协议端 WebSocket 单帧上限（超过按断线处理）
 _IMG_DOWNLOAD_TIMEOUT = 25                # 借协议端下载一张图的超时（秒）
 _IMG_CACHE_MAX_BYTES = 200 * 1024 * 1024  # 消息图片暂存目录的环形上限（超过按修改时间删最老的一批）
+# 收件去重（WP-23）：真实 WS 路径上同一条消息事件到达两次时只处理一次（协议端
+# 重投、同一条事件被推两遍——机器人会回两遍）。两个数是协议层的保险，不改变
+# 机器人在正常情况下的任何表现（只挡重复到达的同一条事件），所以不是设置项。
+_MSG_DEDUP_WINDOW = 300   # 同一条事件第二次到达仍被挡住的时间窗口（秒）；覆盖
+#   协议端重启后短消息号从头再发、几分钟内新消息撞上重启前旧号的时段
+_MSG_DEDUP_MAX = 4096     # 去重表条目上限，超限或过期删最老的一条，挡极端刷屏下的内存增长
 # 图文合并·历史回捞的续接/指代词：触发的纯文字条自身无图时，命中这些词
 # 说明对话正围着一张最近的图转（图在更早几条里），回看 5 分钟内最近带图
 # 消息并入视觉输入。刻意不含"什么/啥"这类过于泛化的词，防误配；也刻意
@@ -967,6 +973,12 @@ class Daemon:
         self.inbox = deque(maxlen=500)
         self.acked_max = -1
         self.msg_id_index = {}
+        # 收件去重表（WP-23，真实 WS 路径专用）：键 (self_id, message_type,
+        #   群号或用户号, message_id, 事件 time) → monotonic ts。直接调
+        #   _dispatch_ws_event / _handle_message_event / _ingest_message 与
+        #   /test/inject 默认旁路都不经过它；重连不清（跨重连的重投也要挡），
+        #   大小靠 _MSG_DEDUP_WINDOW / _MSG_DEDUP_MAX 控制。
+        self._ws_dedup = {}
         self.rate_window = {}
         self.send_queue = deque()
         self._drain_lock = threading.Lock()
@@ -1034,7 +1046,7 @@ class Daemon:
         import qq_common as _qc
         self.ws = WSClient(
             ws_url, token,
-            on_event=self._dispatch_ws_event,
+            on_event=self._on_ws_event,
             on_status=self._on_ws_status,
             idle_timeout=int(self.cfg.get("ws_idle_timeout", 120)),
             token_file=os.path.join(_qc.DATA_DIR, "ws_token"),
@@ -1067,6 +1079,56 @@ class Daemon:
                 self._handle_message_event(ev)
         except Exception as e:
             out("AGENT_LOG {\"msg\": \"event_error\", \"detail\": %s}" % json.dumps(repr(e)))
+
+    def _on_ws_event(self, ev):
+        """WSClient.on_event 的新入口（WP-23）：先做收件去重，通过再分发。
+        去重只挂在真实 WS 路径上——进程内直接调 _dispatch_ws_event 的冒烟、
+        评测工具与 /test/inject 默认旁路都不受影响。"""
+        try:
+            accept = self._accept_message_id(ev)
+        except Exception as e:
+            # 去重自己出错时宁可放过：当作没见过，照旧分发（丢一条真消息比
+            # 多处理一条重复的更糟）。只记异常类名，不带事件内容
+            out("AGENT_LOG {\"msg\": \"dedup_error\", \"detail\": %s}"
+                % json.dumps(type(e).__name__))
+            accept = True
+        # 分发自身的异常照旧交给接收循环兜底（run_forever 记 WS_RX_ERROR 后
+        # 继续收下一帧）——这里不再包一层，日志标签与改动前一致
+        if accept:
+            self._dispatch_ws_event(ev)
+
+    def _accept_message_id(self, ev):
+        """收件去重（WP-23）：只对 post_type=="message" 且 message_id 非空的
+        事件生效；notice / message_sent / meta_event / request / 带 echo 的
+        回包一律直接放行。键含事件 time——协议端重启后短消息号会从头再发，
+        几分钟内新消息可能撞上重启前的旧号；新消息 time 不同，不会被当成
+        重复丢掉。被挡下时不计入 stats（它不是新收到的消息）。"""
+        if not isinstance(ev, dict) or ev.get("post_type") != "message" \
+                or ev.get("echo"):
+            return True
+        message_id = ev.get("message_id")
+        if not isinstance(message_id, (int, str)) or message_id == "":
+            return True
+        key = (str(ev.get("self_id") or ""), str(ev.get("message_type") or ""),
+               str(ev.get("group_id") or ev.get("user_id") or ""),
+               str(message_id), ev.get("time"))
+        now = time.monotonic()
+        dropped = False
+        with self.lock:
+            entries = self._ws_dedup
+            while entries:
+                oldest = next(iter(entries))
+                if len(entries) < _MSG_DEDUP_MAX and now - entries[oldest] < _MSG_DEDUP_WINDOW:
+                    break
+                del entries[oldest]
+            if key in entries:
+                dropped = True
+            else:
+                entries[key] = now
+        if dropped:
+            # 锁外打日志：不带会话号、消息号、发送者、内容
+            out("AGENT_LOG {\"msg\": \"msg_dropped\", \"reason\": \"duplicate\"}")
+        return not dropped
 
     def _on_ws_status(self, st, detail):
         out("AGENT_LOG {\"msg\": \"ws_%s\", \"detail\": %s}" % (st, json.dumps(str(detail), ensure_ascii=False)))
@@ -4401,7 +4463,12 @@ class CtlHandler(http.server.BaseHTTPRequestHandler):
                                   allow_any=bool(body.get("allow_any")))
                 return self._reply(200, {"ok": True, **res})
             if u.path == "/test/inject":
-                d._dispatch_ws_event(body["event"])
+                # 默认旁路不去重（保持原有行为）；"dedupe": true 走真实 WS
+                # 路径（先收件去重再分发），给测试用的入口
+                if body.get("dedupe"):
+                    d._on_ws_event(body["event"])
+                else:
+                    d._dispatch_ws_event(body["event"])
                 return self._reply(200, {"ok": True, "injected": True})
             if u.path == "/wait-follow":
                 # 等到了就接上后续内容（2026-12-03）：agent 判「对方话没说完」
