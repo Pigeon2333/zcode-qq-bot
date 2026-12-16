@@ -6623,6 +6623,11 @@ class UiHandler(BaseHTTPRequestHandler):
         return obj
 
     def do_GET(self):
+        # 健康探测两条免令牌路由（WP-24）：最先接走（页面/图标路由与鉴权之前）；
+        # 令牌与 _authed 同一份（ui_token()）
+        hr = C.health_response("ui", self.path, self.headers, ui_token())
+        if hr is not None:
+            return self._reply(hr[0], hr[1])
         u = urllib.parse.urlsplit(self.path)
         q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
         if u.path == "/" or u.path == "/index.html":

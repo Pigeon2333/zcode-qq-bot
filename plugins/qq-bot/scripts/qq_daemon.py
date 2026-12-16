@@ -4188,6 +4188,13 @@ class CtlHandler(http.server.BaseHTTPRequestHandler):
             raise ValueError("请求体不是合法 JSON")
 
     def do_GET(self):
+        # 健康探测两条免令牌路由（WP-24）：在鉴权之前最先接走；令牌与
+        # _check_token 同一份（self.daemon.ctl_token）
+        import qq_common as _C
+        hr = _C.health_response("daemon", self.path, self.headers,
+                                self.daemon.ctl_token)
+        if hr is not None:
+            return self._reply(hr[0], hr[1])
         if not self._check_token():
             return self._reply(401, {"ok": False, "error": "token 校验失败"})
         u = urllib.parse.urlsplit(self.path)

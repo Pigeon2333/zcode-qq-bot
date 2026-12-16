@@ -621,3 +621,69 @@ def gen_auth_code():
     """生成 6 位数字动态授权码（设备操控用）。"""
     import secrets
     return str(secrets.randbelow(900000) + 100000)
+
+
+# ---------------------------------------------------------------------------
+# 服务健康探测（WP-24）：三个服务各自的 do_GET 最先接走的两条免令牌路由
+#
+# 为什么免令牌：看门狗 / 启动预检要在不持有令牌的情况下判断「这个端口上是不是
+# 我们自己的组件」，而这两条只回最少信息——/health/live 只有进程在不在、是哪个
+# 服务、进程号；不回任何配置、令牌、数据目录路径或账号信息。
+# 「是我们自己」由被探测方自证（/health/identity）：探测方出题（32 位小写十六
+# 进制 nonce，一次一换），被探测方用控制令牌对 "<kind>:<nonce>:<pid>:<数据目录>"
+# 算 HMAC-SHA256 回答。令牌始终不离开本进程，不发给端口上的未知程序；不知道
+# 令牌就伪造不出 proof，nonce 换一次旧应答即作废（防重放）。
+# 两道闸（local_request_only）：Host 必须是回环地址——防 DNS 重绑定（攻击域名
+# 解到 127.0.0.1 时浏览器发出的请求会带上它自己的 Host）；带 Origin 头的请求
+# 一律拒绝——浏览器页面发起的跨站探测到不了这里。其余路由的鉴权不受影响。
+# ---------------------------------------------------------------------------
+
+SERVICE_HEALTH_PATHS = ("/health/live", "/health/identity")
+
+
+def local_request_only(headers) -> bool:
+    """健康探测只许本机直连：Host 是回环地址（可带端口）且不带 Origin 头。"""
+    import re
+    host = str(headers.get("Host") or "").strip()
+    # 与 qq_bot_agent._ADMIN_HOST_RE 同款白名单；fullmatch 防后缀拼接
+    if not re.fullmatch(r"(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?", host):
+        return False
+    # 看的是「有没有这个头」而不是它的值：空值的 Origin 也算带（Headers 的成员判断不分大小写）
+    return "Origin" not in headers
+
+
+def service_proof(token, kind, nonce, pid) -> str:
+    """组件身份证明：HMAC-SHA256 的十六进制摘要。密钥＝令牌的 utf-8 字节；
+    被签名正文＝"<kind>:<nonce>:<pid>:<数据目录>"。令牌不进应答、不进日志。"""
+    import hmac
+    directory = os.path.normcase(os.path.realpath(DATA_DIR))
+    payload = "%s:%s:%s:%s" % (kind, nonce, pid, directory)
+    return hmac.new(token.encode("utf-8"), payload.encode("utf-8"),
+                    "sha256").hexdigest()
+
+
+def health_response(kind, path, headers, token):
+    """/health/live 与 /health/identity 的统一应答；返回 (状态码, 应答字典)。
+    path 不是这两条路由之一时返回 None（调用方照旧往下走自己的路由与鉴权）。
+    成功应答只含允许的键（live 三个、identity 四个），不含令牌、数据目录
+    路径或账号信息。"""
+    import re
+    import urllib.parse
+    u = urllib.parse.urlsplit(str(path or ""))
+    if u.path not in SERVICE_HEALTH_PATHS:
+        return None
+    if not local_request_only(headers):
+        return (403, {"ok": False, "error": "forbidden"})
+    pid = os.getpid()
+    if u.path == "/health/live":
+        return (200, {"ok": True, "service": kind, "pid": pid})
+    # 令牌与各服务鉴权同源同处理（去首尾空白）；为空时如实说不可用，不伪造 proof
+    tok = str(token or "").strip()
+    if not tok:
+        return (503, {"ok": False, "error": "token unavailable"})
+    q = urllib.parse.parse_qs(u.query)
+    nonce = str((q.get("nonce") or [""])[0])
+    if not re.fullmatch(r"[0-9a-f]{32}", nonce):
+        return (400, {"ok": False, "error": "bad nonce"})
+    return (200, {"ok": True, "service": kind, "pid": pid,
+                  "proof": service_proof(tok, kind, nonce, pid)})

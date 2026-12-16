@@ -11972,6 +11972,12 @@ class AdminHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        # 健康探测两条免令牌路由（WP-24）：在解析查询串与鉴权之前最先接走；
+        # 令牌与 _authed 同一份（_ADMIN_TOKEN）
+        hr = C.health_response("agent", self.path, self.headers,
+                               _ADMIN_TOKEN.get("t"))
+        if hr is not None:
+            return self._reply(hr[0], hr[1])
         u = urllib.parse.urlsplit(self.path)
         if not self._authed():
             return self._reply(401, {"ok": False, "error": "unauthorized"})
