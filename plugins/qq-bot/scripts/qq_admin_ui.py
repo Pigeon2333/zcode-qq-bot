@@ -9641,10 +9641,16 @@ class UiHandler(BaseHTTPRequestHandler):
                 if _boot_state["running"]:
                     return self._reply(200, {"ok": True, "started": False,
                                              "note": "启动任务已在进行中，见状态页启动日志"})
-            # 防重复启动：NapCat/daemon/agent 全部在线时不再执行任何启动动作
+            # 防重复启动：NapCat/daemon/agent 全部在线时不再执行任何启动动作。
+            # daemon / agent 用组件身份证明（WP-25）判「是本实例的组件」，不再把
+            # 「端口能连」当成「已在运行」；协议端是 NapCat/LLOneBot 的 WS 服务，
+            # 仍按端口通不通判。
             cfg = C.load_app_config()
-            if (S.port_open(cfg["napcat_ws_port"]) and S.port_open(cfg["daemon_port"])
-                    and S.port_open(cfg["agent_admin_port"])):
+            if (S.port_open(S.protocol_ws_port(cfg))
+                    and S.identify_component("daemon",
+                                             cfg["daemon_port"])[0] == "ours"
+                    and S.identify_component(
+                        "agent", cfg["agent_admin_port"])[0] == "ours"):
                 return self._reply(200, {"ok": True, "started": False,
                                          "note": "机器人已在运行，无需重复启动"})
             with _boot_lock:

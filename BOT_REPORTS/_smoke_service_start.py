@@ -186,7 +186,8 @@ def capture_stdout():
 
 
 class SpawnRecorder:
-    """_spawn 打桩：记录 script 并立刻把组件端口开起来（wait_port 立即通）。
+    """_spawn 打桩：记录 script 并立刻把组件端口开起来（WP-25 前：wait_port
+    立即通；WP-25 后：identify_component 立即认出自己人，见 fake_ident）。
     传 seq 时把「spawn:<script>」追加进共享序列（与 start_llonebot 等桩的
     记录合起来验证调用顺序）。"""
 
@@ -204,10 +205,10 @@ class SpawnRecorder:
             t = threading.Thread(target=self._open, args=(script,), daemon=True)
             t.start()
         else:
-            # 先把端口开好再返回：wait_port 首查即中（不给耗时断言
-            # 留 1.5 秒步进轮询的地板）
+            # 先把端口开好再返回：ensure_* 的等待循环首查即中（不给耗时断言
+            # 留 0.3 秒步进轮询的地板）
             self._open(script)
-        return None
+        return _SpawnedProc()
 
     def _open(self, script):
         if self._delay:
@@ -216,6 +217,32 @@ class SpawnRecorder:
             open_listener(self._port_of[script])
         except OSError:
             pass
+
+
+class _SpawnedProc:
+    """_spawn 桩的返回值：WP-25 的 _ensure_component 会对返回值查 poll()——
+    桩里的组件一直在跑，poll 恒 None（「已起来」由端口＋身份识别表达）。"""
+
+    pid = 424242
+
+    def poll(self):
+        return None
+
+
+def fake_ident_factory(pc):
+    """WP-25 桩：把 identify_component 打成「端口通的就是本数据目录的组件」。
+    与旧桩「wait_port 立即通」表达同一个场景（桩拉起的组件成功起来并在服务），
+    只是「已在运行」的判定从端口可连换成了身份识别；拉起前端口没人听时照旧
+    返回 (None, None)，让 ensure 走到真正的拉起分支。只引用调用时的
+    S.port_open（B3 场景里它是打了桩的），不引 PowerShell 查询。"""
+    def fake_ident(kind, port, timeout=0.8):
+        try:
+            if S.port_open(port):
+                return ("ours", 424242)
+        except Exception:
+            pass
+        return (None, None)
+    pc.set(S, "identify_component", fake_ident)
 
 
 def wait_thread(t, sec):
@@ -265,6 +292,7 @@ try:
     ports = {"qq_daemon.py": dp, "qq_bot_agent.py": ap}
     spawn = SpawnRecorder(ports)
     pc.set(S, "_spawn", spawn)
+    fake_ident_factory(pc)
     old, buf = capture_stdout()
     t = threading.Thread(target=S.power_on, args=(cfg,), daemon=True)
     t0 = time.perf_counter()
@@ -327,6 +355,7 @@ try:
     ports = {"qq_daemon.py": dp, "qq_bot_agent.py": ap}
     spawn = SpawnRecorder(ports)
     pc.set(S, "_spawn", spawn)
+    fake_ident_factory(pc)
     notes = S.power_on(cfg)
     by = {n["component"]: n for n in notes}
     chk("B3a 协议端没在跑时预检照旧做（兼容预检恰好一次）",
@@ -379,6 +408,7 @@ try:
     ports = {"qq_daemon.py": dp, "qq_bot_agent.py": ap}
     spawn = SpawnRecorder(ports)
     pc.set(S, "_spawn", spawn)
+    fake_ident_factory(pc)
     old, buf = capture_stdout()
     t = threading.Thread(target=S.power_on, args=(cfg,), daemon=True)
     t.start()
@@ -419,6 +449,7 @@ try:
     ports = {"qq_daemon.py": dp, "qq_bot_agent.py": ap}
     spawn = SpawnRecorder(ports)
     pc.set(S, "_spawn", spawn)
+    fake_ident_factory(pc)
     res = {}
     t = threading.Thread(
         target=lambda: res.setdefault("notes", S.power_on(cfg)), daemon=True)
@@ -483,6 +514,7 @@ try:
         return (True, "stubbed")
     pc.set(S, "start_llonebot", fake_start_llonebot)
     pc.set(S, "_spawn", spawn)
+    fake_ident_factory(pc)
     notes = S.power_on(cfg)
     by = {n["component"]: n for n in notes}
     chk("B8 llonebot 已安装：先拉 daemon/agent 再启动框架（顺序正确）",
@@ -515,6 +547,7 @@ try:
     ports = {"qq_daemon.py": dp, "qq_bot_agent.py": ap}
     spawn = SpawnRecorder(ports, seq=seq)
     pc.set(S, "_spawn", spawn)
+    fake_ident_factory(pc)
     notes = S.power_on(cfg)
     by = {n["component"]: n for n in notes}
     has_warn = any(n.get("component") == "napcat" and n.get("ok") is None
@@ -540,6 +573,7 @@ try:
     ports = {"qq_daemon.py": dp, "qq_bot_agent.py": ap}
     spawn = SpawnRecorder(ports, delay=1.5)   # 拉起慢（1.5 秒后才开端口）
     pc.set(S, "_spawn", spawn)
+    fake_ident_factory(pc)
     msgs = []
 
     def _starter():
@@ -572,6 +606,7 @@ try:
         ports = {"qq_daemon.py": dp, "qq_bot_agent.py": ap}
         spawn = SpawnRecorder(ports)
         pc.set(S, "_spawn", spawn)
+        fake_ident_factory(pc)
         holder = S._component_lock("daemon", wait_sec=30)
         msgs = {}
         try:

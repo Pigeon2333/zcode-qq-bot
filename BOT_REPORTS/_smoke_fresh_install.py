@@ -204,9 +204,47 @@ for _n in ("token", "ws_token", "ui_token"):
         _p.unlink()
 _spawn_calls = []
 _orig_spawn, _orig_wait, _orig_open = S._spawn, S.wait_port, S.port_open
-S._spawn = lambda script, args, log_name: _spawn_calls.append((script, list(args)))
+_orig_ident = getattr(S, "identify_component", None)
+
+
+class _FakeUpProc:
+    """_spawn 桩的返回值：WP-25 的 _ensure_component 会对返回值查 poll()——
+    桩里的「daemon」一直在跑，poll 恒 None。"""
+
+    pid = 424242
+
+    def poll(self):
+        return None
+
+
+_up = {"serving": False}
+
+
+def _spawn_rec(script, args, log_name):
+    _spawn_calls.append((script, list(args)))
+    _up["serving"] = True            # 拉起后桩里的「daemon」把端口服务起来
+    return _FakeUpProc()
+
+
+def _port_open_rec(port):
+    # 拉起前端口没人听（F7 场景：空数据目录＋空闲端口）；拉起后端口「通了」。
+    # 与旧桩 port_open=False + wait_port=True 表达同一个场景（daemon 成功起来），
+    # 只是「通」的时间点从 wait_port 挪到了 _spawn 之后（WP-25 的流程）。
+    return bool(_up["serving"]) and int(port) == int(_cfg["daemon_port"])
+
+
+def _ident_rec(kind, port, timeout=0.8):
+    # 拉起后端口上的组件自证是「本数据目录的」——旧实现等价于 wait_port=True
+    if _up["serving"] and kind == "daemon" and int(port) == int(_cfg["daemon_port"]):
+        return ("ours", 424242)
+    return (None, None)
+
+
+S._spawn = _spawn_rec
 S.wait_port = lambda port, timeout_sec, step=1.5: True
-S.port_open = lambda port: False
+S.port_open = _port_open_rec
+if _orig_ident is not None:
+    S.identify_component = _ident_rec
 try:
     _msg = S.ensure_daemon(dict(_cfg))
     _tok = S.read_token_file("token") if hasattr(S, "read_token_file") else ""
@@ -230,6 +268,7 @@ try:
         _orig_ens = S.ensure_ctl_token
         S.ensure_ctl_token = lambda path=None: ""
         _spawn_calls.clear()
+        _up["serving"] = False    # F8 是新的拉起尝试：端口重新回到没人听的状态
         _msg2 = S.ensure_daemon(dict(_cfg))
         chk("F8 令牌生成失败 → 报未启动、不拉 daemon、不再提「控制台初始化」",
             ("未启动" in _msg2) and ("控制台初始化" not in _msg2)
@@ -237,6 +276,8 @@ try:
         S.ensure_ctl_token = _orig_ens
 finally:
     S._spawn, S.wait_port, S.port_open = _orig_spawn, _orig_wait, _orig_open
+    if _orig_ident is not None:
+        S.identify_component = _orig_ident
 
 # ---- F10: 静态钉住 ----
 _src = inspect.getsource(S.ensure_daemon)

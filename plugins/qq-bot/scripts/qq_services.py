@@ -30,6 +30,9 @@ import urllib.parse
 import winreg
 import ctypes
 import glob
+import errno
+import hmac
+import secrets
 
 import qq_common as C
 import qq_proctree
@@ -295,6 +298,8 @@ def _napcat_log_handle():
 
 def _spawn(script, args, log_name):
     """以参数列表启动组件脚本，stdout/stderr 追加重定向到数据目录日志。
+    返回 Popen 对象（WP-25：调用方据此等新进程自证身份、探活退出状态；
+    现有调用方不使用返回值，行为不变）。
     frozen（exe 发布版）：组件由主 exe 分身承载（qq_app --service <名>）。
     日志超过 20MB 时先轮转到 .old（组件重启时生效）。"""
     log_path = pathlib.Path(C.logs_dir()) / log_name
@@ -317,15 +322,14 @@ def _spawn(script, args, log_name):
             base = os.path.basename(script).replace("qq_", "").replace(".py", "")
             service = {"daemon": "daemon", "bot_agent": "agent",
                        "admin_ui": "ui"}.get(base, base)
-            subprocess.Popen(
+            return subprocess.Popen(
                 [exe, "--service", service] + args,
                 cwd=C.SCRIPTS_DIR, stdout=logf, stderr=subprocess.STDOUT,
                 creationflags=CREATE_NO_WINDOW)
-        else:
-            subprocess.Popen(
-                [PY_EXE, script] + args,
-                cwd=C.SCRIPTS_DIR, stdout=logf, stderr=subprocess.STDOUT,
-                creationflags=CREATE_NO_WINDOW)
+        return subprocess.Popen(
+            [PY_EXE, script] + args,
+            cwd=C.SCRIPTS_DIR, stdout=logf, stderr=subprocess.STDOUT,
+            creationflags=CREATE_NO_WINDOW)
     finally:
         # Popen 已继承句柄；父进程立即关闭自己的引用
         logf.close()
@@ -363,6 +367,26 @@ _PROC_MARKERS = {
     "daemon": ("qq_daemon.py", "--service daemon"),
     "agent": ("qq_bot_agent.py", "--service agent"),
 }
+
+
+def _cmdline_is_ours(cmd, kind):
+    """命令行指纹：cmd 是不是本程序 kind 组件的进程命令行（转小写后比对）。
+    两种指纹任一命中即真：
+      脚本模式：qq_<名字>.py 作为路径的最后一段出现（前面是开头、路径分隔符
+        或空白；后面是结尾、空白或引号）；
+      打包模式：--service 后面（空白分隔、可带引号）正好是本组件的服务名，
+        后面是结尾或空白。
+    这是收紧（WP-25）：从前用子串包含判断，--service daemon2 这种也会命中。"""
+    s = str(cmd or "").lower()
+    script, service_marker = _PROC_MARKERS.get(kind, (None, None))
+    if not script:
+        return False
+    if re.search(r"(?:^|[\s\\/])%s(?=$|[\s\"])" % re.escape(script), s):
+        return True
+    service = service_marker.split()[-1]
+    if re.search(r"--service\s+\"?%s(?=$|[\s\"])" % re.escape(service), s):
+        return True
+    return False
 
 
 def _ps_lines(script, timeout=15):
@@ -407,6 +431,96 @@ def pids_on_port(port):
     return pids
 
 
+def _tcp_listener_layout(d, n, cal_port):
+    """在解成 DWORD 的监听表 d 里找到本进程临时监听的那一行，返回
+    (行长, 端口列, 进程号列, 端口要不要换字节序)，认不出来返回 None。
+    表头 1 个 DWORD 是行数、行紧接在后面；认定标准是状态列每一行都是 2（LISTEN）。
+    同一张表能读出不止一种说得通的布局时不猜（一律回 None，让调用方退回慢查询）。"""
+    me = os.getpid()
+    total = len(d)
+    found = []
+    for i in range(1, total):
+        if socket.ntohs(d[i] & 0xFFFF) == cal_port:
+            swap = True
+        elif d[i] & 0xFFFF == cal_port:
+            swap = False
+        else:
+            continue
+        for k in (i - 1, i - 2):
+            if k < 1 or d[k] != 2:
+                continue
+            for j in range(k + 1, min(k + 9, total)):
+                if d[j] != me:
+                    continue
+                for stride in range(j - k + 1, 17):
+                    if k % stride == 1 and 1 + stride * n <= total \
+                            and all(d[1 + stride * t] == 2 for t in range(n)):
+                        lay = (stride, i - k, j - k, swap)
+                        if lay not in found:
+                            found.append(lay)
+    return found[0] if len(found) == 1 else None
+
+
+def _listener_pids(port):
+    """监听 port 的进程号（只算 IPv4 监听），一次系统调用，毫秒级。
+    pids_on_port 要拉 PowerShell（本机实测 3 秒多），identify_component 的常用
+    路径（组件已在运行时点「启动」/「停止」）等不起。取不到、或这张表的结构
+    认不出来时返回 None，调用方退回 pids_on_port。"""
+    cal = None
+    try:
+        from ctypes import wintypes
+        fn = ctypes.WinDLL("iphlpapi", use_last_error=True).GetExtendedTcpTable
+        fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD),
+                       wintypes.BOOL, wintypes.ULONG, ctypes.c_int, wintypes.ULONG]
+        fn.restype = wintypes.DWORD
+        # 这张表的行结构各版本 Windows 不一样（文档写 16 字节一行，本机实测
+        # 24 字节），不照文档写死：本进程先开一个临时监听，表里那一行告诉我们
+        # 行长、端口列、进程号列各在哪
+        cal = socket.socket()
+        cal.bind(("127.0.0.1", 0))
+        cal.listen(1)
+        cal_port = cal.getsockname()[1]
+        for _ in range(2):      # 两次调用之间表变大了会报缓冲区不够，重来一次
+            size = wintypes.DWORD(0)
+            fn(None, ctypes.byref(size), False, 2, 3, 0)
+            if not size.value:
+                return None
+            buf = ctypes.create_string_buffer(size.value + 64)
+            if fn(buf, ctypes.byref(size), False, 2, 3, 0) == 0:
+                break
+        else:
+            return None
+        cal.close()
+        cal = None
+        total = len(buf) // 4
+        n = ctypes.cast(buf, ctypes.POINTER(wintypes.DWORD))[0]
+        if n <= 0 or 1 + n > total:
+            return None
+        d = (ctypes.c_uint32 * total).from_buffer_copy(buf.raw[: total * 4])
+        lay = _tcp_listener_layout(d, n, cal_port)
+        if not lay:
+            return None
+        stride, pidx, qidx, swap = lay
+        want = int(port)
+        out = []
+        for t in range(n):
+            base = 1 + stride * t
+            v = d[base + pidx]
+            p = socket.ntohs(v & 0xFFFF) if swap else (v & 0xFFFF)
+            pid = int(d[base + qidx])
+            if p == want and pid > 0 and pid not in out:
+                out.append(pid)
+        return out
+    except Exception:
+        return None
+    finally:
+        if cal is not None:
+            try:
+                cal.close()
+            except OSError:
+                pass
+
+
 def _proc_cmdlines(pids):
     """PID → 命令行；用于确认「这个端口上的进程确实是我们自己的组件」。"""
     if not pids:
@@ -435,17 +549,154 @@ def _kill_pid(pid, tree=False):
         return False
 
 
+# ---------------- 组件身份识别与启动前端口预检（WP-25） ----------------
+#
+# ensure_* 从前只看「端口能不能连」：端口被别的程序占着也说「已在运行」，机器人
+# 其实没在跑；新进程因端口被占退出（SERVICE_PORT_BUSY，退出码 3）时，占着端口的
+# 别的程序让 wait_port 立刻返回真，于是报「已启动」。这里把「已在运行」的判定换成
+# 组件身份证明（WP-24 的 /health/identity）＋命令行指纹，并在拉起前预检端口配重
+# 与可绑定性。与参考实现（Web_QQbot/scripts/qq_services.py）两处刻意不同：
+#   1. identify_component 的任何一步都不带令牌头——控制令牌不发给端口上尚未确认
+#      身份的程序；旧版本组件（没有身份接口）由第 2 步的命令行指纹认出来。
+#   2. 身份证明对上之后还要核对应答里的 pid 确实在监听这个端口的进程里——防本机
+#      恶意程序占住预期端口当中继（把探测请求原样转发给别的端口上的真组件、再把
+#      应答转回来；那样 proof 对得上，但应答里的 pid 不是占着这个端口的进程）。
+
+_PORT_KEYS = {"ui": "ui_port", "daemon": "daemon_port",
+              "agent": "agent_admin_port"}
+_KIND_SCRIPTS = {"ui": "qq_admin_ui.py", "daemon": "qq_daemon.py",
+                 "agent": "qq_bot_agent.py"}
+# 现有文案逐字节不变：ui 的历史文案是「管理台已在运行」（无空格），daemon /
+# agent 是「daemon 已在运行」（有空格）——按 kind 存完整的既有成功 / 失败文案
+_MSG_RUNNING = {"ui": "管理台已在运行", "daemon": "daemon 已在运行",
+                "agent": "agent 已在运行"}
+_MSG_STARTED = {"ui": "管理台已启动", "daemon": "daemon 已启动",
+                "agent": "agent 已启动"}
+_MSG_FAILED = {"ui": "管理台启动失败", "daemon": "daemon 启动失败",
+               "agent": "agent 启动失败"}
+# 新情形的文案（另一个实例、端口被占用、配重、绑不上）：空格风格跟着上面的走
+_MSG_NOT_STARTED = {"ui": "管理台未启动", "daemon": "daemon 未启动",
+                    "agent": "agent 未启动"}
+# 端口在设置里的叫法（管理台「设置」页「端口」一行的 label：管理台 / daemon /
+# agent / NapCat WS；LLOneBot 的 WS 端口在「框架管理」页，用框架名指代）
+_PORT_UI_NAMES = {"ui": "管理台", "daemon": "daemon", "agent": "agent"}
+
+
+def identify_component(kind, port, timeout=0.8):
+    """识别端口上是谁。返回 (状态, pid)：
+      "ours"  —— 本数据目录的组件；
+      "other" —— 本程序另一个数据目录的实例；
+      None    —— 证明不了（端口没人听 / 应答不完整 / 不是自己人的程序）。
+    按顺序做，得出结论就返回；任何一步抛异常都按「这一步没有结论」处理，
+    不让异常外抛。任何一步都不带令牌头。"""
+    # 第 1 步（身份证明）：/health/identity 是免令牌路由，被探测方自证——
+    # nonce 一次一换，proof 对得上说明对方持有本数据目录的控制令牌
+    try:
+        token = read_token_file("ui_token" if kind == "ui" else "token")
+        if token:
+            nonce = secrets.token_hex(16)
+            conn = http.client.HTTPConnection("127.0.0.1", int(port),
+                                              timeout=timeout)
+            try:
+                conn.request("GET", "/health/identity?nonce=" + nonce)
+                resp = conn.getresponse()
+                if resp.status == 200:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    if isinstance(data, dict):
+                        pid = data.get("pid")
+                        proof = data.get("proof")
+                        if (data.get("service") == kind and type(pid) is int
+                                and pid > 0 and isinstance(proof, str)):
+                            expected = C.service_proof(token, kind, nonce, pid)
+                            if hmac.compare_digest(proof, expected):
+                                # 防中继：proof 对得上还要核对「应答里的 pid 就是
+                                # 监听这个端口的进程」；不在就不算有结论，继续往下
+                                listeners = _listener_pids(port)
+                                if listeners is None:
+                                    listeners = pids_on_port(port)
+                                if pid in listeners:
+                                    return ("ours", pid)
+                            else:
+                                return ("other", pid)
+            finally:
+                conn.close()
+    except Exception:
+        pass
+    # 第 2 步（命令行指纹；只在端口能连上时做）：同时覆盖两种情况——还没升级到
+    # 带身份接口的旧版本组件；本机挂了但还占着端口的自己人。
+    try:
+        if port_open(port):
+            pids = _listener_pids(port)
+            if not pids:
+                # 没取到，或这个端口上只有 IPv6 监听：退回会查两种地址的慢查询
+                pids = pids_on_port(port)
+            cmds = _proc_cmdlines(pids)
+            for pid in pids:
+                cmd = str(cmds.get(pid) or "")
+                if cmd and _cmdline_is_ours(cmd, kind):
+                    return ("ours", pid)
+    except Exception:
+        pass
+    return (None, None)
+
+
+def startup_port_error(cfg, kind):
+    """启动前端口预检：返回错误文案，空串表示没问题。
+    - 端口配重：本组件端口与另外两个组件的端口、或与协议端端口相同；
+    - 试绑：往 127.0.0.1 的这个端口 bind 一次（不监听，用完立刻关）。失败按
+      错误码分两种：被系统保留 / 没有权限（Windows 的 10013 一类）与被占用。"""
+    try:
+        port = int(cfg[_PORT_KEYS[kind]])
+    except (KeyError, TypeError, ValueError):
+        return ""
+    dup = []
+    for other, okey in _PORT_KEYS.items():
+        if other == kind:
+            continue
+        try:
+            if int(cfg[okey]) == port:
+                dup.append(_PORT_UI_NAMES[other])
+        except (KeyError, TypeError, ValueError):
+            pass
+    try:
+        if int(protocol_ws_port(cfg)) == port:
+            dup.append("NapCat WS" if protocol_backend(cfg) == "napcat"
+                       else "LLOneBot")
+    except (TypeError, ValueError):
+        pass
+    if dup:
+        return "端口 %d 与%s的端口重复，请在设置里改开" % (port, "、".join(dup))
+    s = socket.socket()
+    try:
+        s.bind(("127.0.0.1", port))
+    except OSError as e:
+        code = getattr(e, "winerror", None) or getattr(e, "errno", None)
+        if code in (errno.EACCES, 10013):
+            return "端口 %d 被系统保留，绑定不了，请在设置里换一个端口" % port
+        return "端口 %d 已被占用" % port
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+    return ""
+
+
 def _force_stop_port(port, kind, timeout=6):
-    """端口仍被占用时的兜底：仅强杀命令行指纹匹配的本程序组件。"""
+    """端口仍被占用时的兜底：仅强杀命令行指纹匹配的本程序组件。
+    端口上是本程序另一个数据目录的实例（identify 判为 other）时宁可停不掉、
+    不杀——指纹只认得出「是不是本程序的组件」，认不出是哪个数据目录的。"""
+    state, _pid = identify_component(kind, port)
+    if state == "other":
+        return False
     pids = pids_on_port(port)
     if not pids:
         return False
     cmds = _proc_cmdlines(pids)
-    markers = tuple(m.lower() for m in _PROC_MARKERS.get(kind, ()))
     killed = []
     for pid in pids:
-        cmd = str(cmds.get(pid) or "").lower()
-        if cmd and any(m in cmd for m in markers):
+        cmd = str(cmds.get(pid) or "")
+        if cmd and _cmdline_is_ours(cmd, kind):
             # 管理台是 daemon/agent 的父进程：只杀它自己，不能带 /T，
             # 否则「退出应用、机器人保持运行」会把机器人一起带走。
             if _kill_pid(pid, tree=(kind != "ui")):
@@ -465,6 +716,9 @@ def stop_ui(cfg=None, timeout=8):
     port = int(cfg.get("ui_port") or 39765)
     if not port_open(port):
         return "管理台未在运行"
+    state, _pid = identify_component("ui", port)
+    if state == "other":
+        return "管理台停止失败（端口 %d 上是本程序的另一个实例，不去动它）" % port
     token = read_token_file("ui_token")
     try:
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
@@ -561,32 +815,73 @@ def _component_lock(name, wait_sec=45):
     return _ComponentMutex(name, wait_sec)
 
 
-def ensure_ui(cfg, parent_pid=None):
-    port = cfg["ui_port"]
-    with _component_lock("ui") as got:
+def _ensure_component(kind, cfg, make_args, log_name, timeout):
+    """三个 ensure_* 的公共流程（WP-25）：身份识别 → 端口预检 → 拉起 → 等自证。
+    make_args 只在真正要拉起时才调用（保持「已在运行时不生成令牌」的行为）；
+    返回参数列表就去拉起，返回字符串表示拉起前的准备失败（如控制令牌没写成），
+    把它作为文案直接返回、不拉起。成功 / 失败 / 已在运行的现有文案逐字节不变；
+    新文案只出现在新的情形里（另一个实例、端口被占用、配重、绑不上）。
+    超时后新进程还活着时不去结束它（保持现状）。"""
+    port = int(cfg[_PORT_KEYS[kind]])
+    not_started = "%s：" % _MSG_NOT_STARTED[kind]
+    with _component_lock(kind) as got:
+        state, _pid = identify_component(kind, port)
+        if state == "ours":
+            return _MSG_RUNNING[kind]
         if not got:
+            # 等锁超时：保持现状——端口通就回「已在运行」，否则记日志后继续
             if port_open(port):
-                return "管理台已在运行"
-            _svc_log("COMPONENT_LOCK_TIMEOUT name=ui action=proceed")
+                return _MSG_RUNNING[kind]
+            _svc_log("COMPONENT_LOCK_TIMEOUT name=%s action=proceed" % kind)
+        elif state == "other":
+            return (not_started + "端口 %d 上是本程序的另一个实例（别的数据目录）。"
+                    "两个实例不能共用端口，请在设置里改开" % port)
         elif port_open(port):
-            return "管理台已在运行"
-        args = ["--port", str(port)]
+            return (not_started + "端口 %d 已被其它程序占用。请在设置里换一个端口，"
+                    "或关掉占用它的程序" % port)
+        err = startup_port_error(cfg, kind)
+        if err:
+            return not_started + err
+        args = make_args()
+        if isinstance(args, str):
+            return args
+        try:
+            proc = _spawn(_KIND_SCRIPTS[kind], args, log_name)
+        except OSError as e:
+            return "%s：%r" % (_MSG_FAILED[kind], e)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            # 端口没通时只做 port_open，不发 HTTP；通了还要等它自证是「自己人」
+            if port_open(port):
+                st, _npid = identify_component(kind, port)
+                if st == "ours":
+                    return _MSG_STARTED[kind]
+            if proc is not None and proc.poll() is not None:
+                break
+            time.sleep(0.3)
+        st, _npid = identify_component(kind, port)
+        if st == "ours":
+            return _MSG_RUNNING[kind]
+        err = startup_port_error(cfg, kind)
+        if err:
+            return not_started + err
+        return "%s（看 logs/%s）" % (_MSG_FAILED[kind], log_name)
+
+
+def ensure_ui(cfg, parent_pid=None):
+    def make_args():
+        args = ["--port", str(cfg["ui_port"])]
         if parent_pid:
             # 父进程（桌面窗口）异常消失时，控制台自愈退出，避免变成无主残留进程。
             args += ["--parent-pid", str(int(parent_pid))]
-        _spawn("qq_admin_ui.py", args, "ui.log")
-        return "管理台已启动" if wait_port(port, 12) else "管理台启动失败（看 logs/ui.log）"
+        return args
+    return _ensure_component("ui", cfg, make_args, "ui.log", 12)
 
 
 def ensure_daemon(cfg):
     port = cfg["daemon_port"]
-    with _component_lock("daemon") as got:
-        if not got:
-            if port_open(port):
-                return "daemon 已在运行"
-            _svc_log("COMPONENT_LOCK_TIMEOUT name=daemon action=proceed")
-        elif port_open(port):
-            return "daemon 已在运行"
+
+    def make_args():
         ws_token = ensure_ws_token()
         ctl_token = ensure_ctl_token()
         if not ctl_token:
@@ -594,12 +889,12 @@ def ensure_daemon(cfg):
         # 协议框架分发：daemon 是标准 OneBot 11 WS 客户端——只换连接地址，
         # 框架本身（NapCat/LLOneBot/…）对 daemon 完全透明
         ws_port = protocol_ws_port(cfg)
-        _spawn("qq_daemon.py", [
-            "--ws-url", "ws://127.0.0.1:%d" % ws_port,
-            "--ws-token", ws_token,
-            "--port", str(port),
-            "--ctl-token", ctl_token], "daemon.log")
-        return "daemon 已启动" if wait_port(port, 20) else "daemon 启动失败（看 logs/daemon.log）"
+        return ["--ws-url", "ws://127.0.0.1:%d" % ws_port,
+                "--ws-token", ws_token,
+                "--port", str(port),
+                "--ctl-token", ctl_token]
+
+    return _ensure_component("daemon", cfg, make_args, "daemon.log", 20)
 
 
 # ======================= 协议框架注册表（多后端架构） =======================
@@ -942,23 +1237,20 @@ def stop_llonebot(cfg=None):
 
 def ensure_agent(cfg):
     port = cfg["agent_admin_port"]
-    with _component_lock("agent") as got:
-        if not got:
-            if port_open(port):
-                return "agent 已在运行"
-            _svc_log("COMPONENT_LOCK_TIMEOUT name=agent action=proceed")
-        elif port_open(port):
-            return "agent 已在运行"
-        _spawn("qq_bot_agent.py", [
-            "--port", str(cfg["daemon_port"]),
-            "--admin-port", str(port)], "agent.log")
-        return "agent 已启动" if wait_port(port, 20) else "agent 启动失败（看 logs/agent.log）"
+
+    def make_args():
+        return ["--port", str(cfg["daemon_port"]), "--admin-port", str(port)]
+
+    return _ensure_component("agent", cfg, make_args, "agent.log", 20)
 
 
 def stop_agent(cfg):
     port = cfg["agent_admin_port"]
     if not port_open(port):
         return "agent 未在运行"
+    state, _pid = identify_component("agent", port)
+    if state == "other":
+        return "agent 停止失败（端口 %d 上是本程序的另一个实例，不去动它）" % port
     try:
         # agent 管理接口自本版起要求控制令牌；不带会被 401 拒绝
         http_json(port, "POST", "/admin/shutdown", {},
@@ -978,6 +1270,9 @@ def stop_daemon(cfg):
     port = cfg["daemon_port"]
     if not port_open(port):
         return "daemon 未在运行"
+    state, _pid = identify_component("daemon", port)
+    if state == "other":
+        return "daemon 停止失败（端口 %d 上是本程序的另一个实例，不去动它）" % port
     token = read_token_file("token")
     try:
         conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=6)
