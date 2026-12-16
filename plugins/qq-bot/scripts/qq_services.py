@@ -658,12 +658,15 @@ def startup_port_error(cfg, kind):
                 dup.append(_PORT_UI_NAMES[other])
         except (KeyError, TypeError, ValueError):
             pass
-    try:
-        if int(protocol_ws_port(cfg)) == port:
-            dup.append("NapCat WS" if protocol_backend(cfg) == "napcat"
-                       else "LLOneBot")
-    except (TypeError, ValueError):
-        pass
+    # external_ws 的协议端在别的机器上，没有本机端口可查（onebot_ws_url 里的
+    # 端口是对方的、不占本机）——这段比较与叫法整段跳过；另两个框架一个字不改。
+    if protocol_backend(cfg) != "external_ws":
+        try:
+            if int(protocol_ws_port(cfg)) == port:
+                dup.append("NapCat WS" if protocol_backend(cfg) == "napcat"
+                           else "LLOneBot")
+        except (TypeError, ValueError):
+            pass
     if dup:
         return "端口 %d 与%s的端口重复，请在设置里改开" % (port, "、".join(dup))
     s = socket.socket()
@@ -882,17 +885,28 @@ def ensure_daemon(cfg):
     port = cfg["daemon_port"]
 
     def make_args():
-        ws_token = ensure_ws_token()
+        if protocol_backend(cfg) == "external_ws":
+            # 外部协议端的访问令牌由用户自己填进 ws_token 文件（单一令牌源
+            # 不变）：只读现值，空串也照传——绝不调 ensure_ws_token 生成随机
+            # 令牌，生成的令牌外部协议端必然不认，daemon 从此永远 401。
+            ws_token = read_token_file("ws_token")
+            ws_url = protocol_ws_url(cfg)
+            if not ws_url:
+                return "daemon 未启动：请先到「框架管理」页填写外部协议端的地址"
+        else:
+            ws_token = ensure_ws_token()
+            # 协议框架分发：daemon 是标准 OneBot 11 WS 客户端——只换连接地址，
+            # 框架本身（NapCat/LLOneBot/…）对 daemon 完全透明
+            ws_url = "ws://127.0.0.1:%d" % protocol_ws_port(cfg)
         ctl_token = ensure_ctl_token()
         if not ctl_token:
             return "daemon 未启动：控制 token 没写成（看数据目录是否可写）"
-        # 协议框架分发：daemon 是标准 OneBot 11 WS 客户端——只换连接地址，
-        # 框架本身（NapCat/LLOneBot/…）对 daemon 完全透明
-        ws_port = protocol_ws_port(cfg)
-        return ["--ws-url", "ws://127.0.0.1:%d" % ws_port,
+        return ["--ws-url", ws_url,
                 "--ws-token", ws_token,
                 "--port", str(port),
-                "--ctl-token", ctl_token]
+                "--ctl-token", ctl_token,
+                # 富媒体方式由启动方按框架算好传入（daemon 不自己读后端设置）
+                "--media-mode", protocol_media_mode(cfg)]
 
     return _ensure_component("daemon", cfg, make_args, "daemon.log", 20)
 
@@ -934,6 +948,21 @@ PROTOCOL_BACKENDS = {
                          "image_fetch": False, "group_admin": True},
         "need_qq": False,
     },
+    "external_ws": {
+        "title": "外部 OneBot（通用）",
+        "status": "连接任意的 OneBot v11 正向 WebSocket 服务",
+        "maintained": True,
+        "mechanism": "只连地址，不安装、不启动、不停止任何东西",
+        "pros": ["协议端跑在别的机器或容器里，本机不装 QQ、不装协议框架也能用",
+                 "QQ 升级、协议端更新互不影响——本机零安装、零残留",
+                 "换协议端只改一个地址，机器人组件完全不用动"],
+        "cons": ["地址、访问令牌、富媒体方式都要自己配置，出问题先查这三样",
+                 "群公告/表情回应/识图取图等能力取决于协议端的实现（以运行时实测为准）",
+                 "协议端与本机不在一起时，图片/语音要用 base64 方式发送（本机路径对方读不到）"],
+        "capabilities": {"notice": True, "emoji_like": True,
+                         "image_fetch": True, "group_admin": True},
+        "need_qq": False,
+    },
 }
 
 
@@ -950,10 +979,115 @@ def protocol_ws_port(cfg):
     return int(cfg.get("napcat_ws_port") or 3001)
 
 
+def protocol_ws_url(cfg):
+    """当前框架的 OneBot 正向 WS 地址（daemon 连这个）。
+    external_ws：返回 onebot_ws_url 去掉首尾空白；空串＝还没配（ensure_daemon
+    据此拒绝拉起）。其它框架：本机地址，与 ensure_daemon 原来拼的逐字节相同。"""
+    if protocol_backend(cfg) == "external_ws":
+        return str((cfg or {}).get("onebot_ws_url") or "").strip()
+    return "ws://127.0.0.1:%d" % protocol_ws_port(cfg)
+
+
+def protocol_media_mode(cfg):
+    """当前框架发图片/语音的方式："file"（给本机路径，协议端自己读）或
+    "base64"（内容编码进消息，跨机器可用）。设置显式给了 base64 / file 就照用；
+    auto（或未知值）按框架兜底：external_ws → base64（协议端多半不在本机，
+    读不到本机路径），其它 → file（与从前的行为一致）。"""
+    mm = str((cfg or {}).get("onebot_media_mode") or "auto").strip().lower()
+    if mm in ("base64", "file"):
+        return mm
+    return "base64" if protocol_backend(cfg) == "external_ws" else "file"
+
+
 def backend_meta(cfg):
     """当前框架的注册表元数据（UI/状态页展示用）。"""
     return PROTOCOL_BACKENDS.get(protocol_backend(cfg),
                                   PROTOCOL_BACKENDS["napcat"])
+
+
+# ---------------- 外部协议端（external_ws）的连接等待与原因短语 ----------------
+
+# /status 的 ws_error 取值 → 一句中文。措辞与 WP-22 的状态页横幅
+# （_wsErrCn）和看门狗 detail（_wd_check_once）保持一致；connection 一档
+# 界面原文案不解释原因，这里补一句给启动等待用。取值见 qq_daemon.ws_error_kind。
+_WS_ERROR_PHRASES = {
+    "authentication": "协议端拒绝了连接（令牌不一致）",
+    "refused": "协议端没有在运行",
+    "handshake": "握手失败",
+    "timeout": "连接超时",
+    "tls": "证书校验失败",
+    "config": "地址或令牌格式不对",
+    "connection": "连接中断",
+}
+
+
+def ws_error_phrase(kind):
+    """/status 的 ws_error 取值 → 一句中文；不认识的取值返回空串。"""
+    if not isinstance(kind, str):
+        return ""
+    return _WS_ERROR_PHRASES.get(kind, "")
+
+
+def wait_external_ready(cfg, on_progress=None, wait_sec=30):
+    """外部协议端：等 daemon 连上外部地址并完成登录。返回 (ok, 文案)。
+
+    每秒查一次本机 daemon 的 /status（带控制令牌，只读本机接口，不碰外部
+    协议端）；ws_connected 为真且 login.user_id 非空就算就绪。到时没成给出
+    ws_error_phrase 的原因；查不到 daemon（没起来 / 接口不通）按失败处理，
+    文案如实说。on_progress(message) 过程回调（power_on 转成 progress note）。"""
+    def _p(msg):
+        if on_progress:
+            try:
+                on_progress(msg)
+            except Exception:
+                pass
+
+    deadline = time.time() + wait_sec
+    daemon_ok = False       # 最近一次轮询 daemon 是否可达
+    ws_ok = False           # 最近一次轮询 WS 是否已连接
+    last_kind = None        # 最近一次轮询看到的断开原因分类
+    while True:
+        try:
+            port = int(cfg.get("daemon_port") or 39763)
+            if port_open(port):
+                r = http_json(port, "GET", "/status", timeout=4,
+                              headers={"X-QQBot-Token": read_token_file("token")})
+                daemon_ok = True
+                login = r.get("login") or {}
+                if r.get("ws_connected") and login.get("user_id"):
+                    return True, "外部协议端已连接，机器人登录完成"
+                ws_ok = bool(r.get("ws_connected"))
+                kind = r.get("ws_error")
+                last_kind = kind if isinstance(kind, str) else None
+                phrase = ws_error_phrase(last_kind)
+                if phrase:
+                    _p("等待外部协议端就绪…（%s）" % phrase)
+                elif ws_ok:
+                    _p("已连上外部协议端，等待账号登录…")
+                else:
+                    _p("等待外部协议端连接…")
+            else:
+                daemon_ok = False
+                _p("等待 daemon 连接外部协议端…（daemon 还没起来）")
+        except (OSError, ValueError, http.client.HTTPException):
+            # HTTPException（应答残缺一类）不是 OSError 的子类，一并按「接口没就绪」处理
+            daemon_ok = False
+            _p("等待 daemon 连接外部协议端…（daemon 接口还没就绪）")
+        if time.time() >= deadline:
+            break
+        time.sleep(1)
+    if not daemon_ok:
+        return False, ("外部协议端连接未就绪（等了 %d 秒）：daemon 没有在运行或"
+                       "控制接口不通，请到「状态」页确认 daemon 是否已启动" % wait_sec)
+    if ws_ok:
+        return False, ("外部协议端连接未就绪（等了 %d 秒）：已连上协议端，"
+                       "但账号一直没完成登录" % wait_sec)
+    phrase = ws_error_phrase(last_kind)
+    if phrase:
+        return False, "外部协议端连接未就绪（等了 %d 秒）：%s；daemon 会继续自动重连" % (
+            wait_sec, phrase)
+    return False, ("外部协议端连接未就绪（等了 %d 秒）：原因未知，"
+                   "请到「状态」页查看连接状态" % wait_sec)
 
 
 # ---------------- LLOneBot 生命周期 ----------------
@@ -1618,6 +1752,11 @@ def ensure_napcat_config(cfg):
     """为当前 bot_qq 生成 OneBot WS 配置（若缺失）；已存在时校验 token：
     NapCat 侧 token 变了（重登/WebUI 改配置后会重新生成）就采纳它的值写回
     ws_token 文件——NapCat 是活着的一侧，采纳它无需重启 QQ，下次重连即通。"""
+    if protocol_backend(cfg) == "external_ws":
+        # 外部协议端：生成与采纳整段跳过（不比较、不写）——ws_token 里是
+        # 用户填的外部令牌，只要 NapCat 的配置文件还在，采纳分支任何一次
+        # 走到都会把它覆盖成 NapCat 的值，daemon 从此永远 401。
+        return True, "当前框架为外部 OneBot：无需生成或同步 NapCat 配置"
     path = napcat_ws_config_path(cfg)
     if not path:
         return False, "缺少 bot_qq 或 QQNT 目录，无法定位 NapCat 配置"
@@ -1840,6 +1979,20 @@ def power_on(cfg, on_note=None):
     def _ok_note(m):
         # ensure_* 失败时返回文案含「失败/未启动」——据此标红，不再一律打绿勾
         return ("失败" not in str(m)) and ("未启动" not in str(m))
+
+    # 外部协议端：不装不启任何东西（没有兼容预检、没有 start_napcat /
+    # start_llonebot）——只拉组件，然后等 daemon 连上外部地址并完成登录
+    #（最多 30 秒），结果作为 component="external" 的一条 note 发出去。
+    if protocol_backend(cfg) == "external_ws":
+        dmsg, amsg = ensure_daemon(cfg), ensure_agent(cfg)
+        _emit({"component": "daemon", "ok": _ok_note(dmsg), "message": dmsg})
+        _emit({"component": "agent", "ok": _ok_note(amsg), "message": amsg})
+        ok, msg = wait_external_ready(cfg, on_progress=lambda m: _emit(
+            {"component": "external", "ok": None, "message": m,
+             "progress": True}))
+        _emit({"component": "external", "ok": ok, "message": msg})
+        return notes
+
     dmsg, amsg = ensure_daemon(cfg), ensure_agent(cfg)
     _emit({"component": "daemon", "ok": _ok_note(dmsg), "message": dmsg})
     _emit({"component": "agent", "ok": _ok_note(amsg), "message": amsg})
@@ -1872,7 +2025,9 @@ def power_off(cfg, include_napcat=True, include_ui=False):
     if include_napcat:
         # 停当前框架的协议端（切框架时两个都停，防残留进程占端口）
         pb = protocol_backend(cfg)
-        if pb == "llonebot":
+        if pb == "external_ws":
+            pass  # 外部协议端不在本机：没有进程可停，也不去动对方的服务
+        elif pb == "llonebot":
             notes.append(_note("llonebot", stop_llonebot, cfg))
         else:
             notes.append(_note("napcat", stop_napcat))

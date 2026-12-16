@@ -42,7 +42,7 @@ import urllib.parse
 import uuid
 from collections import defaultdict, deque
 
-from qq_common import IMG_FETCH_PER_DAY, IMG_FETCH_PER_MIN, econ_active, load_app_config
+from qq_common import IMG_FETCH_PER_DAY, IMG_FETCH_PER_MIN, econ_active, load_app_config, safe_api_host
 
 DATA_DIR = os.environ.get("QQBOT_DATA_DIR") or os.path.join(
     os.path.expanduser("~"), ".zcode-qq-bot")
@@ -313,6 +313,11 @@ class WSClient:
     def __init__(self, url, token="", on_event=None, on_status=None,
                  idle_timeout=120, token_file=None, on_401=None):
         self.url = url
+        # 展示用的安全地址（scheme://host[:port]+路径，不含查询串与用户信息）：
+        # /status 会经管理台原样转给页面，外部协议端的地址可能把访问令牌写在
+        # 查询串里（?access_token=…）——展示值一律取这里，不取 self.url 原值。
+        # 连接入口校验通过后在 connect() 里重算；解析不了时为 ""（宁可不显示）。
+        self._safe_url = self._safe_url_of(url)
         self.token = token
         # token 热加载：NapCat 换 token 后外部同步进 ws_token 文件，
         # 每次握手前重读，无需重启 daemon
@@ -339,6 +344,27 @@ class WSClient:
         except OSError:
             pass
 
+    @staticmethod
+    def _safe_url_of(url):
+        """从 url 算展示用的安全地址：scheme://host[:port]+路径，不含查询串、
+        不含用户信息。解析不了（无 scheme / 无主机 / 端口非法）返回 None，
+        调用方按空串展示——绝不把带令牌的原文回传给页面。"""
+        try:
+            p = urllib.parse.urlsplit(str(url or ""))
+            port = p.port
+        except ValueError:
+            return None
+        if not p.scheme or not p.hostname:
+            return None
+        host = "[%s]" % p.hostname if ":" in p.hostname else p.hostname
+        netloc = host if port is None else "%s:%d" % (host, port)
+        return "%s://%s%s" % (p.scheme, netloc, p.path)
+
+    @property
+    def safe_url(self):
+        """展示地址（status 的 ws_url 字段取这里）：无查询串、无用户信息。"""
+        return self._safe_url or ""
+
     def connect(self):
         self.refresh_token()
         p = urllib.parse.urlsplit(self.url)
@@ -358,6 +384,8 @@ class WSClient:
             raise ValueError("OneBot WebSocket URL 路径含有空格或非 ASCII 字符，需要先做 URL 编码")
         if any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in self.token):
             raise ValueError("OneBot WebSocket 令牌只允许可打印 ASCII 字符")
+        # 入口校验都通过：重算展示用的安全地址（构造时可能还没有合法值）
+        self._safe_url = self._safe_url_of(self.url)
         raw = socket.create_connection((host, port), timeout=10)
         try:
             if p.scheme == "wss":
@@ -963,10 +991,15 @@ _COMFORT_RE = re.compile(
 # ---------------------------------------------------------------------------
 
 class Daemon:
-    def __init__(self, ws_url, token="", cfg=None, ctl_port=39763, ctl_token=""):
+    def __init__(self, ws_url, token="", cfg=None, ctl_port=39763, ctl_token="",
+                 media_mode="file"):
         self.cfg = cfg or {}
         self.ctl_port = int(ctl_port)
         self.ctl_token = str(ctl_token)
+        # 发图片/语音给协议端的方式："file"（本机路径，与从前一致）或
+        # "base64"（内容编码进消息；外部协议端读不到本机路径时用）。
+        # 由启动方按框架算好经 --media-mode 传入，daemon 不自己读后端设置。
+        self.media_mode = "base64" if str(media_mode or "").strip() == "base64" else "file"
         self.start_time = now_ts()
         self.lock = threading.RLock()
         self.seq = 0
@@ -2903,29 +2936,155 @@ class Daemon:
         except Exception as e:
             return {"ok": False, "error": "下载失败：%s" % e}
         src = str((r or {}).get("file") or "")
-        if not (src and os.path.isfile(src)):
-            return {"ok": False, "error": "NapCat 未返回本地文件"}
+        if src and os.path.isfile(src):
+            try:
+                import hashlib as _hl
+                import shutil as _sh
+                dst_dir = os.path.join(DATA_DIR, "cache", "images")
+                os.makedirs(dst_dir, exist_ok=True)
+                dst = os.path.join(
+                    dst_dir, _hl.sha256(u.encode("utf-8")).hexdigest()[:24]
+                    + os.path.splitext(src)[1].lower()[:5] or ".img")
+                if not os.path.isfile(dst):
+                    _sh.copyfile(src, dst)
+                # 环形上限：超了按 mtime 删最老（每下载一次最多清一轮）
+                try:
+                    items = [(os.path.getmtime(os.path.join(dst_dir, f)),
+                              os.path.join(dst_dir, f), f)
+                             for f in os.listdir(dst_dir)
+                             if os.path.isfile(os.path.join(dst_dir, f))]
+                    total = sum(os.path.getsize(p) for _m, p, _f in items)
+                    if total > _IMG_CACHE_MAX_BYTES:
+                        for _m, p, _f in sorted(items)[:-int(len(items) * 0.3)]:
+                            try:
+                                os.remove(p)
+                            except OSError:
+                                pass
+                except OSError:
+                    pass
+                return {"ok": True, "path": dst}
+            except OSError as e:
+                return {"ok": False, "error": "复制进缓存失败：%s" % e}
+        # 外部协议端（base64 富媒体模式）：download_file 不回本地文件时，用
+        # 应答里的 URL 自己下载进同一个缓存目录（OneBot 11 的 download_file
+        # 允许回路径或 URL；url 字段优先，file 字段本身是 http(s) 地址时也认）。
+        # 超时、上限、安全闸与文件名规则沿用现有的；file 模式保持原样不走出
+        # 这条回退（老协议端的老行为一个字不变）。getattr 兜底：没有
+        # media_mode 属性的旧式对象（既有冒烟的桩）一律按 file 模式。
+        if getattr(self, "media_mode", "file") == "base64":
+            # 有的协议端在 download_file 的应答里直接给内容（base64 字段）
+            b64 = (r or {}).get("base64")
+            if isinstance(b64, str) and b64:
+                try:
+                    data = base64.b64decode(b64, validate=True)
+                except (ValueError, TypeError):
+                    data = b""
+                if not data or len(data) > _WS_FRAME_MAX_BYTES:
+                    return {"ok": False,
+                            "error": "协议端返回的图片数据为空或超过 16 MiB 上限"}
+                return self._cache_image_bytes(u, data, u)
+            # 没有内容：找一个自己能下载的地址——应答里的 url（OneBot 11 的
+            # download_file 允许回路径或 URL）、file 字段本身是 http(s) 地址时
+            # 也认；都没有（协议端只回了它自己机器上的路径——标准实现就是
+            # 这样）就退到原始图片地址：QQ 自己的图片地址带签名、只在 QQ 内部
+            # 环境有效，多半取不到；公网图（转发网页图片、表情包站之类）可以。
+            u2 = str((r or {}).get("url") or "").strip()
+            if not u2 and src.startswith(("http://", "https://")):
+                u2 = src
+            if not u2:
+                u2 = u
+            if "multimedia.nt.qq.com" in u2:
+                # QQ 图床的链接带 rkey 签名，只在 QQ 内部环境有效，从外面取必然
+                # 被拒——不白跑这一趟，直接说明原因（与识图侧同一处判断）
+                return {"ok": False,
+                        "error": "QQ 图床的链接只在 QQ 内部环境有效，外部协议端下取不到这张图"}
+            data, err = self._self_download_image(u2)
+            if data is None:
+                return {"ok": False, "error": err}
+            return self._cache_image_bytes(u, data, u2)
+        return {"ok": False, "error": "NapCat 未返回本地文件"}
+
+    def _self_download_image(self, u):
+        """自己下载一张图（外部协议端没给本地文件、也没在应答里给内容时）。
+        过 safe_api_host 非公网地址闸（与管理台 / agent / TTS 的出站下载同一
+        道闸）；整次下载不超过 _IMG_DOWNLOAD_TIMEOUT，超过 _WS_FRAME_MAX_BYTES
+        视为超限；不跟随跳转。返回 (字节, "") 或 (None, 失败原因)。"""
+        import http.client
+        try:
+            pu = urllib.parse.urlsplit(u)
+            if pu.scheme not in ("http", "https") or not pu.hostname:
+                return None, "图片 URL 不是 http(s) 地址"
+            if not safe_api_host(pu.hostname):
+                return None, "图片 URL 的主机被安全策略拒绝（只允许公网地址）"
+            port = pu.port or (443 if pu.scheme == "https" else 80)
+            if pu.scheme == "https":
+                conn = http.client.HTTPSConnection(
+                    pu.hostname, port, timeout=_IMG_DOWNLOAD_TIMEOUT,
+                    context=ssl.create_default_context())
+            else:
+                conn = http.client.HTTPConnection(
+                    pu.hostname, port, timeout=_IMG_DOWNLOAD_TIMEOUT)
+            try:
+                path = pu.path or "/"
+                if pu.query:
+                    path += "?" + pu.query
+                conn.request("GET", path)
+                resp = conn.getresponse()
+                if resp.status != 200:
+                    return None, "图片下载失败（HTTP %d）" % resp.status
+                chunks, total = [], 0
+                # 整次下载的总时限：套接字超时只管单次读写，挡不住「每次给一点、
+                # 一直不断」的慢速滴灌把线程占住。read1 有多少读多少、不等凑满，
+                # 时限的判断才能落到每一轮上
+                deadline = time.time() + _IMG_DOWNLOAD_TIMEOUT
+                while True:
+                    chunk = resp.read1(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > _WS_FRAME_MAX_BYTES:
+                        return None, "图片超过 16 MiB 上限，已放弃下载"
+                    if time.time() > deadline:
+                        return None, "图片下载超时"
+                    chunks.append(chunk)
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+        except socket.timeout:
+            return None, "图片下载超时"
+        except (OSError, ValueError, TypeError) as e:
+            # TypeError：主机名里混进空字节一类不可编码的字符时，解析函数抛的是它
+            return None, "图片下载失败：%s" % e
+        return b"".join(chunks), ""
+
+    def _cache_image_bytes(self, url, data, src_url):
+        """把自取的图片字节落进现有的缓存目录（文件名规则沿用现有的：
+        URL 哈希前 24 位 + 扩展名；环形上限同现有缓存）。"""
         try:
             import hashlib as _hl
-            import shutil as _sh
             dst_dir = os.path.join(DATA_DIR, "cache", "images")
             os.makedirs(dst_dir, exist_ok=True)
+            p = urllib.parse.urlsplit(src_url).path
+            ext = os.path.splitext(p)[1].lower()
+            if not re.fullmatch(r"\.[a-z0-9]{1,4}", ext):
+                ext = ".img"
             dst = os.path.join(
-                dst_dir, _hl.sha256(u.encode("utf-8")).hexdigest()[:24]
-                + os.path.splitext(src)[1].lower()[:5] or ".img")
+                dst_dir, _hl.sha256(url.encode("utf-8")).hexdigest()[:24] + ext)
             if not os.path.isfile(dst):
-                _sh.copyfile(src, dst)
-            # 环形上限：超了按 mtime 删最老（每下载一次最多清一轮）
+                with open(dst, "wb") as f:
+                    f.write(data)
             try:
                 items = [(os.path.getmtime(os.path.join(dst_dir, f)),
                           os.path.join(dst_dir, f), f)
                          for f in os.listdir(dst_dir)
                          if os.path.isfile(os.path.join(dst_dir, f))]
-                total = sum(os.path.getsize(p) for _m, p, _f in items)
+                total = sum(os.path.getsize(p2) for _m, p2, _f in items)
                 if total > _IMG_CACHE_MAX_BYTES:
-                    for _m, p, _f in sorted(items)[:-int(len(items) * 0.3)]:
+                    for _m, p2, _f in sorted(items)[:-int(len(items) * 0.3)]:
                         try:
-                            os.remove(p)
+                            os.remove(p2)
                         except OSError:
                             pass
             except OSError:
@@ -3379,6 +3538,22 @@ class Daemon:
         t = re.sub(r"[ \t]{2,}", " ", t).strip(" \n，。,.")
         return (t or None)
 
+    def _media_uri(self, path):
+        """图片/语音消息段的 file 字段。
+        file 模式（默认）：返回 "file:///" + 路径（与从前逐字节相同）。
+        base64 模式：文件不超过 8 MiB 时读出字节返回 "base64://" + base64
+        （协议端不在本机时读不到本机路径；8 MiB 编码后约 11 MiB，撞不到
+        16 MiB 单帧上限）；超过 8 MiB 或读不到文件时退回 file:/// 形态。"""
+        p = str(path)
+        if self.media_mode == "base64":
+            try:
+                if os.path.getsize(p) <= 8 * 1024 * 1024:
+                    with open(p, "rb") as f:
+                        return "base64://" + base64.b64encode(f.read()).decode("ascii")
+            except OSError:
+                pass
+        return "file:///" + p.replace("\\", "/")
+
     def _send_one(self, job):
         chat_type, chat_id = job["chat_type"], job["chat_id"]
         # 拦截器兜底：agent 侧各标记都有泄漏剥离，但追聊/主动/插件/MCP 等
@@ -3411,16 +3586,14 @@ class Daemon:
                 if self.onebot_capabilities.get("image") is False:
                     # 兜住能力探到之前就已入队的任务：出队时再判一次
                     raise RuntimeError("当前协议端不支持发送图片")
-            file_uri = "file:///" + job["file"].replace("\\", "/")
-            segs.append({"type": "image", "data": {"file": file_uri}})
+            segs.append({"type": "image", "data": {"file": self._media_uri(job["file"])}})
             if job.get("text"):
                 segs.append({"type": "text", "data": {"text": job["text"]}})
         elif job["kind"] == "record":
             with self.lock:
                 if self.onebot_capabilities.get("record") is False:
                     raise RuntimeError("当前协议端不支持发送语音")
-            file_uri = "file:///" + job["file"].replace("\\", "/")
-            segs.append({"type": "record", "data": {"file": file_uri}})
+            segs.append({"type": "record", "data": {"file": self._media_uri(job["file"])}})
         else:
             segs.append({"type": "text", "data": {"text": job["text"]}})
         if chat_type == "group":
@@ -3480,7 +3653,10 @@ class Daemon:
             "running": True,
             "pid": os.getpid(),
             "uptime": now_ts() - self.start_time,
-            "ws_url": self.ws.url,
+            # 展示地址（safe_url）：scheme://host[:port]+路径，不含查询串与
+            # 用户信息——外部协议端的地址可能把访问令牌写在查询串里，/status
+            # 会经管理台原样转给页面。另两个框架的地址没有查询串，结果不变。
+            "ws_url": self.ws.safe_url,
             "ws_connected": self.ws.connected,
             "ws_last_ok": last_ok,
             # 动作通道探活：120s 内无成功响应 = 半死（探活独立于消息流量）
@@ -4469,6 +4645,13 @@ class CtlHandler(http.server.BaseHTTPRequestHandler):
                                   body["file"],
                                   allow_any=bool(body.get("allow_any")))
                 return self._reply(200, {"ok": True, **res})
+            if u.path == "/ws-reconnect":
+                # 改完地址或令牌后触发一次重连（不必重启机器人）：连着就
+                # reset()（接收循环会自动重连），没连着就空操作
+                was = bool(d.ws.connected)
+                if was:
+                    d.ws.reset()
+                return self._reply(200, {"ok": True, "was_connected": was})
             if u.path == "/test/inject":
                 # 默认旁路不去重（保持原有行为）；"dedupe": true 走真实 WS
                 # 路径（先收件去重再分发），给测试用的入口
@@ -4527,6 +4710,14 @@ class CtlServer(http.server.ThreadingHTTPServer):
 # 入口
 # ---------------------------------------------------------------------------
 
+def _ready_record(pid, ctl_port, ws_url):
+    """启动就绪时打给日志的那一行（daemon_ready）。地址只打展示用的安全形式
+    （scheme://host[:port]＋路径，不含查询串与用户信息）：外部协议端的地址
+    可能把访问令牌写在查询串里，而这行日志在管理台的运行日志页上看得到。"""
+    return {"daemon_ready": True, "pid": pid, "ctl_port": ctl_port,
+            "ws_url": WSClient._safe_url_of(ws_url) or "", "data_dir": DATA_DIR}
+
+
 def main():
     if sys.stdout and hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -4536,6 +4727,9 @@ def main():
     ap.add_argument("--ws-token", default="")
     ap.add_argument("--port", type=int, default=39763)
     ap.add_argument("--ctl-token", default="")
+    # 发图片/语音给协议端的方式：file=本机路径（默认，与从前一致）；
+    # base64=内容编码进消息（外部协议端读不到本机路径时由启动方传入）
+    ap.add_argument("--media-mode", choices=("file", "base64"), default="file")
     ap.add_argument("--wake-words", default="", help="逗号分隔的唤醒词")
     ap.add_argument("--groups", default="", help="群号白名单，逗号分隔；空=全部")
     ap.add_argument("--no-private", action="store_true")
@@ -4547,7 +4741,8 @@ def main():
         "private_always": not args.no_private,
     }
 
-    d = Daemon(args.ws_url, args.ws_token, cfg, ctl_port=args.port, ctl_token=args.ctl_token)
+    d = Daemon(args.ws_url, args.ws_token, cfg, ctl_port=args.port,
+               ctl_token=args.ctl_token, media_mode=args.media_mode)
     # 控制端口被占（两处同时拉起同一组件、抢端口失败的分身）：立刻以退出码
     # 3 退出，绝不做没端口的僵尸进程（此前只打回溯、进程一直挂着）。
     try:
@@ -4558,8 +4753,8 @@ def main():
             os._exit(3)   # 此时尚无任何线程/子进程在跑，退出不留东西
         raise
     ctl.daemon = d
-    out(json.dumps({"daemon_ready": True, "pid": os.getpid(), "ctl_port": args.port,
-                    "ws_url": args.ws_url, "data_dir": DATA_DIR}, ensure_ascii=False))
+    out(json.dumps(_ready_record(os.getpid(), args.port, args.ws_url),
+                   ensure_ascii=False))
     d.start_recv_thread()
     threading.Thread(target=d._probe_loop, daemon=True).start()
     try:

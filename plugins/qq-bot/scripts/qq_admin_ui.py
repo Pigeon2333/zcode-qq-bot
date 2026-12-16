@@ -307,8 +307,17 @@ def _wd_recover(cfg, scope="components"):
             S.power_off(cfg, include_napcat=True)
             time.sleep(2)
             notes = S.power_on(cfg)
-            ok = any(n.get("component") == "napcat" and n.get("ok") for n in notes)
-            result = "WS 半死：已整机重启 NapCat 与组件" + ("（成功）" if ok else "（WS 未就绪，可能需扫码）")
+            if S.protocol_backend(cfg) == "external_ws":
+                # 外部协议端不在本机：整机恢复只重启本程序组件、重连外部地址
+                #（没有 NapCat 可重启，也没有码可扫）——按 power_on 发出的
+                # component="external" 那条结果判成功
+                ok = any(n.get("component") == "external" and n.get("ok")
+                         for n in notes)
+                result = "WS 半死：已重启组件并重连外部协议端" + (
+                    "（成功）" if ok else "（连接未就绪，看启动记录）")
+            else:
+                ok = any(n.get("component") == "napcat" and n.get("ok") for n in notes)
+                result = "WS 半死：已整机重启 NapCat 与组件" + ("（成功）" if ok else "（WS 未就绪，可能需扫码）")
             with _wd_lock:
                 _wd_state["last_full"] = time.time()
                 _wd_state["full_times"] = recent + [time.time()]
@@ -413,7 +422,10 @@ def _wd_check_once():
         if _boot_state["running"]:
             return True, "boot-in-progress"
     daemon_up = S.port_open(_daemon_port())
-    napcat_up = S.port_open(6099)
+    if S.protocol_backend(cfg) == "external_ws":
+        napcat_up = False  # 外部协议端不在本机：没有 6099 可探测，也不该把组件拉起来
+    else:
+        napcat_up = S.port_open(6099)
     if not daemon_up and not napcat_up:
         with _wd_lock:  # 用户主动停止的全部组件：不算故障
             _wd_state["strikes"] = 0
@@ -6739,8 +6751,17 @@ class UiHandler(BaseHTTPRequestHandler):
             import qq_napcat_dl as _ND
             return self._reply(200, {"ok": True, **_ND.status()})
         if u.path == "/api/qq-compat":
-            lvl, msg = S.napcat_compat_check()
             cfg_c = C.load_app_config()
+            # 外部协议端不在本机、不依赖 QQ：不读 QQ 目录、不做任何探测，
+            # 直接回与「正常」等价的最轻结果（带 note 说明不适用）
+            if S.protocol_backend(cfg_c) == "external_ws":
+                return self._reply(200, {
+                    "ok": True, "level": "ok", "message": "",
+                    "qq_version": "", "lock_active": False,
+                    "lock_wanted": bool(cfg_c.get("qq_version_lock", True)),
+                    "napcat_mode": str(cfg_c.get("napcat_mode") or "qqnt"),
+                    "note": "当前框架不依赖本机 QQ，无需做 QQ 版本兼容检查"})
+            lvl, msg = S.napcat_compat_check()
             return self._reply(200, {"ok": True, "level": lvl, "message": msg,
                                      "qq_version": C.qq_current_version(),
                                      "lock_active": S.qq_update_block_active(),
@@ -9174,6 +9195,22 @@ class UiHandler(BaseHTTPRequestHandler):
                 cleaned["protocol_backend"] = pb
             if "llonebot_dir" in cfg_in:
                 cleaned["llonebot_dir"] = str(cfg_in["llonebot_dir"]).strip()
+            # 外部协议端（WP-26a）：地址与富媒体方式两键。地址空串＝还没配，
+            # 非空过 qq_common.onebot_ws_url_error 的前后端共用校验（错误文案
+            # 不带 URL 原文——查询串里可能有访问令牌）；富媒体方式只认三个值
+            if "onebot_ws_url" in cfg_in:
+                _ou = str(cfg_in["onebot_ws_url"]).strip()
+                _ou_err = C.onebot_ws_url_error(_ou)
+                if _ou_err:
+                    return self._reply(400, {"ok": False, "error": _ou_err})
+                cleaned["onebot_ws_url"] = _ou
+            if "onebot_media_mode" in cfg_in:
+                _om = str(cfg_in["onebot_media_mode"]).strip().lower()
+                if _om not in ("auto", "base64", "file"):
+                    return self._reply(
+                        400, {"ok": False,
+                              "error": "富媒体方式只支持 auto / base64 / file"})
+                cleaned["onebot_media_mode"] = _om
             for k in ("napcat_ws_port", "llonebot_ws_port", "daemon_port",
                       "agent_admin_port", "ui_port"):
                 if k in cfg_in:
@@ -10237,7 +10274,13 @@ class UiHandler(BaseHTTPRequestHandler):
                 pass
             return self._reply(200, {"ok": True, "paused": paused})
         if u.path == "/api/napcat-token-sync":
-            # daemon WS 401 自愈：读 NapCat 当前 token，与 ws_token 不一致则采纳
+            # daemon WS 401 自愈：读 NapCat 当前 token，与 ws_token 不一致则采纳。
+            # 外部协议端（external_ws）必须拦：ws_token 里是用户填的外部令牌，
+            # 这条同步任何一次走到都会把它覆盖成 NapCat 配置里的值，daemon
+            # 从此永远 401——401 自愈请求的是本接口，所以必须在这里拦。
+            if S.protocol_backend(C.load_app_config()) == "external_ws":
+                return self._reply(200, {"ok": False,
+                                         "msg": "当前框架不需要同步令牌"})
             ok, msg = S.ensure_napcat_config(C.load_app_config())
             return self._reply(200, {"ok": bool(ok), "msg": msg})
         if u.path == "/api/pin-model":

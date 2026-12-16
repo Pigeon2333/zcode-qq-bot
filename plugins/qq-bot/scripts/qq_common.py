@@ -85,6 +85,8 @@ DEFAULT_CONFIG = {
     "llonebot_ws_port": 3002,  # LLOneBot 的 OneBot WS 服务端口（与 NapCat 的 3001 分开）
     "llonebot_dir": "",        # LLOneBot 安装目录（空=数据目录/llonebot；切换框架不丢数据）
     "napcat_ws_port": 3001,
+    "onebot_ws_url": "",       # 外部协议端（external_ws）的正向 WebSocket 地址；空串＝还没配
+    "onebot_media_mode": "auto",  # 发图片/语音给协议端的方式：auto=按框架兜底 | base64 | file
     "daemon_port": 39763,
     "agent_admin_port": 39764,
     "ui_port": 39765,
@@ -163,6 +165,42 @@ DEFAULT_CONFIG = {
     "update_mirror": "auto",       # 下载加速：auto=直连失败自动换镜像 | off=只直连 | 自定义前缀
     "update_skip_version": "",     # 用户选择跳过的版本号（如 0.1.2）
 }
+
+
+def onebot_ws_url_error(url):
+    """外部协议端地址的合规校验（前后端共用这一份规则）。返回给用户看的
+    错误文案，空串表示合规；空地址（还没配）也算合规。
+
+    规则：去掉首尾空白后必须是 ws:// 或 wss://；必须有主机；不许携带用户
+    信息（user:pass@）与片段（#）；路径与查询串只允许可见 ASCII（0x21–0x7E，
+    空格与中文要先做 URL 编码）；端口写得不合法（非数字 / 超范围）也算不
+    合规。文案不带 URL 原文——查询串里可能有访问令牌。与 daemon 连接入口
+    的校验（WSClient.connect 的 ValueError）同一口径。"""
+    import urllib.parse
+    u = str(url or "").strip()
+    if not u:
+        return ""
+    if not u.lower().startswith(("ws://", "wss://")):
+        return "外部协议端地址必须以 ws:// 或 wss:// 开头"
+    try:
+        p = urllib.parse.urlsplit(u)
+        port = p.port          # 非数字或超出 0-65535 时 urlsplit 会抛 ValueError
+    except ValueError:
+        return "外部协议端地址的端口不合法"
+    if not p.hostname:
+        return "外部协议端地址缺少主机"
+    if p.username is not None or p.password is not None:
+        return "外部协议端地址不允许携带用户信息（user:pass@），令牌请填到访问令牌栏"
+    if p.fragment:
+        return "外部协议端地址不允许携带 # 片段"
+    path_q = p.path + (("?" + p.query) if p.query else "")
+    if any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in path_q):
+        return ("外部协议端地址的路径与参数只允许可见 ASCII 字符，"
+                "空格与中文需要先做 URL 编码")
+    if port is not None and not (1 <= port <= 65535):
+        return "外部协议端地址的端口不合法"
+    return ""
+
 
 # 取图限频（reply_config 的 risk_limit_image_fetch_per_min / _per_day）的默认值与
 # 上限：daemon 读配置时兜底、管理台显示默认值与保存时钳制都用这一份，别各抄一遍。
