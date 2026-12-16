@@ -899,7 +899,7 @@ function bootCardHtml(b){
  const rows=(b.steps||[]).slice(-40).map(s=>{
   const t=new Date((s.ts||0)*1000).toTimeString().slice(0,8);
   const dot=s.ok===true?'<span style="color:var(--ok)">✓</span>':(s.ok===false?'<span style="color:var(--err)">✗</span>':'<span style="color:var(--fg-strong)">…</span>');
-  const comp=({napcat:'NapCat',daemon:'daemon',agent:'agent'})[s.component]||s.component||'';
+  const comp=({napcat:'NapCat',daemon:'daemon',agent:'agent',external:'外部协议端'})[s.component]||s.component||'';
   return '<div style="display:flex;gap:8px;padding:3px 0;font-size:12.5px;align-items:baseline">'
    +'<span class="mono" style="flex:none">'+t+'</span><span style="flex:none;width:16px">'+dot+'</span>'
    +'<span style="flex:none;min-width:52px;font-weight:600">'+comp+'</span>'
@@ -937,7 +937,7 @@ function manageBootTimer(b){
  }else if(_bootTimer){clearInterval(_bootTimer);_bootTimer=null}
 }
 async function vStatus(){
- const [d,a,b,c,wd,vi,qc,rv]=await Promise.all([
+ const [d,a,b,c,wd,vi,qc,rv,be]=await Promise.all([
   api('/api/daemon-status').catch(()=>({ok:false})),
   api('/api/agent-status').catch(()=>({ok:false})),
   pwApi('/api/power/status',{}).catch(()=>({})),
@@ -946,6 +946,7 @@ async function vStatus(){
   api('/api/app-info').catch(()=>({})),
   api('/api/qq-compat').catch(()=>({level:'ok'})),
   api('/api/reply-config').catch(()=>({})),
+  api('/api/backends').catch(()=>({})),
  ]);
  manageBootTimer(b);
  const ws=d.ws_connected, login=d.login||{};
@@ -1065,6 +1066,31 @@ async function vStatus(){
   +'。'+esc(_mhHint[mhBad.category]||_mhHint.other)+'</div>'
   +(mhBad.last_error?'<div class="k mono" style="margin-top:4px">最近错误：'+esc(String(mhBad.last_error).slice(0,200))+'</div>':'')
   +'</div>':'';
+ // 登录卡（WP-26b）：后端是外部协议端时换成「外部协议端」卡片——没有 NapCat
+ // 登录页可开、也没有密钥可复制，只显示地址（去查询串）、连接状态（带原因）、
+ // 令牌是否已设置与「重新连接」按钮。其它后端逐字节保持原来的 NapCat 卡。
+ // ncCardNap 里的换行与空格按原模板原样保留（逐字节不变铁律）。
+ const isExt=!!(be&&be.current==='external_ws');
+ const wsReason=(typeof d.ws_error==='string'&&_wsErrCn[d.ws_error])?_wsErrCn[d.ws_error][0]:'';
+ const ncCardNap='<div class="card"><div class="k" style="font-weight:600">NapCat 登录密钥（WebUI Token）\n'
+  +'  <span class="badge" style="margin-left:8px;background:var(--tint);color:var(--dim)">登录页要填的就是它</span></div>\n'
+  +'  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px">\n'
+  +'   <span id="nctoken" class="mono" style="font-size:15px;letter-spacing:1px">读取中…</span>\n'
+  +'   <button class="act ghost" style="margin:0" onclick="ncCopy()">复制密钥</button>\n'
+  +'   <button class="act" style="margin:0" onclick="ncOpenLogin()">打开登录页（免密钥）</button>\n'
+  +'   <button class="act ghost" style="margin:0" onclick="ncFill()">刷新</button>\n'
+  +'  </div>\n'
+  +'  <div id="nchint" class="k" style="margin-top:6px">NapCat 启动后会自动生成密钥，这里直接读取；扫码登录成功后 NapCat 会更换一次密钥，点「刷新」即可</div>\n'
+  +' </div>';
+ const ncCardExt='<div class="card"><div class="k" style="font-weight:600">外部协议端</div>\n'
+  +' <div class="kv" style="margin-top:8px">\n'
+  +'  <div><span class="k">地址</span> <span class="mono">'+(esc(String((be&&be.external_url)||''))||'未设置')+'</span></div>\n'
+  +'  <div><span class="k">连接状态</span> <span class="badge '+(ws?'b-ok':'b-bad')+'">'+(ws?'已连接':('断开'+(wsReason?'（'+wsReason+'）':'')))+'</span></div>\n'
+  +'  <div><span class="k">访问令牌</span> '+((be&&be.external_token_set)?'已设置':'未设置')+'</div>\n'
+  +' </div>\n'
+  +' <div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button class="act ghost" style="margin:0" onclick="wsReconnect()">重新连接</button>'
+  +'<span class="k">改了地址或令牌后点这里即可，无需重启机器人</span></div></div>';
+ const ncCard=isExt?ncCardExt:ncCardNap;
  // 向导输入保活：本页每 10 秒整页重写 #view，会把没保存的输入清空——
  // 重写前记下三个输入框的值、焦点与光标位置，重写后回填（2026-11-25）
  const _wzKeep=['wzbot','wzowner','wzqqnt'].map(function(id){
@@ -1086,16 +1112,7 @@ async function vStatus(){
   <button class="act ghost" onclick="powerOff(false)">停止大脑与管道（保留登录）</button>
   <button class="act ghost danger" onclick="powerOff(true)">全部停止（含 NapCat）</button>
  </div></div>
- <div class="card"><div class="k" style="font-weight:600">NapCat 登录密钥（WebUI Token）
-  <span class="badge" style="margin-left:8px;background:var(--tint);color:var(--dim)">登录页要填的就是它</span></div>
-  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px">
-   <span id="nctoken" class="mono" style="font-size:15px;letter-spacing:1px">读取中…</span>
-   <button class="act ghost" style="margin:0" onclick="ncCopy()">复制密钥</button>
-   <button class="act" style="margin:0" onclick="ncOpenLogin()">打开登录页（免密钥）</button>
-   <button class="act ghost" style="margin:0" onclick="ncFill()">刷新</button>
-  </div>
-  <div id="nchint" class="k" style="margin-top:6px">NapCat 启动后会自动生成密钥，这里直接读取；扫码登录成功后 NapCat 会更换一次密钥，点「刷新」即可</div>
- </div>
+ ${ncCard}
  ${bootCardHtml(b)}
  <div class="card"><div class="kv">
   <div><span class="k">当前模型</span> <b>${esc(a.current_model||'—')}</b></div>
@@ -1155,9 +1172,11 @@ async function queuePaint(){
 let _ncTok='';
 let _ncTokTimer=null;
 async function ncFill(quiet){
- const d=await api('/api/napcat-login-info').catch(()=>null);
  const t=document.getElementById('nctoken'),h=document.getElementById('nchint');
+ // 卡不在页面上（外部协议端的状态页）就直接返回，连 /api/napcat-login-info
+ // 也不调——它要去探 NapCat 的 6099 与本机 WS 端口，外部后端下都不适用
  if(!t||!h)return;
+ const d=await api('/api/napcat-login-info').catch(()=>null);
  if(!d){t.textContent='读取失败';h.textContent='读取 NapCat 登录密钥失败，稍后点「刷新」重试';return}
  if(_ncTok&&d.token&&d.token!==_ncTok&&!quiet){
   toast('NapCat 登录密钥已变化（新密钥已显示）');
@@ -2118,6 +2137,29 @@ async function vBackend(){
   +'<label class="k">WS 端口 <input type="number" id="pllob" value="'+(c.llonebot_ws_port||3002)+'" style="width:76px" onchange="saveEnv(\'pllob\',\'llonebot_ws_port\',1,\'端口已保存，重启组件后生效\')"></label>'
   +'<button class="act ghost" style="margin:0" onclick="window.open(\''+esc(B.llonebot_webui||'http://127.0.0.1:6099')+'\',\'_blank\')">打开 LLOneBot 管理页</button></div>'
   +'<div class="k" style="margin-top:8px">登录/扫码在 LLOneBot 自己的管理页完成（上面的按钮）；登录的是机器人 QQ 号。它的数据与日志在自身安装目录内，与本机器人数据目录互不影响。</div></div>'):'';
+ // 外部 OneBot 设置卡片（WP-26b）：所有后端下都渲染——它管的是「连接一个已经在
+ // 跑的 OneBot 服务」，与当前用哪个框架无关。三个初值都取 /api/backends 的
+ // external_url（已去查询串）/external_token_set/external_media_mode；令牌只写
+ // 不读，密码框永远是空的，旁边只显示「已设置/未设置」。
+ const em=String(B.external_media_mode||'auto');
+ const extSel=v=>em===v?' selected':'';
+ const extCard='<div class="card"><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px"><b>外部 OneBot 设置</b>'
+  +(cur==='external_ws'?'<span style="font-size:11px;padding:1px 8px;border-radius:10px;background:var(--acc,#4f7cff);color:#fff">当前使用</span>':'')
+  +'</div>'
+  +'<div class="k">连接你已经在运行的 OneBot v11 正向 WebSocket 服务（另一台机器、容器或别的框架）。本应用不安装、不启动、不停止它。</div>'
+  +'<div class="k" style="margin-top:8px">地址</div>'
+  +'<input id="exturl" placeholder="ws://主机:端口" value="'+esc(String(B.external_url||''))+'" style="width:100%" onchange="dirtyOn(this,\'extsavebtn\')">'
+  +'<div class="k" style="margin-top:8px">访问令牌 <span id="exttokstate" class="k">'+(B.external_token_set?'已设置':'未设置')+'</span></div>'
+  +'<input id="exttok" type="password" placeholder="协议端没设令牌就留空" style="width:100%" onchange="dirtyOn(this,\'extsavebtn\')">'
+  +'<div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
+  +'<label class="k">富媒体方式 <select id="extmedia" onchange="dirtyOn(this,\'extsavebtn\')">'
+  +'<option value="auto"'+extSel('auto')+'>自动</option>'
+  +'<option value="base64"'+extSel('base64')+'>内嵌（Base64）</option>'
+  +'<option value="file"'+extSel('file')+'>文件路径</option>'
+  +'</select></label>'
+  +'<button class="act" id="extsavebtn" disabled style="margin:0" onclick="extSave()">保存</button>'
+  +'<button class="act ghost" style="margin:0" onclick="extTest()">测试连接</button>'
+  +'</div></div>';
  $('#view').innerHTML=head('框架管理')
  +'<div class="card"><div class="k" style="line-height:1.7"><b>为什么有这一页？</b>机器人靠「协议框架」收发 QQ 消息。框架各有取舍：NapCat 功能最全但上游已停更（QQ 强制升级后可能失效）；LLOneBot 活跃维护且不依赖 QQ 版本，但群公告/表情回应/识图暂不支持。你的<b>人设、记忆、群设置等所有数据与框架无关</b>——切换框架不丢任何数据，随时可切回。<br><b>如何贡献新框架？</b>本项目按 OneBot 11 标准对接框架：在 qq_services.py 的 PROTOCOL_BACKENDS 注册元信息 + 实现安装/启动/停止三个函数即可（详见仓库 PLUGINS.md 与源码注释「协议框架注册表」）。</div></div>'
  +cards
@@ -2127,6 +2169,7 @@ async function vBackend(){
   +'<div class="k" style="margin-top:6px">QQ 被强制升级导致 NapCat 失效时的回退步骤：</div>'
   +'<div class="k" style="margin-top:4px;padding-left:10px">① 备份 <span class="mono">~/.zcode-qq-bot/</span> 整个数据目录<br>② 控制面板卸载当前 QQ<br>③ 从旧版存档站下载 NapCat 还适配的版本（如 9.9.32-51246；<a href="#" onclick="window.open(\'https://www.uptodown.com\',\'_blank\');return false">Uptodown</a> 等第三方存档，腾讯官方不提供，注意校验文件）<br>④ 安装旧版 QQ → 重装 NapCat（上方在线安装即可）<br>⑤ 回本页确认「锁定 QQ 版本」已开（hosts 屏蔽自动更新）</div>'
   +'<div class="k" style="margin-top:6px;color:#c62828">⚠ 回退是续命不是永生：腾讯随时可能按服务端最低版本拒绝旧客户端登录；降级可能丢新版已迁移的本地聊天数据（机器人数据不受影响）。</div></div>'):'')
+ +extCard
  +'<div class="card"><div style="margin-bottom:6px"><b>LLOneBot 安装</b> <span class="k" style="font-size:12px">（'+(B.llonebot_installed?'已安装 ✓，可随时切换':'未安装——切换到 LLOneBot 前需先装')+'）</span></div>'
   +'<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
   +'<button class="act" style="margin:0" onclick="__beLlobDl(this)">在线下载安装（约95MB，失败看提示）</button>'
@@ -2167,6 +2210,29 @@ async function __beLlobPath(){
 async function __beSwitch(k){
  const B=__BE.data||{};
  const m=(B.backends||{})[k]||{};
+ if(k==='external_ws'){
+  // 外部协议端（WP-26b）：地址没填好时绝不发切换请求（后端在停组件之前也
+  // 会再拦一道），把焦点移回地址输入框；填好了才弹确认框。令牌框非空时随
+  // 请求带上 ws_token（后端在停组件后、启动前写入 ws_token 文件）。
+  const urlEl=document.getElementById('exturl');
+  const u=String((urlEl||{}).value||'').trim();
+  if(!u||extUrlBad(u)){
+   toast('先在下方「外部 OneBot 设置」里填好地址',false);
+   if(urlEl)urlEl.focus();
+   return;
+  }
+  if(!await dlgConfirm({title:'切换协议框架 → '+esc(m.title||k),body:'切换后会停止全部组件、按新框架重新启动；本应用不会去启动或停止外部协议端，请确认它已经在运行；你的数据不会丢失。',okText:'切换',danger:true}))return;
+  const tok=String((document.getElementById('exttok')||{}).value||'').trim();
+  // 地址与富媒体方式随请求带上（输入框里的现值，可能还没点保存）：后端以它
+  // 为准校验，切换时一并存下——不必先回卡片点一次保存
+  const rb={backend:k,url:u,media_mode:String((document.getElementById('extmedia')||{}).value||'auto')};
+  if(tok)rb.ws_token=tok;
+  toast('正在切换框架并重启组件…');
+  const r=await api('/api/backend-switch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(rb)}).catch(()=>({ok:false}));
+  if(r&&r.ok){toast('已切换到 '+((B.backends||{})[k]||{}).title+'；启动结果见状态页');if(r.token_error)toast(r.token_error,false);setTimeout(function(){load();},600);}
+  else toast('切换失败：'+(r&&r.error||'未知'),false);
+  return;
+ }
  if(!await dlgConfirm({title:'切换协议框架 → '+esc(m.title||k),body:'将停止全部组件并改用 '+esc(m.title||k)+'，然后自动按新框架启动。<br><br>'
   +esc(m.title||k)+' 的特点：'+(m.mechanism?esc(m.mechanism):'')+'<br>'
   +(k==='llonebot'?'切换后<b>群公告、表情回应、识图将不可用</b>（框架暂不支持）；需在 LLOneBot 管理页重新扫码登录机器人 QQ。':'切换回 NapCat 需要 QQ 版本与其兼容（配合版本锁定）。')
@@ -2176,6 +2242,55 @@ async function __beSwitch(k){
  const r=await api('/api/backend-switch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({backend:k})}).catch(()=>({ok:false}));
  if(r&&r.ok){toast('已切换到 '+((B.backends||{})[k]||{}).title+'；启动结果见状态页');setTimeout(function(){load();},600);}
  else toast('切换失败：'+(r&&r.error||'未知'),false);
+}
+// 外部 OneBot 设置卡片（WP-26b）：保存 / 测试连接 / 地址的前端预检。
+function extUrlBad(u){
+ // 与后端 C.onebot_ws_url_error 同一口径的前端预检：scheme 只认 ws:// 或
+ // wss://、必须有主机、不带用户信息与片段、全文只许可见 ASCII；端口写错
+ // 时 new URL 直接解析失败。真正的校验以后端为准，这里只挡明显没填好的。
+ const s=String(u||'').trim();
+ if(!s)return true;
+ if(!/^ws:\/\//i.test(s)&&!/^wss:\/\//i.test(s))return true;
+ for(let i=0;i<s.length;i++){const c=s.charCodeAt(i);if(c<0x21||c>0x7E)return true;}
+ let p;
+ try{p=new URL(s);}catch(e){return true;}
+ const proto=String(p.protocol||'').toLowerCase();
+ if(proto!=='ws:'&&proto!=='wss:')return true;
+ if(!p.hostname)return true;
+ if(p.username||p.password||p.hash)return true;
+ return false;
+}
+async function extSave(){
+ const B=__BE.data||{};
+ const url=String((document.getElementById('exturl')||{}).value||'').trim();
+ const tok=String((document.getElementById('exttok')||{}).value||'').trim();
+ const media=String((document.getElementById('extmedia')||{}).value||'auto');
+ const body={url:url,media_mode:media};
+ if(tok)body.token=tok;
+ const r=await api('/api/external-ws-save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}).catch(()=>({ok:false}));
+ if(!(r&&r.ok)){toast((r&&r.error)||'保存失败',false);return;}
+ toast('已保存');
+ const st=document.getElementById('exttokstate');if(st)st.textContent=(r.token_set?'已设置':'未设置');
+ if(typeof dirtyOff==='function')dirtyOff('extsavebtn');
+ // 已经在用外部协议端时，改了地址或填了令牌就立刻按新设置重连，无需重启
+ if(B.current==='external_ws'&&(url!==String(B.external_url||'')||tok)){
+  await api('/api/ws-reconnect',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'}).catch(()=>({ok:false}));
+  toast('正在按新设置重新连接');
+ }
+ setTimeout(function(){load();},600);
+}
+async function extTest(){
+ const url=String((document.getElementById('exturl')||{}).value||'').trim();
+ const tok=String((document.getElementById('exttok')||{}).value||'').trim();
+ const r=await api('/api/onebot-test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:url,token:tok})}).catch(()=>({ok:false}));
+ if(r&&r.ok)toast('连接成功');
+ else toast((r&&r.error)||'连接失败',false);
+}
+async function wsReconnect(){
+ const r=await api('/api/ws-reconnect',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'}).catch(()=>({ok:false}));
+ if(r&&r.ok)toast('已触发重新连接');
+ else toast((r&&r.error)||'重连失败',false);
+ setTimeout(function(){load();},800);
 }
 
 async function vPersonas(){
@@ -6496,6 +6611,18 @@ def proxy_post(host, port, path, body, token="", timeout=30):
         conn.close()
 
 
+def _ext_url_display(url):
+    """外部协议端地址的展示形式（WP-26b）：scheme://host[:port]+路径，去掉
+    查询串与用户信息——查询串里可能带访问令牌，绝不原样回显。与 daemon 的
+    WSClient._safe_url_of（WP-26a R1）同一份逻辑，这里直接调它；解析不了回
+    空串，宁可不显示也不回带令牌的原文。"""
+    try:
+        import qq_daemon as QD
+    except Exception:
+        return ""
+    return QD.WSClient._safe_url_of(str(url or "").strip()) or ""
+
+
 # ---- ZCode 沙箱来源跨域（设置键 ui_allow_sandbox_cors，默认开；跨域仍只放行沙箱来源）----
 # 侧栏试验插件（qq-bot-sidebar-test）把管理台页面本身当插件页返回，页面脚本
 # 要从 ZCode 沙箱来源跨域调本机管理台接口。开关开着且请求带 Origin 时按
@@ -7691,7 +7818,13 @@ class UiHandler(BaseHTTPRequestHandler):
                 "qq_version": str(qq_ver or ""),
                 "qq_locked": S.qq_update_block_active(),
                 "napcat_installed": napcat_on,
-                "version_lock_cfg": bool(cfg.get("qq_version_lock", True))})
+                "version_lock_cfg": bool(cfg.get("qq_version_lock", True)),
+                # 外部协议端（WP-26b）：框架管理页新卡片与状态页「外部协议端」
+                # 卡片的三个取值都从这一份回包来。地址只回去掉查询串的展示
+                # 形式；令牌只报是否已设置，绝不回显
+                "external_url": _ext_url_display(cfg.get("onebot_ws_url")),
+                "external_token_set": bool(S.read_token_file("ws_token")),
+                "external_media_mode": str(cfg.get("onebot_media_mode") or "auto")})
         if u.path == "/api/zcode-status":
             running = qq_proctree.is_running("ZCode.exe")
             cfg = C.load_app_config()
@@ -7775,11 +7908,153 @@ class UiHandler(BaseHTTPRequestHandler):
             if pb == "llonebot" and not S.llonebot_installed(cfg):
                 return self._reply(200, {"ok": False,
                                          "error": "LLOneBot 未安装：先在下方安装"})
+            switch_token = ""
+            switch_url = None        # 请求体带了 url（页面把输入框里的现值随请求带上）时才不是 None
+            switch_mm = None
+            if pb == "external_ws":
+                # 外部协议端（WP-26b）：地址校验必须加在停组件之前——
+                # external_ws 已在注册表里，走到这里就意味着马上要停组件；
+                # 地址没填好时一个组件都不许动。请求体带非空 ws_token 时先过
+                # 字符校验（同样在停组件之前拒绝）。
+                _u = str(cfg.get("onebot_ws_url") or "").strip()
+                if "url" in body:
+                    # 页面上「填了地址、还没点保存就点切换」是常见走法：带了
+                    # 就以请求里的为准，切换时一并存下（不必先去点保存）
+                    _u = str(body.get("url") or "").strip()
+                if not _u or C.onebot_ws_url_error(_u):
+                    return self._reply(
+                        200, {"ok": False,
+                              "error": "先在「外部 OneBot 设置」里填好地址"})
+                if "media_mode" in body:
+                    switch_mm = str(body.get("media_mode") or "").strip().lower()
+                    if switch_mm not in ("auto", "base64", "file"):
+                        return self._reply(
+                            400, {"ok": False,
+                                  "error": "富媒体方式只支持 auto / base64 / file"})
+                _t = str(body.get("ws_token") or "").strip()
+                if _t and any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in _t):
+                    return self._reply(
+                        400, {"ok": False,
+                              "error": "OneBot WebSocket 令牌只允许可打印 ASCII 字符"})
+                switch_token = _t
+                switch_url = _u
             S.power_off(cfg, include_napcat=True)
             cfg["protocol_backend"] = pb
+            if switch_url is not None:
+                cfg["onebot_ws_url"] = switch_url
+            if switch_mm is not None:
+                cfg["onebot_media_mode"] = switch_mm
             C.save_app_config(cfg)
+            token_err = ""
+            if switch_token:
+                # 令牌在「停组件 → 保存配置」之后、「按新框架启动」之前写入
+                # ws_token 文件（单一令牌源不变，daemon 启动时读现值）。
+                # 没写成也不让整机停在「已停」：照常按新框架启动（用的是原来
+                # 的令牌，多半连不上），把失败如实带回给页面
+                try:
+                    S.write_token_file("ws_token", switch_token)
+                except OSError:
+                    token_err = "访问令牌写入失败（数据目录不可写？）"
             notes = S.power_on(cfg)
-            return self._reply(200, {"ok": True, "backend": pb, "notes": notes})
+            resp = {"ok": True, "backend": pb, "notes": notes}
+            if token_err:
+                resp["token_error"] = token_err
+            return self._reply(200, resp)
+        if u.path == "/api/external-ws-save":
+            # 外部 OneBot 设置卡片的保存入口（WP-26b）。三项要么全存要么全不
+            # 存：地址与富媒体方式存 app_config（两键 WP-26a 已登记进
+            # DEFAULT_CONFIG），令牌只在当前后端是 external_ws 时写 ws_token
+            # 文件。令牌只写不读：应答与日志都不回显令牌；地址只回去掉查询串
+            # 的展示形式。token 键缺席或空串＝没填，不动令牌。
+            cfg = C.load_app_config()
+            url = str(body.get("url") or "").strip()
+            if url:
+                err = C.onebot_ws_url_error(url)
+                if err:
+                    return self._reply(200, {"ok": False, "error": err})
+            mm = None
+            if "media_mode" in body:
+                mm = str(body.get("media_mode") or "").strip().lower()
+                if mm not in ("auto", "base64", "file"):
+                    return self._reply(
+                        200, {"ok": False,
+                              "error": "富媒体方式只能是 自动 / 内嵌 / 文件路径"})
+            tok = str(body.get("token") or "").strip()
+            if tok:
+                if S.protocol_backend(cfg) != "external_ws":
+                    return self._reply(
+                        200, {"ok": False,
+                              "error": "先切换到外部 OneBot 再填访问令牌"})
+                if any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in tok):
+                    return self._reply(
+                        200, {"ok": False,
+                              "error": "OneBot WebSocket 令牌只允许可打印 ASCII 字符"})
+            if tok:
+                # 先写令牌再存配置：写失败时配置保持原样（三项全不存）
+                try:
+                    S.write_token_file("ws_token", tok)
+                except OSError:
+                    return self._reply(
+                        200, {"ok": False,
+                              "error": "访问令牌写入失败（数据目录不可写？）"})
+            cfg["onebot_ws_url"] = url
+            if mm is not None:
+                cfg["onebot_media_mode"] = mm
+            C.save_app_config(cfg)
+            return self._reply(200, {
+                "ok": True,
+                "token_set": bool(S.read_token_file("ws_token")),
+                "url": _ext_url_display(url)})
+        if u.path == "/api/onebot-test":
+            # 测试连接（WP-26b）：用表单里的现值（没保存的也可以）与外部协议
+            # 端握一次手——只握手、不发任何动作、总时限 8 秒、结束一律 close()。
+            # 不写任何文件；应答与日志里都没有地址查询串与令牌。失败原因用
+            # WP-26a 的错误分类表（ws_error_kind）与界面短语（ws_error_phrase）。
+            import qq_daemon as QD
+            url = str(body.get("url") or "").strip()
+            tok = str(body.get("token") or "").strip()
+            err = C.onebot_ws_url_error(url)
+            if err:
+                return self._reply(200, {"ok": False, "error_kind": "config",
+                                         "error": err})
+            box = {}
+            done = threading.Event()
+            ws = QD.WSClient(url, tok, on_status=lambda st, detail: None)
+
+            def _probe():
+                try:
+                    ws.connect()      # 只握手：connect 返回即 connected
+                    box["ok"] = True
+                except BaseException as e:
+                    box["exc"] = e
+                finally:
+                    try:
+                        ws.close()
+                    except Exception:
+                        pass
+                    done.set()
+
+            threading.Thread(target=_probe, daemon=True).start()
+            if not done.wait(8.0):
+                try:
+                    ws.close()
+                except Exception:
+                    pass
+                return self._reply(200, {"ok": False, "error_kind": "timeout",
+                                         "error": S.ws_error_phrase("timeout")})
+            if box.get("ok"):
+                return self._reply(200, {"ok": True})
+            kind = QD.ws_error_kind(box.get("exc")) or "handshake"
+            return self._reply(200, {"ok": False, "error_kind": kind,
+                                     "error": S.ws_error_phrase(kind)})
+        if u.path == "/api/ws-reconnect":
+            # 通知 daemon 按当前设置重连外部协议端（改地址/令牌后无需重启组件；
+            # daemon 端 POST /ws-reconnect 是 WP-26a 加的带控制令牌路由）
+            r = proxy_post("127.0.0.1", _daemon_port(), "/ws-reconnect", {},
+                           token=read_const(TOKEN_PATH))
+            if isinstance(r, dict) and r.get("ok"):
+                return self._reply(200, {"ok": True})
+            return self._reply(200, {"ok": False, "error": "消息管道没有在运行"})
         if u.path == "/api/llonebot-install-path":
             # 从本地 zip 安装（在线下载被卡时的手动路径）
             cfg = C.load_app_config()

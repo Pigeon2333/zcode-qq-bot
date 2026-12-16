@@ -71,9 +71,11 @@ def http_json(port, method, path, body=None, timeout=6, headers=None):
 
 
 def read_token_file(name):
+    # ValueError：文件内容不是合法 UTF-8（手工改坏）时也按「没有令牌」处理，
+    # 不让调用方（管理台接口、拉起组件的流程）因为一个坏文件整条出错
     try:
         return (C.DATA_ROOT / name).read_text(encoding="utf-8").strip()
-    except OSError:
+    except (OSError, ValueError):
         return ""
 
 
