@@ -42,6 +42,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import qq_anthropic
 import qq_commands
 import qq_common as C
 import qq_evolved
@@ -427,7 +428,12 @@ def _cooldown_sec(detail):
     # 内容安全过滤拒绝（平台审核拦下这一条消息的输入或输出）是单条消息的问题，
     # 不是模型不可用：不冷却。按默认 5 分钟冷却会让主模型对所有群静默降级到
     # 备用模型（等于换了嗓音），而真正的处置只是换下一个候选重试
-    if "敏感内容" in d or "contentfilter" in d.lower() or "sensitive" in d.lower():
+    # moderation：Anthropic Messages 形状的审核拒绝是英文文案（WP-27a；经
+    # qq_anthropic.from_anthropic 转成「<type>: <message>」后没有上面三个锚点，
+    # 会按默认冷却 5 分钟——只有它一家时，一条被拒的消息就让整条链静默 5
+    # 分钟）。文案取值没有对真实服务端验证过（见 qq_anthropic.py 模块注释）
+    if "敏感内容" in d or "contentfilter" in d.lower() or "sensitive" in d.lower() \
+            or "moderation" in d.lower():
         return 0
     if "套餐" in d and "失效" in d:
         return 1800
@@ -1041,30 +1047,48 @@ def glm_chat(model, messages, timeout=40, extra_body=None, key=None):
     _prefix = (u.path or "").rstrip("/")
     if _prefix and not path.startswith(_prefix):
         path = _prefix + path
-    body = json.dumps({
+    body = {
         "model": model,
         "messages": messages,
         "temperature": 0.85,
         "max_tokens": 600,
         **(extra_body or {}),
-    }).encode("utf-8")
-    conn = _api_conn(u.hostname, port, scheme, timeout)
-    try:
+    }
+    # 自报 UA：opencode 文档明确禁止通用 SDK/HTTP 库名
+    ua = "zcode-qq-bot/%s" % C.APP_VERSION
+    # Anthropic Messages 形状（WP-27a）：仅这一类供应商换请求体、请求头
+    # （qq_anthropic 转换；不带会话头）与应答形状；其余供应商的请求体、
+    # 请求头、应答一个字不变。
+    _anth = qq_anthropic.is_anthropic(provider)
+    if _anth:
+        body = json.dumps(qq_anthropic.to_anthropic(body)).encode("utf-8")
+        headers = qq_anthropic.headers(cred, ua)
+    else:
+        body = json.dumps(body).encode("utf-8")
         headers = {
             "Content-Type": "application/json",
             "Authorization": "Bearer " + cred,
-            # 自报 UA：opencode 文档明确禁止通用 SDK/HTTP 库名
-            "User-Agent": "zcode-qq-bot/%s" % C.APP_VERSION,
+            "User-Agent": ua,
         }
         # OpenCode Go 路由要求稳定会话 ID（同会话复用可命中 prompt 缓存）。
         # 进程内固定 ID：单机器人单实例场景足够，且不含任何用户消息内容。
         if C.provider_needs_session(provider):
             headers["x-opencode-session"] = _OPENCODE_SESSION
+    conn = _api_conn(u.hostname, port, scheme, timeout)
+    try:
         conn.request("POST", path, body=body, headers=headers)
         resp = conn.getresponse()
-        return resp.status, json.loads(resp.read().decode("utf-8"))
+        data = json.loads(resp.read().decode("utf-8"))
     finally:
         conn.close()
+    # Anthropic 的应答转回 OpenAI 形状再返回（正文/finish_reason/用量）；
+    # 返回值仍是 (status, data) 二元组（glm_chat 的既有契约，call_glm_with_
+    # fallback 与识图等直调方按它解包，一律不改）。非 JSON 应答的
+    # ValueError 在上面 json.loads 处照旧抛出，链式调用的网络类异常家族
+    # 接得住；to_anthropic 的校验 ValueError 同理换下一候选。
+    if _anth:
+        return resp.status, qq_anthropic.from_anthropic(resp.status, data, model)
+    return resp.status, data
 
 
 def _order_candidates(cands, route="reply"):

@@ -289,13 +289,20 @@ API_PROVIDERS = {
     "commandcode": {"label": "CommandCode",
                     "base": "https://api.commandcode.ai/provider/v1",
                     "path": "/chat/completions"},
+    # Anthropic（WP-27a）：唯一不是 OpenAI 兼容形状的预设供应商——接口形状
+    # 用 shape 字段标注（provider_shape / qq_anthropic.is_anthropic 判）。
+    # Messages 接口：POST /v1/messages（官方 SDK
+    # resources_messages_messages.py:1310），必填 max_tokens，认证见
+    # qq_anthropic.headers。
+    "anthropic": {"label": "Anthropic", "base": "https://api.anthropic.com",
+                  "path": "/v1/messages", "shape": "anthropic"},
 }
 
-# 各供应商的默认模型链型号（WP-27b）：仅「模型链文件缺失/为空 且 主 Key 是
-# 该供应商」时用作默认链（见 qq_bot_agent.default_chain）。只登记已对官方
-# 文档核对过现行型号的两家（主会话 2026-12-14 核对，出处见 WP-27b 派单
-# 附录）；OpenAI / Grok / Gemini / OpenCode / CommandCode 官方页面核不到，
-# 不登记＝这几家维持旧的回退链。
+# 各供应商的默认模型链型号（WP-27b；anthropic 一条为 WP-27a 加）：仅「模型
+# 链文件缺失/为空 且 主 Key 是该供应商」时用作默认链（见
+# qq_bot_agent.default_chain）。只登记已对官方文档或官方 SDK 留档核对过
+# 现行型号的几家（出处与核对日期见各自注释）；OpenAI / Grok / Gemini /
+# OpenCode / CommandCode 官方页面核不到，不登记＝这几家维持旧的回退链。
 PROVIDER_DEFAULT_MODELS = {
     # DeepSeek 官方「模型与价格」页（api-docs.deepseek.com/quick_start/
     # pricing，2026-12-14 核）：现列 deepseek-flash（V4.1-Flash，支持思考/
@@ -306,6 +313,11 @@ PROVIDER_DEFAULT_MODELS = {
     # 现列 kimi-k3.1-pro / kimi-k3.1-pro-highspeed / kimi-k3；K2 系列在
     # 「已下线」一节。
     "kimi": ["kimi-k3.1-pro-highspeed", "kimi-k3.1-pro"],
+    # Anthropic（WP-27a）：官方 SDK 的型号清单本地留档（refs\
+    # anthropic_sdk_models\types_model.py:10-11；SDK main 分支，2026-12-13
+    # 取）：小档 haiku、中档 sonnet。官方文档站本机网络不可达，以留档
+    # 清单为准（未对真实服务端验证过各型号的输出上限）。
+    "anthropic": ["claude-haiku-5-5", "claude-sonnet-5-5"],
 }
 
 # 各供应商的密钥环境变量（WP-27b）：glm_key 的「环境变量优先」从智谱一家
@@ -405,6 +417,12 @@ def provider_endpoint(provider, base_url=""):
         if b.endswith(_suf):
             b = b[:-len(_suf)].rstrip("/")
             break
+    # Anthropic 形状（WP-27a）：完整 /v1/messages 地址贴进来也当作「贴了
+    # 完整接口地址」纠偏（与上面 /chat/completions 同一个做法）；别的供应
+    # 商不认这个后缀，纠偏规则不动。剥完若落到裸 /v1，交给下面的版本段
+    # 判定统一处理（anthropic 的规范 base 不含版本段，会剥掉）。
+    if p and p.get("shape") == "anthropic" and b.endswith("/messages"):
+        b = b[:-len("/messages")].rstrip("/")
     # 裸 /v1 只在「内置供应商且其规范 base 不含版本段」时才剥——内置 path
     # 通常已含 /v1（如 kimi 的 /v1/chat/completions）。custom 一律保留用户的
     # /v1：OpenAI SDK 惯例 base_url 就带 /v1，剥掉会 404。
@@ -418,6 +436,16 @@ def provider_endpoint(provider, base_url=""):
     if b:
         return b, "/chat/completions"
     return API_PROVIDERS["zhipu"]["base"], API_PROVIDERS["zhipu"]["path"]
+
+
+def provider_shape(provider):
+    """供应商 → 接口形状（WP-27a）：API_PROVIDERS 条目里登记了 shape 就
+    返回它，否则 "openai"（现有 9 家与 custom 都是 OpenAI 兼容；当前登记
+    了 anthropic 形状的只有 anthropic 一家，qq_anthropic.is_anthropic 与
+    本函数 == "anthropic" 等价）。归一口径 strip + lower 与 load_api_keys
+    / env_key 一致。"""
+    p = API_PROVIDERS.get(str(provider or "").strip().lower())
+    return str(p.get("shape") or "openai") if p else "openai"
 
 
 def provider_needs_session(provider):

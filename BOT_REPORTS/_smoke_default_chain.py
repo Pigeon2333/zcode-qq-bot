@@ -27,7 +27,7 @@
      「与基线页面逐字节相同」那半条只有带 --base 才跑（C11-7/C11-8）。同一张
      密钥卡里的说明文字按派单第五节改掉了型号名举例，整卡逐字节对照不可能
      成立——对照前把两边的说明句各自归一化成占位符，其余字节差异照样能抓住
-  C12 密钥页说明文字不再出现任何型号名举例；新手引导那句文字未动；页面无 Anthropic
+  C12 密钥页说明文字不再出现任何型号名举例；新手引导那句文字未动；页面上有 Anthropic（WP-27a 起）
   C13 导入即默认链：模块级的 RT 在 import 那一刻就要拿到默认链（子进程里验：
      先放好「主 Key 是 DeepSeek」的密钥文件再 import，不等任何 reload_chain）
 
@@ -283,9 +283,11 @@ def t_c3(chk):
     got_c = A._chain_candidates()
     chk("C3c 主 Key 是 DeepSeek：_chain_candidates 每条解析出主密钥（kid=条目 id、provider 正确）",
         got_c == exp, repr(got_c)[:300])
-    chk("C3d PROVIDER_DEFAULT_MODELS 与派单 3.1 逐字一致（只登记 DeepSeek、Kimi 两家）",
+    # 12-16 WP-27a 合入后表里多了 Anthropic 一条（型号取自官方 SDK 留档）
+    chk("C3d PROVIDER_DEFAULT_MODELS 与派单 3.1 加 WP-27a 逐字一致（DeepSeek、Kimi、Anthropic 三家）",
         tbl == {"deepseek": ["deepseek-flash", "deepseek-v4-pro"],
-                "kimi": ["kimi-k3.1-pro-highspeed", "kimi-k3.1-pro"]},
+                "kimi": ["kimi-k3.1-pro-highspeed", "kimi-k3.1-pro"],
+                "anthropic": ["claude-haiku-5-5", "claude-sonnet-5-5"]},
         repr(tbl)[:200])
     # 供应商名归一（独立审查的变异 VA 逃逸后 12-16 补）：密钥池里手写成
     # 大写 / 带空白的供应商照样命中默认表
@@ -305,14 +307,23 @@ def t_c4(chk):
         not err and got == [{"model": m, "key": "k_k"} for m in kimi_models],
         err or repr(got)[:200])
     ok, detail = True, []
-    for prov in ("anthropic", "openai", "grok", "gemini", "custom"):
+    for prov in ("openai", "grok", "gemini", "custom"):
         keys_file([keyent("k_x", prov, FAKE_X)], primary="k_x")
         err, got = dchain()
         if err or got != FB or not all(isinstance(x, str) for x in (got or [])):
             ok = False
             detail.append("%s:%s%.60r" % (prov, err, got))
-    chk("C4b 主 Key 是 anthropic/openai/grok/gemini/custom：回退智谱链（这几家没登记默认型号）",
+    chk("C4b 主 Key 是 openai/grok/gemini/custom：回退智谱链（这几家没登记默认型号）",
         ok, "；".join(detail)[:200])
+    # 12-16 WP-27a 起 Anthropic 也登记了默认型号：与 DeepSeek / Kimi 同一规则
+    an_models = tbl.get("anthropic") or []
+    keys_file([keyent("k_an", "anthropic", FAKE_X)], primary="k_an")
+    del_path(A.MODEL_CHAIN_PATH)
+    err, got = dchain()
+    chk("C4c 主 Key 是 Anthropic：默认链与表一致且绑定主密钥条目",
+        not err and bool(an_models)
+        and got == [{"model": m, "key": "k_an"} for m in an_models],
+        err or repr(got)[:200])
 
 
 def t_c5(chk):
@@ -575,8 +586,8 @@ def t_c10(chk):
         except ValueError:
             j = {}
         ek = j.get("env_keys", "MISSING")
-        chk("C10a /admin/status 的 env_keys：恰好列出设了变量的两家（界面上还没有的 anthropic 不列）",
-            st == 200 and ek == ["deepseek", "kimi"], "status=%s ek=%r" % (st, ek))
+        chk("C10a /admin/status 的 env_keys：恰好列出设了变量的三家（anthropic 自 WP-27a 起在界面上）",
+            st == 200 and ek == ["deepseek", "kimi", "anthropic"], "status=%s ek=%r" % (st, ek))
         leaks = [v for v in (FAKE_ENV_DS, FAKE_ENV_KIMI, FAKE_ENV_AN) if v in raw]
         chk("C10b /admin/status 应答任何地方都不出现密钥的值", not leaks,
             "泄漏：%s" % ("；".join(leaks) or "无"))
@@ -789,8 +800,8 @@ def t_c12(scripts_dir, chk):
         "出现 %d 次" % n_guide)
     m = re.search(r"<script>(.*)</script>", src, re.S)
     page = m.group(1) if m else ""
-    chk("C12c 页面上没有 Anthropic（界面上此刻没有这一家）",
-        "anthropic" not in page.lower(), "页面脚本里出现了 anthropic 字样")
+    chk("C12c 页面上有 Anthropic（WP-27a 起密钥页的供应商下拉里有这一家）",
+        "anthropic" in page.lower(), "页面脚本里没有 anthropic 字样")
 
 
 # ---------------------------------------------------------------- 变异

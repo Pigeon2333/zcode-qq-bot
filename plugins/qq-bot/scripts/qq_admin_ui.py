@@ -995,7 +995,7 @@ async function vStatus(){
   +'<div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button class="act" onclick="wizardSave()">保存</button>'
   +'<span class="k">保存后，若上面还有「!」项，先按提示补齐，再做第 2 步</span></div>'
   +'<div class="k" style="margin:12px 0 4px;font-weight:600">第 2 步 · 填 API Key（智谱 或 DeepSeek）</div>'
-  +'<div class="k">到「设置 → 模型与消耗 → API Key」：粘贴 Key 点添加（智谱 Key 供应商留「智谱」，DeepSeek Key 选「DeepSeek」，模型链已预置两家默认模型）。智谱有免费额度够日常聊天；DeepSeek 便宜量足。也支持 Kimi / OpenAI / Grok / Gemini / 自定义（详见「设置 → 模型与消耗」）。</div>'
+  +'<div class="k">到「设置 → 模型与消耗 → API Key」：粘贴 Key 点添加（智谱 Key 供应商留「智谱」，DeepSeek Key 选「DeepSeek」，模型链已预置两家默认模型）。智谱有免费额度够日常聊天；DeepSeek 便宜量足。也支持 Kimi / OpenAI / Grok / Gemini / Anthropic / 自定义（详见「设置 → 模型与消耗」）。</div>'
   +'<div class="k" style="margin:12px 0 4px;font-weight:600">第 3 步 · 启动并扫码</div>'
   +'<div class="k">回本页点「启动机器人」→ 会自动弹出 NapCat 登录页 → 用<b>机器人那个 QQ 号</b>扫码。登录页若要求填「登录密钥 / Token」：回本页「NapCat 登录密钥」卡片点<b>「打开登录页（免密钥）」</b>直接进（密钥自动从 NapCat 配置读取，也能一键复制）。登录成功后，把机器人拉进群或私聊它，@它说句话试试。第一条回复到了，就全部完成了🎉</div>'
   +'<div class="k" style="margin-top:10px;border-top:1px solid var(--line);padding-top:8px">常见卡点：①登录页没弹出→看本页启动日志；②登录页要密钥→用「打开登录页（免密钥）」；③扫码后 WebUI 又要求登录→NapCat 换新密钥了，回「NapCat 登录密钥」卡片点「刷新」；④机器人不回→确认群里没被「暂停回应」、Key 有效。更多说明见 README（github.com/Pigeon2333/zcode-qq-bot）</div></div>'
@@ -2924,14 +2924,14 @@ function stKeys(c,keysL,envKeys,provLabels){
  // envLine 为空串，页面输出与从前逐字节相同
  const envLine=(envKeys||[]).length?'<div class="k" style="margin-top:6px">以下供应商的密钥来自环境变量：'+(envKeys||[]).map(x=>esc((provLabels||{})[x]||x)).join('、')+'（不显示在下面的列表里；改了环境变量要重启应用才生效）</div>':'';
  return `
- <div class="card"><div class="k">API Key（各供应商官网注册获取；支持智谱、DeepSeek、Kimi、OpenAI、Grok、Gemini、自定义。多个 Key 时选一个「主」——模型链未指定 Key 的条目都用主 Key，模型链每行可在「模型管理」单独指定。生图与联网搜索目前仅支持智谱 Key）</div>${envLine}
+ <div class="card"><div class="k">API Key（各供应商官网注册获取；支持智谱、DeepSeek、Kimi、OpenAI、Grok、Gemini、Anthropic、自定义。多个 Key 时选一个「主」——模型链未指定 Key 的条目都用主 Key，模型链每行可在「模型管理」单独指定。生图与联网搜索目前仅支持智谱 Key）</div>${envLine}
   <div style="margin-top:10px">${keysL.map(k=>`<div class="row">
    <label style="margin:0;flex:none;white-space:nowrap"><input type="radio" name="primkey" ${k.primary?'checked':''} onchange="setPrimary('${esc(k.id)}')"> 主</label>
    <span class="badge" style="flex:none;background:var(--tint);color:var(--dim)">${esc(k.provider_label||'未设置供应商')}</span>
    <input value="${esc(k.label||'')}" data-kid="${esc(k.id)}" style="flex:1" onchange="renameKey('${esc(k.id)}',this)">
    <span class="mono" style="flex:none;width:150px">${esc(k.mask||'')}${k.base_url?'<br><span class="k mono" style="font-size:11px">'+esc(k.base_url)+'</span>':''}</span>
    <select class="mini" style="flex:none;width:96px" title="该 Key 的供应商" onchange="setKeyProvider('${esc(k.id)}',this.value)">
-    <option value="zhipu"${k.provider!=='deepseek'&&k.provider!=='kimi'&&k.provider!=='openai'&&k.provider!=='grok'&&k.provider!=='gemini'&&k.provider!=='opencode'&&k.provider!=='commandcode'&&k.provider!=='custom'?' selected':''}>智谱</option>
+    <option value="zhipu"${k.provider!=='deepseek'&&k.provider!=='kimi'&&k.provider!=='openai'&&k.provider!=='grok'&&k.provider!=='gemini'&&k.provider!=='opencode'&&k.provider!=='commandcode'&&k.provider!=='anthropic'&&k.provider!=='custom'?' selected':''}>智谱</option>
     <option value="deepseek"${k.provider==='deepseek'?' selected':''}>DeepSeek</option>
     <option value="kimi"${k.provider==='kimi'?' selected':''}>Kimi</option>
     <option value="openai"${k.provider==='openai'?' selected':''}>OpenAI</option>
@@ -2939,12 +2939,13 @@ function stKeys(c,keysL,envKeys,provLabels){
     <option value="gemini"${k.provider==='gemini'?' selected':''}>Gemini</option>
     <option value="opencode"${k.provider==='opencode'?' selected':''}>OpenCode</option>
     <option value="commandcode"${k.provider==='commandcode'?' selected':''}>CommandCode</option>
+    <option value="anthropic"${k.provider==='anthropic'?' selected':''}>Anthropic</option>
     <option value="custom"${k.provider==='custom'?' selected':''}>自定义</option>
    </select>
    <button class="act ghost danger" onclick="delKey('${esc(k.id)}')">删除</button></div>`).join('')||'<i class="k">尚未配置任何 Key</i>'}</div>
   <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
    <input id="nklabel" placeholder="备注，如：企业/个人" style="width:120px">
-   <select id="nkprov" class="mini" style="width:118px" onchange="document.getElementById('nkbase').style.display=this.value==='custom'?'':'none'">
+   <select id="nkprov" class="mini" style="width:118px" onchange="var v=this.value;document.getElementById('nkbase').style.display=(v==='custom'||v==='anthropic')?'':'none';document.getElementById('nkbase').placeholder=v==='anthropic'?'接口地址：留空用官方地址；可填中转或自建反代地址':'Base URL，如 https://api.xxx.com/v1'">
     <option value="zhipu">智谱</option>
     <option value="deepseek">DeepSeek</option>
     <option value="kimi">Kimi</option>
@@ -2953,12 +2954,13 @@ function stKeys(c,keysL,envKeys,provLabels){
     <option value="gemini">Gemini</option>
     <option value="opencode">OpenCode</option>
     <option value="commandcode">CommandCode</option>
+    <option value="anthropic">Anthropic</option>
     <option value="custom">自定义兼容</option>
    </select>
    <input id="nkbase" placeholder="Base URL，如 https://api.xxx.com/v1" style="flex:1;min-width:200px;display:none">
    <input id="nkval" type="password" placeholder="粘贴 API Key" style="flex:1;min-width:180px">
    <button class="act" onclick="addKey()">添加 Key</button></div>
-  <div class="k" style="margin-top:6px">预制供应商（OpenAI 兼容）：智谱、DeepSeek、Kimi、OpenAI、Grok、Gemini、自定义（填 Base URL，禁止内网地址）、OpenCode（Go/Go Plus/Go Teams 三套餐共用一套配置；Base URL 留空）、CommandCode（commandcode.ai，模型 ID 带厂商前缀）。智谱/DeepSeek/Kimi 国内直连；OpenAI/Grok/Gemini 需在下方配置 API 代理后使用。主 Key = 未指定条目默认用的 Key，可为任意供应商；生图和联网搜索目前仅支持智谱 Key。Key 仅存本机数据目录，列表仅显示掩码。</div>
+  <div class="k" style="margin-top:6px">预制供应商（OpenAI 兼容）：智谱、DeepSeek、Kimi、OpenAI、Grok、Gemini、自定义（填 Base URL，禁止内网地址）、OpenCode（Go/Go Plus/Go Teams 三套餐共用一套配置；Base URL 留空）、CommandCode（commandcode.ai，模型 ID 带厂商前缀）。Anthropic（Anthropic 接口格式，可填中转地址）。智谱/DeepSeek/Kimi 国内直连；OpenAI/Grok/Gemini 需在下方配置 API 代理后使用。主 Key = 未指定条目默认用的 Key，可为任意供应商；生图和联网搜索目前仅支持智谱 Key。Key 仅存本机数据目录，列表仅显示掩码。</div>
   <div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
    <span class="k" style="flex:none">API 代理（可选）</span>
    <input id="apiproxy" value="${esc(String(c.api_proxy||''))}" style="width:240px" placeholder="http://127.0.0.1:7890（Clash 等本地代理）" onchange="saveKV('/api/app-config',{api_proxy:this.value.trim()},'API 代理已保存（即时生效；留空=直连）')">
@@ -3833,7 +3835,12 @@ async function setKeyProvider(id,prov){
  if(prov==='custom'){
   base_url=await dlgPrompt({title:'自定义供应商',body:'填写 OpenAI 兼容 Base URL（http/https，禁止内网地址）：',placeholder:'https://api.xxx.com/v1',okText:'保存'});
   if(!base_url){load();return}}
- const r=await saveKV('/api/keys/rename',{id,provider:prov,base_url},'该 Key 供应商已改为 '+(prov==='zhipu'?'智谱':(prov==='deepseek'?'DeepSeek':'自定义')));
+ else if(prov==='anthropic'){
+  // Anthropic（WP-27a）：接口地址选填——填了走中转 / 自建反代，留空用官方地址。
+  // 点「取消」才是放弃修改（dlgPrompt 取消回 null、留空点确认回空串）
+  base_url=await dlgPrompt({title:'Anthropic 接口地址',body:'可填中转或自建反代地址（http/https，禁止内网地址）；留空用官方地址：',placeholder:'留空用官方地址',okText:'保存'});
+  if(base_url===null){load();return}}
+ const r=await saveKV('/api/keys/rename',{id,provider:prov,base_url},'该 Key 供应商已改为 '+(prov==='zhipu'?'智谱':(prov==='deepseek'?'DeepSeek':(prov==='anthropic'?'Anthropic':'自定义'))));
  if(r.ok!==false)load()}
 async function delKey(id){
  if(!await dlgConfirm({title:'删除 Key',body:'删除该 Key？模型链中引用它的条目将被自动跳过（可随时重新添加并绑定）。',okText:'删除',danger:true}))return;
@@ -6850,7 +6857,7 @@ class UiHandler(BaseHTTPRequestHandler):
                                 "provider_label": C.API_PROVIDERS.get(
                                     prov, {}).get("label", "自定义"),
                                 "base_url": str(e.get("base_url", ""))[:120]
-                                if prov == "custom" else ""})
+                                if prov in ("custom", "anthropic") else ""})
             return self._reply(200, {"ok": True, "keys": out})
         if u.path == "/api/app-info":
             cfg = C.load_app_config()
@@ -10671,7 +10678,8 @@ class UiHandler(BaseHTTPRequestHandler):
                 provider = str(body.get("provider") or "zhipu").strip().lower()
                 base_url = str(body.get("base_url") or "").strip()[:300]
                 if provider not in ("zhipu", "deepseek", "kimi", "openai",
-                                    "grok", "gemini", "opencode", "commandcode", "custom"):
+                                    "grok", "gemini", "opencode", "commandcode",
+                                    "anthropic", "custom"):
                     return self._reply(400, {"ok": False, "error": "供应商非法"})
                 if provider == "custom":
                     u2 = urllib.parse.urlsplit(base_url)
@@ -10679,6 +10687,14 @@ class UiHandler(BaseHTTPRequestHandler):
                         return self._reply(400, {"ok": False, "error": "自定义供应商需填 Base URL（http/https）"})
                     if not C.safe_api_host(u2.hostname):
                         return self._reply(400, {"ok": False, "error": "Base URL 主机被拒绝（禁止内网/环回地址）"})
+                elif provider == "anthropic" and base_url:
+                    # Anthropic（WP-27a）：接口地址选填（留空用官方地址）；
+                    # 填了就按 custom 同一套校验（协议、主机名、地址闸）。
+                    u2 = urllib.parse.urlsplit(base_url)
+                    if u2.scheme not in ("http", "https") or not u2.hostname:
+                        return self._reply(400, {"ok": False, "error": "接口地址非法（需 http/https）"})
+                    if not C.safe_api_host(u2.hostname):
+                        return self._reply(400, {"ok": False, "error": "接口地址主机被拒绝（禁止内网/环回地址）"})
                 if len(key) < 20 or len(key) > 200 or any(c.isspace() for c in key):
                     return self._reply(400, {"ok": False, "error": "Key 格式非法（20-200字符，无空白）"})
                 if len(keys) >= 10:
@@ -10688,7 +10704,7 @@ class UiHandler(BaseHTTPRequestHandler):
                                     and str(e["id"])[1:].isdigit()] or [0]) + 1)
                 ent = {"id": nid, "label": label or ("Key " + nid[1:]), "key": key,
                        "provider": provider}
-                if provider == "custom":
+                if provider == "custom" or (provider == "anthropic" and base_url):
                     ent["base_url"] = base_url
                 keys.append(ent)
                 if not primary:
@@ -10714,7 +10730,8 @@ class UiHandler(BaseHTTPRequestHandler):
                     if "provider" in body:
                         prov = str(body.get("provider") or "zhipu").strip().lower()
                         if prov not in ("zhipu", "deepseek", "kimi", "openai",
-                                        "grok", "gemini", "opencode", "commandcode", "custom"):
+                                        "grok", "gemini", "opencode", "commandcode",
+                                        "anthropic", "custom"):
                             return self._reply(400, {"ok": False, "error": "供应商非法"})
                         if prov == "custom":
                             b = str(body.get("base_url") or "").strip()[:300]
@@ -10723,6 +10740,18 @@ class UiHandler(BaseHTTPRequestHandler):
                                     or not C.safe_api_host(u3.hostname):
                                 return self._reply(400, {"ok": False, "error": "自定义供应商 Base URL 非法（需 http/https 公网主机）"})
                             hit[0]["base_url"] = b
+                        elif prov == "anthropic":
+                            # Anthropic（WP-27a）：接口地址选填——填了按 custom
+                            # 同一套校验并保存；没填回落官方地址（清掉旧的）。
+                            b = str(body.get("base_url") or "").strip()[:300]
+                            if b:
+                                u3 = urllib.parse.urlsplit(b)
+                                if u3.scheme not in ("http", "https") or not u3.hostname \
+                                        or not C.safe_api_host(u3.hostname):
+                                    return self._reply(400, {"ok": False, "error": "接口地址非法（需 http/https 公网主机）"})
+                                hit[0]["base_url"] = b
+                            else:
+                                hit[0].pop("base_url", None)
                         else:
                             hit[0].pop("base_url", None)
                         hit[0]["provider"] = prov
