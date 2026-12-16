@@ -2697,15 +2697,17 @@ function __stTabBar(){return '<div style="display:flex;gap:8px;margin-bottom:10p
 function goSettings(tab){__ST_TAB=_ST_TABS.some(x=>x[0]===tab)?tab:'general';__stRemember(__ST_TAB);goTab('settings')}
 function stSec(t){return '<div class="k" style="margin:16px 0 -6px;font-weight:600;letter-spacing:1px">'+t+'</div>'}
 async function vSettings(){
- const [c,rv,kl]=await Promise.all([
+ const [c,rv,kl,ag,pl]=await Promise.all([
   api('/api/app-config').catch(()=>({})),
   api('/api/reply-config').catch(()=>({})),
   api('/api/keys').catch(()=>({keys:[]})),
+  api('/api/agent-status').catch(()=>({ok:false})),
+  api('/api/provider-labels',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'}).catch(()=>({})),
  ]);
  const keysL=kl.keys||[];
  const body=
   __ST_TAB==='model'
-  ?stSec('API Key 与代理')+stKeys(c,keysL)
+  ?stSec('API Key 与代理')+stKeys(c,keysL,ag&&ag.env_keys,pl&&pl.labels)
   +stSec('识图模型（后台识图与看图用）')+stVisionModel(rv)
   +stSec('上下文（每次带多少历史和记忆）')+stLean(rv)+stDyn(rv)+stHist(rv)
   +stSec('同时处理')+stWorkers(c)
@@ -2788,8 +2790,14 @@ function stEnv(c){return `
     <input type="number" min="1" max="365" value="${c.logs_keep_days||30}" style="width:76px" onchange="saveKVLoad('/api/app-config',{logs_keep_days:Math.max(1,Math.min(365,parseInt(this.value)||30))},'日志保留天数已更新')"><span class="k">天（1–365；默认 30）</span></div>
   </div>
   <div class="k" style="margin-top:4px">日志目录改动重启各组件后生效；运行日志页会从新目录读取</div></div></div>`}
-function stKeys(c,keysL){return `
- <div class="card"><div class="k">API Key（各供应商官网注册获取；支持智谱、DeepSeek、Kimi、OpenAI、Grok、Gemini、自定义。多个 Key 时选一个「主」——模型链未指定 Key 的条目都用主 Key，模型链每行可在「模型管理」单独指定。生图与联网搜索目前仅支持智谱 Key）</div>
+function stKeys(c,keysL,envKeys,provLabels){
+ // 环境变量密钥提示（WP-27b）：仅 agent 的 /admin/status 报了非空 env_keys
+ // 才显示；供应商显示名经 /api/provider-labels 同源取（C.API_PROVIDERS 的
+ // label），取不到就显示名字本身。envKeys 不存在（老版本大脑）或为空 →
+ // envLine 为空串，页面输出与从前逐字节相同
+ const envLine=(envKeys||[]).length?'<div class="k" style="margin-top:6px">以下供应商的密钥来自环境变量：'+(envKeys||[]).map(x=>esc((provLabels||{})[x]||x)).join('、')+'（不显示在下面的列表里；改了环境变量要重启应用才生效）</div>':'';
+ return `
+ <div class="card"><div class="k">API Key（各供应商官网注册获取；支持智谱、DeepSeek、Kimi、OpenAI、Grok、Gemini、自定义。多个 Key 时选一个「主」——模型链未指定 Key 的条目都用主 Key，模型链每行可在「模型管理」单独指定。生图与联网搜索目前仅支持智谱 Key）</div>${envLine}
   <div style="margin-top:10px">${keysL.map(k=>`<div class="row">
    <label style="margin:0;flex:none;white-space:nowrap"><input type="radio" name="primkey" ${k.primary?'checked':''} onchange="setPrimary('${esc(k.id)}')"> 主</label>
    <span class="badge" style="flex:none;background:var(--tint);color:var(--dim)">${esc(k.provider_label||'未设置供应商')}</span>
@@ -2823,7 +2831,7 @@ function stKeys(c,keysL){return `
    <input id="nkbase" placeholder="Base URL，如 https://api.xxx.com/v1" style="flex:1;min-width:200px;display:none">
    <input id="nkval" type="password" placeholder="粘贴 API Key" style="flex:1;min-width:180px">
    <button class="act" onclick="addKey()">添加 Key</button></div>
-  <div class="k" style="margin-top:6px">预制供应商（OpenAI 兼容）：智谱、DeepSeek（deepseek-chat / deepseek-reasoner）、Kimi（moonshot-v1-8k…）、OpenAI（gpt-4o 等）、Grok（grok-2 等）、Gemini（gemini-2.0-flash 等）、自定义（填 Base URL，禁止内网地址）、OpenCode（Go/Go Plus/Go Teams 三套餐共用一套配置；Base URL 留空）、CommandCode（commandcode.ai，模型 ID 带厂商前缀如 deepseek/deepseek-v4-flash）。智谱/DeepSeek/Kimi 国内直连；OpenAI/Grok/Gemini 需在下方配置 API 代理后使用。主 Key = 未指定条目默认用的 Key，可为任意供应商；生图和联网搜索目前仅支持智谱 Key。Key 仅存本机数据目录，列表仅显示掩码。</div>
+  <div class="k" style="margin-top:6px">预制供应商（OpenAI 兼容）：智谱、DeepSeek、Kimi、OpenAI、Grok、Gemini、自定义（填 Base URL，禁止内网地址）、OpenCode（Go/Go Plus/Go Teams 三套餐共用一套配置；Base URL 留空）、CommandCode（commandcode.ai，模型 ID 带厂商前缀）。智谱/DeepSeek/Kimi 国内直连；OpenAI/Grok/Gemini 需在下方配置 API 代理后使用。主 Key = 未指定条目默认用的 Key，可为任意供应商；生图和联网搜索目前仅支持智谱 Key。Key 仅存本机数据目录，列表仅显示掩码。</div>
   <div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
    <span class="k" style="flex:none">API 代理（可选）</span>
    <input id="apiproxy" value="${esc(String(c.api_proxy||''))}" style="width:240px" placeholder="http://127.0.0.1:7890（Clash 等本地代理）" onchange="saveKV('/api/app-config',{api_proxy:this.value.trim()},'API 代理已保存（即时生效；留空=直连）')">
@@ -7720,6 +7728,14 @@ class UiHandler(BaseHTTPRequestHandler):
             body = self._body()
         except _BodyError as e:
             return self._reply(e.code, {"ok": False, "error": e.msg})
+        # ---- 只读小端点 ----
+        if u.path == "/api/provider-labels":
+            # 供应商显示名表（WP-27b；密钥页「来自环境变量」提示同源取数：
+            # label 取自 C.API_PROVIDERS，不在页面里写死）。只读、无副作用、
+            # 不含任何密钥
+            return self._reply(200, {"ok": True, "labels": {
+                str(k): str((v or {}).get("label") or k)
+                for k, v in C.API_PROVIDERS.items()}})
         # ---- 框架管理（多协议后端）----
         if u.path == "/api/backend-switch":
             # 切换协议框架：停全部组件（两个协议端都停防残留）→ 改配置 →

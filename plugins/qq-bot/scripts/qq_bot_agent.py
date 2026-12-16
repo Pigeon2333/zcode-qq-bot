@@ -135,6 +135,11 @@ def _run_worker(workdir, task_text, timeout=900):
         _unregister_worker(proc)
 
 API_KEY_PATH = os.path.join(DATA_DIR, "zhipu_api_key")
+# 主 / 备用密钥池。定义放在文件前部而不是 load_api_keys 旁边：模块级的
+# RT = Runtime() 在导入那一刻就要经 default_chain() 读它（WP-27b）——定义在
+# 后面的话导入时抛的 NameError 会被 default_chain 的兜底吞掉，初始链悄悄
+# 退回智谱链，要等启动流程里的 reload_chain() 才改对
+API_KEYS_PATH = os.path.join(DATA_DIR, "api_keys.json")
 PERSONA_COLLECTION_PATH = os.path.join(DATA_DIR, "personas", "collection.json")
 STYLE_PATH = os.path.join(DATA_DIR, "styles", "current_style.md")
 STICKERS_PATH = os.path.join(DATA_DIR, "stickers.json")
@@ -194,7 +199,9 @@ class Runtime:
 
     def __init__(self):
         self.lock = threading.Lock()
-        self.chain = list(FALLBACK_CHAIN)
+        # 初始链：链文件缺失/为空时按主 Key 供应商给默认链（WP-27b）；
+        # 主 Key 是智谱或没有主 Key 条目时与旧的 list(FALLBACK_CHAIN) 逐字相同
+        self.chain = default_chain()
         self.paused = False
         self.cooldowns = {}
         self.processed = 0
@@ -228,6 +235,13 @@ class Runtime:
                     or (isinstance(x, dict) and str(x.get("model", "")).strip())
                     for x in entries):
                 self.chain = entries[:8]
+            else:
+                # 文件缺失/没有有效条目：取默认链（WP-27b）。此前这一支不动
+                # self.chain——默认链开始跟主 Key 走之后，用户换了主 Key 而
+                # 链文件仍为空时，运行态链要跟着变（「立即使用」的锁定按
+                # RT.chain 条目的冷却键算，与实际候选对不上）；链里有条目时
+                # 仍走上面的分支，行为不变
+                self.chain = default_chain()
             self.paused = bool(cfg.get("paused", False))
             # 冷启动默认展示链首为当前模型（处理首条消息后更新为实际值）
             names = [self._entry_model(e) for e in self.chain]
@@ -283,9 +297,6 @@ class Runtime:
     def count_error(self):
         with self.lock:
             self.errors += 1
-
-
-RT = Runtime()
 
 
 def _model_fail_category(exc=None, text="", status=0):
@@ -507,6 +518,43 @@ def load_json_const(path, default):
         _JSON_CACHE["sig"][path] = sig
         _JSON_CACHE["val"][path] = data
     return data
+
+
+def default_chain():
+    """默认模型链（WP-27b「默认链跟主凭证」）：模型链文件缺失 / 为空时用。
+    主 Key（api_keys.json 的 primary 条目）不是智谱时，链换成该供应商登记过
+    的默认型号、每条绑定主 Key 条目的 id；主 Key 是智谱 / custom / 没登记
+    默认型号的供应商，或读文件出任何异常 → 与旧版逐字相同的
+    list(FALLBACK_CHAIN)（纯智谱回退，条目是字符串、走 glm_key() 主 Key）。
+    定义在 load_json_const 之后：模块级的 RT = Runtime() 在 __init__ 里调它，
+    两个名字都必须先于那行定义。"""
+    try:
+        data = load_json_const(API_KEYS_PATH, {})
+        entries = data.get("keys") if isinstance(data, dict) else None
+        pid = str(data.get("primary", "")).strip() \
+            if isinstance(data, dict) else ""
+        ent = None
+        if isinstance(entries, list):
+            for e in entries:
+                if isinstance(e, dict) and e.get("id") == pid:
+                    ent = e
+                    break
+        if not isinstance(ent, dict):
+            return list(FALLBACK_CHAIN)
+        prov = str(ent.get("provider") or "zhipu").strip().lower()
+        models = C.PROVIDER_DEFAULT_MODELS.get(prov)
+        if prov in ("zhipu", "custom") or not models:
+            return list(FALLBACK_CHAIN)
+        return [{"model": m, "key": str(ent.get("id", "")).strip()}
+                for m in models]
+    except Exception:
+        return list(FALLBACK_CHAIN)
+
+
+# RT 的实例化原先在 Runtime 类定义后紧跟（~297 行）；默认链开始跟主 Key 走
+# 之后，__init__ 要调 default_chain()，后者依赖 load_json_const —— 整体下移
+# 到两者都定义之后（期间只有 def/class 与 MH 实例化，无人读 RT）
+RT = Runtime()
 
 
 _ACK_TLS = threading.local()   # .barrier：并行工作线程处理消息期间指向按序确认
@@ -813,10 +861,9 @@ class DaemonClient:
 def glm_key(provider="zhipu"):
     """主 Key（按供应商）：环境变量 > primary 条目 > 同供应商首个 > 旧文件。
     智谱专属功能（生图/联网搜索/视觉兜底）固定取 zhipu。"""
-    if provider == "zhipu":
-        env = os.environ.get("ZHIPU_API_KEY", "").strip()
-        if env:
-            return env
+    env = C.env_key(provider)
+    if env:
+        return env
     data = load_json_const(API_KEYS_PATH, {})
     entries = data.get("keys") if isinstance(data, dict) else None
     pid = str(data.get("primary", "")).strip() if isinstance(data, dict) else ""
@@ -833,9 +880,6 @@ def glm_key(provider="zhipu"):
                 if k:
                     return k
     return read_const(API_KEY_PATH) if provider == "zhipu" else ""
-
-
-API_KEYS_PATH = os.path.join(DATA_DIR, "api_keys.json")
 
 
 def load_api_keys():
@@ -878,7 +922,9 @@ def _chain_candidates():
     cfg = load_json_const(MODEL_CHAIN_PATH, {})
     models = cfg.get("models")
     if not isinstance(models, list) or not models:
-        models = list(FALLBACK_CHAIN)
+        # 链空/文件缺 → 默认链（跟主 Key 供应商走，WP-27b）；主 Key 是智谱
+        # 或没有主 Key 条目时与旧的 list(FALLBACK_CHAIN) 逐字相同
+        models = default_chain()
     keys = load_api_keys()
     cands = []
     for e in models[:8]:
@@ -11932,6 +11978,11 @@ class AdminHandler(BaseHTTPRequestHandler):
         if u.path == "/admin/status":
             snap = RT.snapshot()
             snap["ready"] = any_key_usable()
+            # 环境变量里配了密钥的供应商名单（只有名字，绝不含值；管理台
+            # 密钥页据此提示「来自环境变量」）。只遍历 API_PROVIDERS 里登记
+            # 过的供应商——PROVIDER_KEY_ENV 里界面上还没有的（anthropic，
+            # WP-27a 才加）不列出：用户机器上常本来就设着它的变量
+            snap["env_keys"] = [p for p in C.API_PROVIDERS if C.env_key(p)]
             # 模型调用健康度（连续失败≥3 次→ok=False）：首页告警卡与看门狗
             # 「调不到模型」提醒读它；不含任何密钥
             snap["health"] = MH.snapshot()

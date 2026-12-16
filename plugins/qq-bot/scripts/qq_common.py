@@ -253,6 +253,60 @@ API_PROVIDERS = {
                     "path": "/chat/completions"},
 }
 
+# 各供应商的默认模型链型号（WP-27b）：仅「模型链文件缺失/为空 且 主 Key 是
+# 该供应商」时用作默认链（见 qq_bot_agent.default_chain）。只登记已对官方
+# 文档核对过现行型号的两家（主会话 2026-12-14 核对，出处见 WP-27b 派单
+# 附录）；OpenAI / Grok / Gemini / OpenCode / CommandCode 官方页面核不到，
+# 不登记＝这几家维持旧的回退链。
+PROVIDER_DEFAULT_MODELS = {
+    # DeepSeek 官方「模型与价格」页（api-docs.deepseek.com/quick_start/
+    # pricing，2026-12-14 核）：现列 deepseek-flash（V4.1-Flash，支持思考/
+    # 非思考、看图、100 万上下文）与 deepseek-v4-pro（V4-Pro）；页面上已
+    # 无 deepseek-chat / deepseek-reasoner（旧别名仍被接受）。
+    "deepseek": ["deepseek-flash", "deepseek-v4-pro"],
+    # Kimi 开放平台模型页（platform.kimi.com/docs/models，2026-12-14 核）：
+    # 现列 kimi-k3.1-pro / kimi-k3.1-pro-highspeed / kimi-k3；K2 系列在
+    # 「已下线」一节。
+    "kimi": ["kimi-k3.1-pro-highspeed", "kimi-k3.1-pro"],
+}
+
+# 各供应商的密钥环境变量（WP-27b）：glm_key 的「环境变量优先」从智谱一家
+# 扩到全部供应商，变量名逐家定、按序查看。anthropic 只认 ANTHROPIC_API_KEY
+# （ANTHROPIC_AUTH_TOKEN 是另一种用途的凭证，不认）；custom 不设（没有
+# 环境变量）。仅进程内读，不落文件、不打日志输出值。
+PROVIDER_KEY_ENV = {
+    "zhipu": ("ZHIPU_API_KEY",),
+    "deepseek": ("DEEPSEEK_API_KEY",),
+    "kimi": ("KIMI_API_KEY", "MOONSHOT_API_KEY"),
+    "openai": ("OPENAI_API_KEY",),
+    "grok": ("XAI_API_KEY", "GROK_API_KEY"),
+    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "opencode": ("OPENCODE_API_KEY",),
+    "commandcode": ("COMMANDCODE_API_KEY",),
+    "anthropic": ("ANTHROPIC_API_KEY",),
+}
+
+
+def env_key(provider):
+    """供应商 → 环境变量里的密钥（没有则空串）。按 PROVIDER_KEY_ENV 依次
+    取，去首尾空白；值必须只含可打印 ASCII（0x20–0x7E）否则当作没有；
+    读环境变量抛任何异常都当作没有。只在进程内读：不写文件、不打日志
+    输出值。"""
+    names = PROVIDER_KEY_ENV.get(str(provider or "").strip().lower())
+    if not names:
+        return ""
+    for name in names:
+        try:
+            val = os.environ.get(name)
+        except Exception:
+            continue
+        if not isinstance(val, str):
+            continue
+        val = val.strip()
+        if val and all(0x20 <= ord(ch) <= 0x7E for ch in val):
+            return val
+    return ""
+
 
 def api_host_check(host):
     """API 主机安全校验（带细节）：返回 (ok, reason, ip, err)。
