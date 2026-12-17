@@ -42,6 +42,7 @@
 """
 import argparse
 import base64
+import difflib
 import hashlib
 import http.client
 import io
@@ -266,10 +267,13 @@ def case_u1():
     old_keys = {"ok", "current", "backends", "llonebot_installed", "llonebot_dir",
                 "llonebot_webui", "qq_version", "qq_locked", "napcat_installed",
                 "version_lock_cfg"}
-    chk("U1-keys 现有键一个不动、恰好多出三个新键",
+    # WP-29：/api/backends 在 WP-26b 三键之外再多回一个 external_preset
+    # （连接预设）——本条只随新键更新，其余键一个不动
+    chk("U1-keys 现有键一个不动、恰好多出四个新键",
         old_keys <= set(b) and set(b) - old_keys == {"external_url",
                                                      "external_token_set",
-                                                     "external_media_mode"},
+                                                     "external_media_mode",
+                                                     "external_preset"},
         repr(sorted(set(b) - old_keys)))
     chk("U1-exturl external_url 去掉了查询串",
         b.get("external_url") == "ws://203.0.113.7:9000/ws", repr(b.get("external_url")))
@@ -1182,18 +1186,21 @@ def run_page_child(timeout=240):
 
 
 def insertion_diff(new, old):
-    """假设 new 是在 old 里插入了一块：回 (是否纯插入, 插入块)。"""
-    i = 0
-    while i < len(new) and i < len(old) and new[i] == old[i]:
-        i += 1
-    j = 0
-    while (j < len(new) - i and j < len(old) - i
-           and new[len(new) - 1 - j] == old[len(old) - 1 - j]):
-        j += 1
-    rebuilt = new[:i] + new[len(new) - j:]
-    mid_old = old[i:len(old) - j]
-    return (rebuilt == old and mid_old == "" and (len(new) - j) >= i,
-            new[i:len(new) - j])
+    """假设 new 是在 old 里插入了一块：回 (是否纯插入, 插入块)。
+    WP-29 起改用 difflib 的 opcodes 判定：只许 equal / insert（出现 replace
+    或 delete 即不算纯插入）。原先的「首尾公共前后缀」近似算法在插入块尾部
+    与插入点后原有文本同形时会后缀过匹配、把纯插入误判成非纯插入（新卡片的
+    说明块后面紧跟着与从前相同的「地址」行）。被它喂的断言不变：新页面＝
+    旧页面＋纯插入。"""
+    sm = difflib.SequenceMatcher(None, old, new, autojunk=False)
+    inserted = []
+    for tag, _i1, _i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            continue
+        if tag != "insert":
+            return False, ""
+        inserted.append(new[j1:j2])
+    return True, "".join(inserted)
 
 
 def case_u8_u10(pg):
@@ -1354,11 +1361,16 @@ def case_u11_byte(pg_new, pg_old):
     be_new = pg_new.get("be_napcat") or ""
     be_old = pg_old.get("be_napcat") or ""
     ok, mid = insertion_diff(be_new, be_old)
-    chk("U8-nap-byte napcat 页去掉新卡片后与旧代码逐字节相同",
-        ok and "外部 OneBot 设置" in mid, repr(mid)[:220])
+    # WP-29：外部卡片在基线里已存在，本单的页面差异只剩「连接预设」下拉与
+    # 预设说明块两段插入——插入块标记随之更新（原 WP-26b 标记「外部 OneBot
+    # 设置」已不在插入块里）
+    chk("U8-nap-byte napcat 页相对旧页面只有连接预设片段的纯插入",
+        ok and 'id="extpreset"' in mid and 'id="extpnote"' in mid,
+        repr(mid)[:220])
     ok2, mid2 = insertion_diff(pg_new.get("be_llob") or "", pg_old.get("be_llob") or "")
-    chk("U8-llob-byte llonebot 页去掉新卡片后与旧代码逐字节相同",
-        ok2 and "外部 OneBot 设置" in mid2, repr(mid2)[:220])
+    chk("U8-llob-byte llonebot 页相对旧页面只有连接预设片段的纯插入",
+        ok2 and 'id="extpreset"' in mid2 and 'id="extpnote"' in mid2,
+        repr(mid2)[:220])
 
 
 def case_u12():

@@ -1085,6 +1085,7 @@ async function vStatus(){
  const ncCardExt='<div class="card"><div class="k" style="font-weight:600">外部协议端</div>\n'
   +' <div class="kv" style="margin-top:8px">\n'
   +'  <div><span class="k">地址</span> <span class="mono">'+(esc(String((be&&be.external_url)||''))||'未设置')+'</span></div>\n'
+  +((be&&be.external_preset)==='snowluma'?'  <div><span class="k">连接预设</span> SnowLuma</div>\n':'')
   +'  <div><span class="k">连接状态</span> <span class="badge '+(ws?'b-ok':'b-bad')+'">'+(ws?'已连接':('断开'+(wsReason?'（'+wsReason+'）':'')))+'</span></div>\n'
   +'  <div><span class="k">访问令牌</span> '+((be&&be.external_token_set)?'已设置':'未设置')+'</div>\n'
   +' </div>\n'
@@ -2143,10 +2144,18 @@ async function vBackend(){
  // 不读，密码框永远是空的，旁边只显示「已设置/未设置」。
  const em=String(B.external_media_mode||'auto');
  const extSel=v=>em===v?' selected':'';
+ // 连接预设（WP-29）：初值取 /api/backends 的 external_preset（缺省按空串＝通用）
+ const ep=String(B.external_preset||'');
+ const extPSel=v=>ep===v?' selected':'';
  const extCard='<div class="card"><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px"><b>外部 OneBot 设置</b>'
   +(cur==='external_ws'?'<span style="font-size:11px;padding:1px 8px;border-radius:10px;background:var(--acc,#4f7cff);color:#fff">当前使用</span>':'')
   +'</div>'
   +'<div class="k">连接你已经在运行的 OneBot v11 正向 WebSocket 服务（另一台机器、容器或别的框架）。本应用不安装、不启动、不停止它。</div>'
+  +'<div style="margin-top:8px"><label class="k">连接预设 <select id="extpreset" onchange="extPresetChange()">'
+  +'<option value=""'+extPSel('')+'>通用</option>'
+  +'<option value="snowluma"'+extPSel('snowluma')+'>SnowLuma</option>'
+  +'</select></label></div>'
+  +'<div class="k" id="extpnote" style="display:'+(ep==='snowluma'?'':'none')+';margin-top:8px;line-height:1.7">它是独立程序，需要你自己下载、解压、运行；本应用不提供安装包，也不会替你启动或停止它。首次使用请在它自己的管理页里阅读并同意它的许可与隐私条款。<br>① 先打开 QQ 并登录机器人账号，再启动它（QQ 登录在 QQ 自己的窗口里完成，它这边不用扫码）。<br>② 在它的设置里把 WebSocket 服务端口设为 3003（它出厂用的是 3001，与 NapCat 相同），再把它的访问令牌填到下面（它默认已经生成了一个；只有绑定在本机回环地址上的节点才允许不设）。<br>③ 点「测试连接」，成功后回到上方点「切换」。<br>注意：同一个 QQ 同时挂两个框架（比如它和 NapCat）能不能用，没有官方说法——切换前先在另一个 QQ 上试，或先停掉当前框架。本接入只做过离线验证，未经真机验证。</div>'
   +'<div class="k" style="margin-top:8px">地址</div>'
   +'<input id="exturl" placeholder="ws://主机:端口" value="'+esc(String(B.external_url||''))+'" style="width:100%" onchange="dirtyOn(this,\'extsavebtn\')">'
   +'<div class="k" style="margin-top:8px">访问令牌 <span id="exttokstate" class="k">'+(B.external_token_set?'已设置':'未设置')+'</span></div>'
@@ -2226,6 +2235,8 @@ async function __beSwitch(k){
   // 地址与富媒体方式随请求带上（输入框里的现值，可能还没点保存）：后端以它
   // 为准校验，切换时一并存下——不必先回卡片点一次保存
   const rb={backend:k,url:u,media_mode:String((document.getElementById('extmedia')||{}).value||'auto')};
+  // 连接预设随切换一并带上（与 url / media_mode 同一做法：后端以它为准并存下）
+  rb.preset=String((document.getElementById('extpreset')||{}).value||'');
   if(tok)rb.ws_token=tok;
   toast('正在切换框架并重启组件…');
   const r=await api('/api/backend-switch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(rb)}).catch(()=>({ok:false}));
@@ -2260,12 +2271,22 @@ function extUrlBad(u){
  if(p.username||p.password||p.hash)return true;
  return false;
 }
+// 连接预设（WP-29）：只做三件事——选 SnowLuma 且地址框为空时预填默认地址
+//（非空＝用户填过，不动）、显隐预设说明块、标脏（与其它字段一致：改了要点保存才存）。
+function extPresetChange(){
+ const v=String((document.getElementById('extpreset')||{}).value||'');
+ const u=document.getElementById('exturl');
+ if(v==='snowluma'&&u&&!String(u.value||'').trim())u.value='ws://127.0.0.1:3003';
+ const n=document.getElementById('extpnote');if(n)n.style.display=(v==='snowluma')?'':'none';
+ if(typeof dirtyOn==='function')dirtyOn(document.getElementById('extpreset'),'extsavebtn');
+}
 async function extSave(){
  const B=__BE.data||{};
  const url=String((document.getElementById('exturl')||{}).value||'').trim();
  const tok=String((document.getElementById('exttok')||{}).value||'').trim();
  const media=String((document.getElementById('extmedia')||{}).value||'auto');
- const body={url:url,media_mode:media};
+ const preset=String((document.getElementById('extpreset')||{}).value||'');
+ const body={url:url,media_mode:media,preset:preset};
  if(tok)body.token=tok;
  const r=await api('/api/external-ws-save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}).catch(()=>({ok:false}));
  if(!(r&&r.ok)){toast((r&&r.error)||'保存失败',false);return;}
@@ -6632,6 +6653,14 @@ def _ext_url_display(url):
     return QD.WSClient._safe_url_of(str(url or "").strip()) or ""
 
 
+def _ext_preset_of(cfg):
+    """外部协议端的连接预设（WP-29）：配置里的 onebot_ws_preset 只认 ""
+    （通用）与 "snowluma"（SnowLuma），别的值一律按通用（""）回——存盘入口
+    已归一化，这里再兜一道，展示与存盘口径一致。"""
+    v = str((cfg or {}).get("onebot_ws_preset") or "").strip().lower()
+    return v if v == "snowluma" else ""
+
+
 # ---- ZCode 沙箱来源跨域（设置键 ui_allow_sandbox_cors，默认开；跨域仍只放行沙箱来源）----
 # 侧栏试验插件（qq-bot-sidebar-test）把管理台页面本身当插件页返回，页面脚本
 # 要从 ZCode 沙箱来源跨域调本机管理台接口。开关开着且请求带 Origin 时按
@@ -7833,7 +7862,8 @@ class UiHandler(BaseHTTPRequestHandler):
                 # 形式；令牌只报是否已设置，绝不回显
                 "external_url": _ext_url_display(cfg.get("onebot_ws_url")),
                 "external_token_set": bool(S.read_token_file("ws_token")),
-                "external_media_mode": str(cfg.get("onebot_media_mode") or "auto")})
+                "external_media_mode": str(cfg.get("onebot_media_mode") or "auto"),
+                "external_preset": _ext_preset_of(cfg)})
         if u.path == "/api/zcode-status":
             running = qq_proctree.is_running("ZCode.exe")
             cfg = C.load_app_config()
@@ -7920,6 +7950,7 @@ class UiHandler(BaseHTTPRequestHandler):
             switch_token = ""
             switch_url = None        # 请求体带了 url（页面把输入框里的现值随请求带上）时才不是 None
             switch_mm = None
+            switch_preset = None     # 请求体带了 preset（连接预设，WP-29）时才不是 None
             if pb == "external_ws":
                 # 外部协议端（WP-26b）：地址校验必须加在停组件之前——
                 # external_ws 已在注册表里，走到这里就意味着马上要停组件；
@@ -7940,6 +7971,14 @@ class UiHandler(BaseHTTPRequestHandler):
                         return self._reply(
                             400, {"ok": False,
                                   "error": "富媒体方式只支持 auto / base64 / file"})
+                if "preset" in body:
+                    # 连接预设（WP-29）：同样在停组件之前校验——非法值时一个
+                    # 组件都不许动、配置一字不改
+                    switch_preset = str(body.get("preset") or "").strip().lower()
+                    if switch_preset not in ("", "snowluma"):
+                        return self._reply(
+                            400, {"ok": False,
+                                  "error": "连接预设只能是 通用 / SnowLuma"})
                 _t = str(body.get("ws_token") or "").strip()
                 if _t and any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in _t):
                     return self._reply(
@@ -7953,6 +7992,8 @@ class UiHandler(BaseHTTPRequestHandler):
                 cfg["onebot_ws_url"] = switch_url
             if switch_mm is not None:
                 cfg["onebot_media_mode"] = switch_mm
+            if switch_preset is not None:
+                cfg["onebot_ws_preset"] = switch_preset
             C.save_app_config(cfg)
             token_err = ""
             if switch_token:
@@ -7988,6 +8029,15 @@ class UiHandler(BaseHTTPRequestHandler):
                     return self._reply(
                         200, {"ok": False,
                               "error": "富媒体方式只能是 自动 / 内嵌 / 文件路径"})
+            preset = None
+            if "preset" in body:
+                # 连接预设（WP-29）：同一条「全存或全不存」——校验放在写令牌
+                # 与存配置之前，非法值时地址、富媒体方式、令牌一样都不许动
+                preset = str(body.get("preset") or "").strip().lower()
+                if preset not in ("", "snowluma"):
+                    return self._reply(
+                        200, {"ok": False,
+                              "error": "连接预设只能是 通用 / SnowLuma"})
             tok = str(body.get("token") or "").strip()
             if tok:
                 if S.protocol_backend(cfg) != "external_ws":
@@ -8009,11 +8059,14 @@ class UiHandler(BaseHTTPRequestHandler):
             cfg["onebot_ws_url"] = url
             if mm is not None:
                 cfg["onebot_media_mode"] = mm
+            if preset is not None:
+                cfg["onebot_ws_preset"] = preset
             C.save_app_config(cfg)
             return self._reply(200, {
                 "ok": True,
                 "token_set": bool(S.read_token_file("ws_token")),
-                "url": _ext_url_display(url)})
+                "url": _ext_url_display(url),
+                "preset": str(cfg.get("onebot_ws_preset") or "")})
         if u.path == "/api/onebot-test":
             # 测试连接（WP-26b）：用表单里的现值（没保存的也可以）与外部协议
             # 端握一次手——只握手、不发任何动作、总时限 8 秒、结束一律 close()。

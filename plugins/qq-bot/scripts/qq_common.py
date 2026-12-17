@@ -87,6 +87,7 @@ DEFAULT_CONFIG = {
     "napcat_ws_port": 3001,
     "onebot_ws_url": "",       # 外部协议端（external_ws）的正向 WebSocket 地址；空串＝还没配
     "onebot_media_mode": "auto",  # 发图片/语音给协议端的方式：auto=按框架兜底 | base64 | file
+    "onebot_ws_preset": "",    # 外部协议端的连接预设：""＝通用 | "snowluma"＝SnowLuma（只认这两个值，别的按通用；不登记进这里就读不到也存不上）
     "daemon_port": 39763,
     "agent_admin_port": 39764,
     "ui_port": 39765,
