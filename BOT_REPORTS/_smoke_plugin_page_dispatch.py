@@ -944,11 +944,26 @@ else:
     ui_port, daemon_port, agent_port = free_port(), free_port(), free_port()
     while len({ui_port, daemon_port, agent_port}) < 3:
         agent_port = free_port()
+    napcat_port = free_port()
+    # 隔离实例不许去碰生产（2026-12-17，WP-27c 的施工方用生产端口守卫查出来的）：
+    # ① qqnt_dir 指到一个带空 QQ.exe 的临时目录——不指的话实例会自动探测真实的
+    #    QQ 安装目录，经 /api/napcat-login-info 读到生产 NapCat 管理页的令牌；
+    # ② napcat_ws_port 用现取端口——不写的话状态页会去连生产的 3001；
+    # ③ protocol_backend 设成外部协议端——状态页不再渲染 NapCat 登录卡，也就不会
+    #    去探生产的 6099（那个端口写死在接口里，配置改不了）。
+    # 本组用例只验证插件专属页的渲染，与状态页显示哪个框架无关。
+    for _p in (ui_port, daemon_port, agent_port, napcat_port):
+        assert _p not in (3001, 3002, 39763, 39764, 39765), "隔离实例抢到了生产端口"
+    fake_qqnt = inst / "qqnt"
+    fake_qqnt.mkdir()
+    (fake_qqnt / "QQ.exe").write_bytes(b"")
     (inst / "app_config.json").write_text(json.dumps({
         "bot_qq": "100000001", "owner_qq": "100000002",
         "ui_port": ui_port, "daemon_port": daemon_port, "agent_admin_port": agent_port,
         "watchdog_enabled": False, "update_check": False, "backup_enabled": False,
-        "auto_power_on": False}), encoding="utf-8")
+        "auto_power_on": False, "qqnt_dir": str(fake_qqnt),
+        "napcat_ws_port": napcat_port, "protocol_backend": "external_ws"}),
+        encoding="utf-8")
     # 插件：v34 的 qq_chat_import（zip 只读解包）＋一个自带 page.js 的临时插件
     pdir = inst / "plugins" / "qq_chat_import"
     pdir.mkdir(parents=True)
