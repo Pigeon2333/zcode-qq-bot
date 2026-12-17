@@ -14024,6 +14024,145 @@ def _timer_loop(daemon, idle_sleep):
         time.sleep(idle_sleep)
 
 
+# 等待密钥期间「已经处理、还没确认掉」的那一条（见 _nokey_owner_tick）：
+# id＝消息编号；key＝会话＋原文（消息管道重启后编号会重排，只认编号会认错消息）；
+# reply＝要回给主人的话；sent＝回复发出去了没有；tries＝失败的次数
+_NOKEY_PENDING = {"id": None, "key": "", "reply": "", "sent": False, "tries": 0}
+# 同一条指令连续失败这么多次（一轮 1.5 秒）就放弃：确认掉、不再重试
+_NOKEY_MAX_TRIES = 80
+# 等密钥期间的失败日志限频用：各类上一回写日志的时刻
+_NOKEY_FAIL_LOG_AT = {"inbox": 0.0, "tick": 0.0, "ack": 0.0, "cmd": 0.0, "send": 0.0}
+_NOKEY_FAIL_TAGS = {"inbox": "AGENT_NOKEY_INBOX_FAIL", "tick": "AGENT_NOKEY_TICK_FAIL",
+                    "ack": "AGENT_OWNER_CMD_ACK_FAIL", "cmd": "AGENT_OWNER_CMD_FAIL",
+                    "send": "AGENT_OWNER_CMD_FAIL"}
+
+
+def _nokey_fail(kind, e):
+    """等密钥期间的失败日志（每类一分钟至多一行）。消息管道没在跑的时候取收件箱
+    每一轮都会失败、发送被限时拒绝时每 1.5 秒重试一次——不限频会把 agent.log 刷满；
+    第一次失败立刻记，之后一分钟记一次（不静默吞掉，也不刷屏）。"""
+    now = time.time()
+    if now - _NOKEY_FAIL_LOG_AT[kind] < 60:
+        return
+    _NOKEY_FAIL_LOG_AT[kind] = now
+    out("%s %r" % (_NOKEY_FAIL_TAGS[kind], e))
+
+
+def _nokey_pending_clear():
+    _NOKEY_PENDING.update(id=None, key="", reply="", sent=False, tries=0)
+
+
+def _nokey_msg_key(msg):
+    return "%s\n%s" % ((msg or {}).get("chat_id"), str((msg or {}).get("text") or ""))
+
+
+def _nokey_giveup(daemon, mid, msg, why):
+    """这一条不再重试：确认掉。不确认的话它会一直压在收件箱最前面，后面主人的指令
+    全都轮不到——宁可丢这一条的回复，不能把通道堵死（指令只执行过这一次，确认掉不会
+    重复执行）。确认本身没成功就留着记账（tries 记满），下一轮只再试确认。"""
+    _NOKEY_PENDING.update(id=mid, key=_nokey_msg_key(msg), reply="", sent=True,
+                          tries=_NOKEY_MAX_TRIES)
+    try:
+        r = daemon.ack([mid])
+    except Exception as e:
+        _nokey_fail("ack", e)
+        return False
+    if isinstance(r, dict) and not r.get("ok", True):
+        _nokey_fail("ack", r.get("error") or "ok:false")
+        return False
+    _nokey_pending_clear()
+    out("AGENT_OWNER_CMD_NOKEY_GIVEUP msg_id=%s why=%s cmd=%.30s"
+        % (mid, why, str((msg or {}).get("text") or "")))
+    return False
+
+
+def _nokey_owner_tick(daemon):
+    """等密钥期间的一轮（WP-28）：收件箱里编号最小的未确认触发条目如果是主人私聊的
+    内置指令，就回复并确认它；其余什么都不做——留在收件箱里，密钥配好后由正常循环
+    照旧处理（加这一步之前就是这个行为）。返回 True＝这一轮处理（或补确认）了一条。
+
+    只看编号最小的那一条：daemon 的确认是水位语义（确认一个编号会把不超过它的
+    条目全部弹出），跳过前面的条目去确认后面的一条，会把前面还没处理的触发消息
+    连带丢掉。取的是 inbox_triggered()（只回触发的未确认条目、按编号升序）——
+    非触发条目不需要谁处理，不挡路。
+
+    门槛与限额快速通道完全相同：主人＋私聊＋remote_control_enabled。
+
+    指令只执行一次：执行（可能带本地副作用——加了一条定时任务、写了一个转交文件）
+    之后先记账再去发送；发送没成功，下一轮只补发送、不重复执行。发送没有成功就不
+    确认（没发出去就不能当成处理过——下一位处理它的人还得看得到）；回复发出去了但
+    确认没送到，下一轮只补确认、不再回复一遍。同一条连续失败太多次就确认掉、放弃
+    （_nokey_giveup）：不确认它会一直压在最前面，后面主人的指令全都轮不到。"""
+    try:
+        items = daemon.inbox_triggered()
+    except Exception as e:
+        _nokey_fail("inbox", e)
+        return False
+    if not isinstance(items, list):
+        _nokey_fail("inbox", "收件箱返回的不是列表：%s" % type(items).__name__)
+        return False
+    if not items:
+        return False
+    msg = items[0]
+    if not isinstance(msg, dict) or not isinstance(msg.get("id"), int) \
+            or isinstance(msg.get("id"), bool):
+        return False
+    mid = msg["id"]
+    mkey = _nokey_msg_key(msg)
+    pend = _NOKEY_PENDING
+    if pend["id"] is not None and (pend["id"] != mid or pend["key"] != mkey):
+        # 上一次没走完的那一条已经不在最前面了（确认到了、被带出去了，或者消息管道
+        # 重启过、编号重新排了）——记账作废，免得拿旧编号去盲确认一条没回复过的新消息
+        _nokey_pending_clear()
+    if pend["id"] == mid and pend["tries"] >= _NOKEY_MAX_TRIES:
+        return _nokey_giveup(daemon, mid, msg, "tries")
+    if pend["id"] != mid:
+        if not is_owner(msg) or msg.get("chat_type") != "private" \
+                or not feature_enabled("remote_control_enabled"):
+            return False
+        try:
+            handled, reply = owner_command(msg, daemon)
+        except Exception as e:
+            # 指令自己出错了：与限额快速通道的口径一致——只执行这一次，确认掉
+            _nokey_fail("cmd", e)
+            return _nokey_giveup(daemon, mid, msg, "cmd")
+        if not handled or not isinstance(reply, str) or not reply.strip():
+            return False
+        pend.update(id=mid, key=mkey, reply=reply, sent=False, tries=0)
+    if not pend["sent"]:
+        try:
+            r = daemon.send("private", msg.get("chat_id"), [pend["reply"]])
+        except Exception as e:
+            _nokey_fail("send", e)
+            return _nokey_bump(daemon, mid, msg, "send")
+        if isinstance(r, dict) and not r.get("ok", True):
+            _nokey_fail("send", r.get("error") or "ok:false")
+            return _nokey_bump(daemon, mid, msg, "send")
+        pend["sent"] = True
+    try:
+        r = daemon.ack([mid])
+    except Exception as e:
+        _nokey_fail("ack", e)
+        return False
+    if isinstance(r, dict) and not r.get("ok", True):
+        # 确认被拒：不能当成成功（否则下一轮会把同一条再回复一遍）
+        _nokey_fail("ack", r.get("error") or "ok:false")
+        return False
+    _nokey_pending_clear()
+    RT.count_processed()
+    out("AGENT_OWNER_CMD_NOKEY msg_id=%s chat=private/%s cmd=%.30s"
+        % (mid, msg.get("chat_id"), str(msg.get("text") or "")))
+    return True
+
+
+def _nokey_bump(daemon, mid, msg, why):
+    """指令执行或发送失败了一次：记一次；到上限就确认掉、放弃（见 _nokey_giveup）。"""
+    _NOKEY_PENDING["tries"] += 1
+    if _NOKEY_PENDING["tries"] < _NOKEY_MAX_TRIES:
+        return False
+    return _nokey_giveup(daemon, mid, msg, why)
+
+
 def main():
     if sys.stdout and hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -14039,17 +14178,24 @@ def main():
         # 缺 Key 是「还没配置」而不是「启动失败」：保持管理接口在线并等待热加载，
         # 用户在心智里补好 Key 后无需重启组件（避免控制台误报 agent 启动失败）。
         # 判定用 any_key_usable：链上任一条目有 Key 即可（如只配 DeepSeek 主 Key）。
-        out("AGENT_WAIT missing api key — 等待在控制台配置 API Key（进程保持在线）")
+        out("AGENT_WAIT missing api key — 等待在控制台配置 API Key（进程保持在线），内置指令可用")
         start_admin_server(args.admin_port, daemon)
         # AdminServer 独占绑定（SO_EXCLUSIVEADDRUSE）：同进程同端口第二次 bind
         # 必抛 OSError 10048——这里起过了，循环跳出后绝不能再起一次（否则用户
         # 刚配好 Key、进程却在那一刻带着 traceback 退出）
         _admin_up = True
         while True:
-            time.sleep(3)
+            time.sleep(1.5)
             if any_key_usable():
                 out("AGENT_READY api key configured")
                 break
+            # 等密钥期间主人私聊的内置指令照常可用（WP-28）：管理通道不耗模型额度，
+            # 「状态」「帮助」这些不需要模型就能答。任何一轮出错都不许让进程退出——
+            # 管理接口要一直在线等用户配密钥
+            try:
+                _nokey_owner_tick(daemon)
+            except Exception as e:
+                _nokey_fail("tick", e)
     RT.reload_chain()
     if not _admin_up:
         start_admin_server(args.admin_port, daemon)
