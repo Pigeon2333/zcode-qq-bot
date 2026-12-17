@@ -132,6 +132,7 @@ DEFAULT_CONFIG = {
     "user_blacklist": [],         # 用户黑名单：命中的 QQ 号无论群聊/私聊/@/关键词/戳一戳一律不响应
     "weather_city": "",           # 机器人所在地（城市名；主动消息感知当地天气，空=不感知）
     "api_proxy": "",               # API 出站代理（http://host:port；供 OpenAI/Grok/Gemini 等境外供应商用）
+    "allow_local_api": False,      # 允许模型服务用本机/内网地址（WP-27c）。默认关＝地址闸与从前逐字节相同；只管模型服务，取图不跟它走
     "zcode_bridge_enabled": False, # ZCode 联动总开关（需本机安装 ZCode；以下子项都受它门控）
     "zcode_handoff_enabled": False,    # 任务转交（转交ZCode 指令 + 收件箱）
     "zcode_return_enabled": True,      # 收件箱任务完成后自动回传 QQ
@@ -358,7 +359,65 @@ def env_key(provider):
     return ""
 
 
-def api_host_check(host):
+# 本地模型网关开关（WP-27c）：app_config 的 allow_local_api 打开时，api_host_check 在
+# 结论不通过之后再看一眼「这个主机是不是明确指向本地」，是才放行——给接本机或
+# 局域网里自建模型服务（本地部署的推理服务、本地网关）用的。开关默认关；关着时
+# api_host_check 的行为与加开关之前逐字节相同。
+#
+# 「明确指向本地」的地址段：显式白名单，只用这些。为什么不写成「非公网就放行」：
+# Python 的地址判定把 198.18.0.0/15（代理软件 TUN 模式的假地址段）也算作私网，
+# 按「非公网」放行会把代理假地址一起放过去，用户就看不到「TUN 模式」那句提示了。
+# 所以 198.18.0.0/15、链路本地、组播、未指定、其余保留地址都不在表里。
+# 100.64.0.0/10（共享地址段）不在这张表里，也不需要：现行闸本来就把它当公网
+# 放行，本单没有动它。
+LOCAL_API_NETWORKS = ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12",
+                      "192.168.0.0/16", "::1", "fc00::/7")
+
+
+def local_api_allowed():
+    """本地模型网关开关（app_config.allow_local_api）开着没有：只有配置里的值
+    严格等于 True 才算开。读配置抛任何异常、配置不是字典、值不是布尔，一律按
+    关处理（关＝地址闸与从前逐字节相同）。"""
+    try:
+        cfg = load_app_config()
+    except Exception:
+        return False
+    return isinstance(cfg, dict) and cfg.get("allow_local_api") is True
+
+
+def _local_api_target(h, resolved):
+    """开关打开时「这个主机是不是明确指向本地」（api_host_check 调）：是就回那个
+    地址（字符串），不是就回空串。只看手头已有的结果，不为域名再解析一次——校验
+    与真正建连之间本来就有一次重新解析的窗口，别再多开一次。判定顺序：
+      - 主机名是 IP 字面量（ipaddress 认得，含 IPv6）→ 看它落在不在白名单；
+      - localhost：api_host_check 在解析之前就回 bad_host，手头没有解析结果，
+        这是唯一要补一次解析的情形——结果落在白名单才算，解析不出来仍然拒绝；
+      - 其余名称：看 api_host_check 已经拿到的解析结果（resolved）落在不在白名单；
+        没有解析结果（*.local 的 bad_host、dns_failed）的不去解析、仍然拒绝——
+        *.local 是组播域名，局域网里任何人都能应答。"""
+    import ipaddress
+    import socket
+    try:
+        addr = ipaddress.ip_address(h)
+    except ValueError:
+        addr = None
+    if addr is None and h.lower() == "localhost":
+        try:
+            addr = ipaddress.ip_address(socket.gethostbyname(h))
+        except (OSError, ValueError):
+            return ""
+    elif addr is None:
+        if not resolved:
+            return ""
+        try:
+            addr = ipaddress.ip_address(resolved)
+        except ValueError:
+            return ""
+    nets = [ipaddress.ip_network(n) for n in LOCAL_API_NETWORKS]
+    return str(addr) if any(addr in net for net in nets) else ""
+
+
+def api_host_check(host, *, allow_local=None):
     """API 主机安全校验（带细节）：返回 (ok, reason, ip, err)。
 
     safe_api_host 只回一个布尔，「域名解析失败」和「解析到非公网地址」两种
@@ -372,32 +431,62 @@ def api_host_check(host):
               unspecified，与 ipaddress 的判定属性同名）→ 解析成功但非公网，
               ip=解析结果
     判定口径与原 safe_api_host 逐字一致：非公网=private/loopback/reserved/
-    link_local/multicast/unspecified 任一为真。"""
+    link_local/multicast/unspecified 任一为真。
+
+    allow_local（WP-27c 本地模型网关开关；只能按关键字传）：结论不通过之后要不要
+    再看一眼「是不是明确指向本地」——
+      None（缺省）＝跟随设置里的开关（local_api_allowed）；
+      True＝一律按「开关打开」处理，不读配置；
+      False＝一律严格、只许公网，不读配置，与加开关之前的行为逐字节相同
+             （取图那条路用它：qq_daemon._self_download_image）。
+    开关关着（或 False）时本函数的返回与加开关之前逐字节相同。开关打开也只放行
+    「明确指向本地」的主机（白名单 LOCAL_API_NETWORKS、判定 _local_api_target），
+    放行时返回 (True, "", 解析结果或那个字面量, "")；其余照原结论返回，原因类别
+    不改（198.18.x.x 仍是 private，「TUN 模式」那句提示因此保得住）。公网地址的
+    路径不做任何多余的事、不读配置。"""
     import ipaddress
     import socket
     h = str(host or "").strip().rstrip(".")
+    res = None      # 原流程的解析结果（只有确实解析过才有值）
     if not h or h.lower() in ("localhost",) or h.endswith(".local"):
-        return False, "bad_host", None, ""
-    try:
-        ip_str = socket.gethostbyname(h)
-    except OSError as e:
-        return False, "dns_failed", None, str(e)
-    try:
-        addr = ipaddress.ip_address(ip_str)
-    except ValueError:
-        # gethostbyname 返回的不是合法 IP（罕见）：按解析失败处理
-        return False, "dns_failed", None, "解析结果不是合法 IP：%s" % ip_str
-    for attr in ("loopback", "private", "reserved", "link_local",
-                 "multicast", "unspecified"):
-        if getattr(addr, "is_" + attr):
-            return False, attr, ip_str, ""
-    return True, "", ip_str, ""
+        result = (False, "bad_host", None, "")
+    else:
+        try:
+            ip_str = socket.gethostbyname(h)
+        except OSError as e:
+            result = (False, "dns_failed", None, str(e))
+        else:
+            try:
+                addr = ipaddress.ip_address(ip_str)
+            except ValueError:
+                # gethostbyname 返回的不是合法 IP（罕见）：按解析失败处理
+                result = (False, "dns_failed", None, "解析结果不是合法 IP：%s" % ip_str)
+            else:
+                res = ip_str
+                result = (True, "", ip_str, "")
+                for attr in ("loopback", "private", "reserved", "link_local",
+                             "multicast", "unspecified"):
+                    if getattr(addr, "is_" + attr):
+                        result = (False, attr, ip_str, "")
+                        break
+    if result[0]:
+        return result      # 公网地址：原样返回，不多做任何事、不读配置
+    if allow_local is False:
+        return result
+    if allow_local is not True and not local_api_allowed():
+        return result
+    target = _local_api_target(h, res)
+    if target:
+        return (True, "", target, "")
+    return result
 
 
-def safe_api_host(host):
+def safe_api_host(host, *, allow_local=None):
     """API 主机安全校验：拒绝 localhost/环回/私网/保留地址（防 SSRF 打内网服务）。
-    对外仍是布尔、口径不变；要看「为什么拒」用 api_host_check。"""
-    ok, _reason, _ip, _err = api_host_check(host)
+    对外仍是布尔、口径不变；要看「为什么拒」用 api_host_check。
+    allow_local（只能按关键字传）原样转给 api_host_check：None＝跟随本地模型网关
+    开关，False＝一律严格（取图那条路用），True＝一律按开关打开处理。"""
+    ok, _reason, _ip, _err = api_host_check(host, allow_local=allow_local)
     return ok
 
 

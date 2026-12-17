@@ -3014,7 +3014,10 @@ class Daemon:
             pu = urllib.parse.urlsplit(u)
             if pu.scheme not in ("http", "https") or not pu.hostname:
                 return None, "图片 URL 不是 http(s) 地址"
-            if not safe_api_host(pu.hostname):
+            # 一律严格、只许公网，不跟随「本地模型网关」开关（WP-27c）：那个开关
+            # 的说明文字写的是「模型服务」，不能借它放开内网取图——群里的图片地址
+            # 指向内网时，机器人会替发图的人去请求内网服务
+            if not safe_api_host(pu.hostname, allow_local=False):
                 return None, "图片 URL 的主机被安全策略拒绝（只允许公网地址）"
             port = pu.port or (443 if pu.scheme == "https" else 80)
             if pu.scheme == "https":

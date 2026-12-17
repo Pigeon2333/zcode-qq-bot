@@ -2961,6 +2961,8 @@ function stKeys(c,keysL,envKeys,provLabels){
    <input id="nkval" type="password" placeholder="粘贴 API Key" style="flex:1;min-width:180px">
    <button class="act" onclick="addKey()">添加 Key</button></div>
   <div class="k" style="margin-top:6px">预制供应商（OpenAI 兼容）：智谱、DeepSeek、Kimi、OpenAI、Grok、Gemini、自定义（填 Base URL，禁止内网地址）、OpenCode（Go/Go Plus/Go Teams 三套餐共用一套配置；Base URL 留空）、CommandCode（commandcode.ai，模型 ID 带厂商前缀）。Anthropic（Anthropic 接口格式，可填中转地址）。智谱/DeepSeek/Kimi 国内直连；OpenAI/Grok/Gemini 需在下方配置 API 代理后使用。主 Key = 未指定条目默认用的 Key，可为任意供应商；生图和联网搜索目前仅支持智谱 Key。Key 仅存本机数据目录，列表仅显示掩码。</div>
+  <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line)"><label class="master"><input type="checkbox" ${c.allow_local_api===true?'checked':''} onchange="saveKVLoad('/api/app-config',{allow_local_api:this.checked?1:0},'允许连接本机或内网的模型服务：已'+(this.checked?'开启':'关闭'))">
+   <span><b>允许连接本机或内网的模型服务</b><div class="k" style="margin-top:3px">需要接本机或局域网里的模型服务（例如本地部署的推理服务）时打开；公网地址不受影响</div></span></label></div>
   <div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
    <span class="k" style="flex:none">API 代理（可选）</span>
    <input id="apiproxy" value="${esc(String(c.api_proxy||''))}" style="width:240px" placeholder="http://127.0.0.1:7890（Clash 等本地代理）" onchange="saveKV('/api/app-config',{api_proxy:this.value.trim()},'API 代理已保存（即时生效；留空=直连）')">
@@ -9646,6 +9648,17 @@ class UiHandler(BaseHTTPRequestHandler):
                     cleaned["api_proxy"] = px
                 else:
                     cleaned["api_proxy"] = ""  # 留空 = 直连（清空，语义不变）
+            if "allow_local_api" in cfg_in:
+                # 允许连接本机或内网的模型服务（WP-27c）：只认 True/False/0/1（照
+                # plugin_sandbox_enabled 的写法）。不用多数布尔键的 bool(...)：
+                # 那会把字符串 "true" 转成真存进配置，等于绕过了「人工打开」——
+                # 这个开关只认布尔 True（qq_common.local_api_allowed）。别的值不动
+                # 这个键；键不在请求体里就不动它
+                _v = cfg_in["allow_local_api"]
+                if isinstance(_v, bool) or (isinstance(_v, int)
+                                            and not isinstance(_v, bool)
+                                            and _v in (0, 1)):
+                    cleaned["allow_local_api"] = bool(_v)
             for k in ("backup_keep_days", "backup_keep_copies"):
                 if k in cfg_in:
                     try:

@@ -655,7 +655,7 @@ def case_e13():
         d = D.Daemon("ws://127.0.0.1:1", "", {}, ctl_port=0, media_mode="base64")
         d._call_action = lambda action, params, timeout=None: {
             "file": "", "url": "http://127.0.0.1:%d/img.png" % img_port}
-        D.safe_api_host = lambda host: (gate_calls.append(host) or True)
+        D.safe_api_host = lambda host, **_k: (gate_calls.append(host) or True)
         r = d.get_image_file("http://orig.example.com/a.png")
         chk("E13-ok", r.get("ok") is True, str(r))
         pth = r.get("path")
@@ -664,14 +664,14 @@ def case_e13():
         chk("E13-gate", gate_calls == ["127.0.0.1"], str(gate_calls))
         chk("E13-dl", served["count"] == 1, str(served["count"]))
         # 地址闸拒绝
-        D.safe_api_host = lambda host: False
+        D.safe_api_host = lambda host, **_k: False
         served["count"] = 0
         r = d.get_image_file("http://orig.example.com/b.png")
         chk("E13-gate-reject", r.get("ok") is False
             and "拒绝" in str(r.get("error")), str(r))
         chk("E13-gate-reject-nodl", served["count"] == 0, str(served["count"]))
         # url 缺失
-        D.safe_api_host = lambda host: False
+        D.safe_api_host = lambda host, **_k: False
         served["count"] = 0
         d._call_action = lambda action, params, timeout=None: {"file": ""}
         r = d.get_image_file("http://orig.example.com/c.png")
@@ -682,7 +682,7 @@ def case_e13():
         # 退到原始地址自己下（主会话补）
         served["count"] = 0
         gate_calls.clear()
-        D.safe_api_host = lambda host: (gate_calls.append(host) or True)
+        D.safe_api_host = lambda host, **_k: (gate_calls.append(host) or True)
         d._call_action = lambda action, params, timeout=None: {
             "file": "/remote/box/.config/QQ/xxx.image"}
         r = d.get_image_file("http://127.0.0.1:%d/img.png" % img_port)
@@ -698,7 +698,7 @@ def case_e13():
             str(served["count"]))
         # 协议端在应答里直接给内容（base64 字段）：不用再下载
         served["count"] = 0
-        D.safe_api_host = lambda host: False      # 即便地址取不到也应当成功
+        D.safe_api_host = lambda host, **_k: False      # 即便地址取不到也应当成功
         d._call_action = lambda action, params, timeout=None: {
             "base64": base64.b64encode(PNG).decode("ascii")}
         r = d.get_image_file("http://orig.example.com/e.png")
@@ -711,7 +711,7 @@ def case_e13():
         chk("E13-b64-bad base64 内容解不出来时如实说",
             r.get("ok") is False and "图片数据" in str(r.get("error")), str(r))
         # 主会话补的三条边界：慢速滴灌（整次下载的总时限）、跳转（不跟随）、超限
-        D.safe_api_host = lambda host: True
+        D.safe_api_host = lambda host, **_k: True
         d._call_action = lambda action, params, timeout=None: {"file": "/remote/x.png"}
         saved_to = D._IMG_DOWNLOAD_TIMEOUT
         D._IMG_DOWNLOAD_TIMEOUT = 1
@@ -743,7 +743,7 @@ def case_e13():
             str(r)[:200])
         # QQ 图床的链接：带签名、只在 QQ 内部环境有效——不白跑，直接说明原因
         gate_calls.clear()
-        D.safe_api_host = lambda host: (gate_calls.append(host) or True)
+        D.safe_api_host = lambda host, **_k: (gate_calls.append(host) or True)
         r = d.get_image_file("https://multimedia.nt.qq.com/download?fileid=1&rkey=abc")
         chk("E13-qqcdn QQ 图床的链接直接说明取不到、不过闸也不发请求",
             r.get("ok") is False and "只在 QQ 内部环境有效" in str(r.get("error"))
