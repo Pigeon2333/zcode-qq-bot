@@ -3159,7 +3159,12 @@ function stTiming(rv){return `
  <div class="card"><label class="master"><input type="checkbox" ${rv.burst_merge_enabled!==false?'checked':''} onchange="saveKVLoad('/api/reply-config',{burst_merge_enabled:this.checked?1:0},'碎片合并已'+(this.checked?'开启':'关闭'))">
   <span><b>碎片合并（推荐开启）</b><div class="k" style="margin-top:3px">QQ 聊天习惯一句话一句话地发。开启后，如果有人在 3 秒内连发了 2 条以上消息（正在打字中），机器人的主动插话会暂缓，等此人停下来后再处理——多条碎片合并成一次回复，上下文更完整。被 @ 和被回复的消息不受影响（始终立刻回应），仅影响关键词/闲聊的主动插话时机，零额外消耗</div></span></label>
   <div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--line)"><label class="master"><input type="checkbox" ${rv.text_img_merge_enabled!==false?'checked':''} onchange="saveKVLoad('/api/reply-config',{text_img_merge_enabled:this.checked?1:0},'文字后紧跟的图并入同一条已'+(this.checked?'开启':'关闭'))">
-   <span><b>文字后紧跟的图并入同一条</b><div class="k" style="margin-top:3px">开启时，触发回复的文字消息会先等 2.5 秒，把随后发来的图并进同一条再处理；关闭后文字立即处理，不再等待</div></span></label></div></div>
+   <span><b>文字后紧跟的图并入同一条</b><div class="k" style="margin-top:3px">开启时，触发回复的文字消息会先等 2.5 秒，把随后发来的图并进同一条再处理；关闭后文字立即处理，不再等待</div></span></label></div>
+  <div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--line)"><label class="master"><input type="checkbox" ${rv.bare_at_other_image_enabled!==false?'checked':''} onchange="saveKVLoad('/api/reply-config',{bare_at_other_image_enabled:this.checked?1:0},'艾特紧跟别人的图时也看那张图已'+(this.checked?'开启':'关闭'))">
+   <span><b>艾特紧跟别人的图时也看那张图</b><div class="k" style="margin-top:3px">群友甲刚发了图、群友乙紧接着只@你时，把那张图并进来看。只并图，不把甲写的字算到乙头上；中间隔了别的消息就不并</div></span></label>
+   <div style="margin-top:6px;display:flex;gap:8px;align-items:center;${rv.bare_at_other_image_enabled!==false?'':'opacity:.45'}"><span class="k" style="flex:none">间隔不超过</span>
+    <input type="number" min="1" max="30" value="${rv.bare_at_other_image_sec||5}" style="width:60px" onchange="saveKVLoad('/api/reply-config',{bare_at_other_image_sec:Math.max(1,Math.min(30,parseInt(this.value)||5))},'间隔已更新')">
+    <span class="k">秒（1–30）</span></div></div></div>
  <div class="card"><label class="master"><input type="checkbox" ${rv.botloop_guard_enabled!==false?'checked':''} onchange="saveKVLoad('/api/reply-config',{botloop_guard_enabled:this.checked?1:0},'AI 互聊检测已'+(this.checked?'开启':'关闭'))">
   <span><b>AI 互聊检测（推荐开启）</b><div class="k" style="margin-top:3px">群里其他 AI 机器人与本机器人高频互相接话时（三条线满足其一：对方 2 分半内连发 ≥12 条且我方 4 分钟内已回 ≥6 条；或对方 ≥7 条、我方 ≥4 条且对方昵称带 AI 特征词；或对方 ≥10 条、我方 ≥4 条且对方发送间隔很规律）：机器人会先用符合人设的方式问对方一句「你是不是AI」，再根据回答判断——确认是 AI 则人设口吻告别并暂停搭话一段时间（见下方冷却分钟）；对方否认则当普通朋友继续聊。人类也会问"你是不是AI"，这样最自然。<br><br><b>检测覆盖所有触发方式</b>：AI 常用「引用回复/@机器人」连发来绕过闲聊概率，所以引用回复、@、关键词、闲聊全部参与节奏检测（节奏没到就完全不受影响，正常聊天零变化）。若对方被问后不正面回答、仍持续超高频互引（对方 ≥10 条、我方 ≥6 条，相隔 2 分钟以上累计 2 轮），会按不配合处理，冷处理一段时间（开启「悄悄降温」时按下方「不接话」的分钟数，没开时 30 分钟）</div></span></label>
   <div style="margin-top:6px;display:flex;gap:8px;align-items:center"><span class="k" style="flex:none">确认 AI 后暂停搭话</span>
@@ -7635,6 +7640,12 @@ class UiHandler(BaseHTTPRequestHandler):
                 _wfw = max(10, min(600, int(data.get("wait_follow_window_sec", 60))))
             except (TypeError, ValueError):
                 _wfw = 60
+            # 艾特紧跟别人的图（WP-31，2026-12-17）：间隔秒数缺键/坏值 → 5，钳 1–30
+            # （开关同一个口径：只有明确 False 才算关，与 daemon 一致）
+            try:
+                _oais = max(1, min(30, int(data.get("bare_at_other_image_sec", 5))))
+            except (TypeError, ValueError):
+                _oais = 5
             # 识图缩图边长（U-3b）：默认与合法范围都引 qq_common 的 ARCH_V2 表
             # （A-4 登记），管理台不再抄一份
             _vslo, _vshi = C.ARCH_V2_RANGES["vision_shrink_max_side"]
@@ -7768,6 +7779,8 @@ class UiHandler(BaseHTTPRequestHandler):
                                      "text_img_merge_enabled": data.get("text_img_merge_enabled", True),
                                      "wait_follow_enabled": data.get("wait_follow_enabled") is not False,
                                      "wait_follow_window_sec": _wfw,
+                                     "bare_at_other_image_enabled": data.get("bare_at_other_image_enabled") is not False,
+                                     "bare_at_other_image_sec": _oais,
                                      "botloop_guard_enabled": data.get("botloop_guard_enabled", True),
                                      "botloop_cooldown_min": data.get("botloop_cooldown_min", 60),
                                      "botloop_quiet_mode": data.get("botloop_quiet_mode", False),
@@ -9131,6 +9144,16 @@ class UiHandler(BaseHTTPRequestHandler):
                         10, int(body["wait_follow_window_sec"])))
                 except (TypeError, ValueError):
                     return self._reply(400, {"ok": False, "error": "wait_follow_window_sec 必须是整数"})
+            # 艾特紧跟别人的图（WP-31，2026-12-17）：开关存布尔（页面送 1/0）；
+            # 间隔存整数（坏值回 400、不落盘），int() 后钳 1–30
+            if "bare_at_other_image_enabled" in body:
+                data["bare_at_other_image_enabled"] = bool(body["bare_at_other_image_enabled"])
+            if "bare_at_other_image_sec" in body:
+                try:
+                    data["bare_at_other_image_sec"] = min(30, max(
+                        1, int(body["bare_at_other_image_sec"])))
+                except (TypeError, ValueError):
+                    return self._reply(400, {"ok": False, "error": "bare_at_other_image_sec 必须是整数"})
             if "chat_interesting" in body:
                 data["chat_interesting"] = bool(body["chat_interesting"])
             if "vision_enabled" in body:

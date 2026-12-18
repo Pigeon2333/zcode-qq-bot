@@ -5001,6 +5001,24 @@ def _build_messages_impl(daemon, msg, ctx_k=32, v2=False):
                          "——TA 这个时候@你多半就是在说这条，直接结合它回应"
                          "（那条带的图也已附在下方）；除非那条也没有实质内容，"
                          "才问 TA 想说什么。") % _bap["text"]
+        elif _bap.get("other") and msg.get("image_urls"):
+            # 艾特紧跟别人的图（WP-31，2026-12-17）：并进来的图不是 TA 发的——
+            # 如实写明是哪位群友、几秒前发的，指路看图回应。接图的分寸由随图的
+            # 看图指导管，这里不重复。
+            _oi_n = len(msg.get("image_urls") or [])
+            _oi_ag = _bap.get("ago")
+            if not isinstance(_oi_ag, int) or isinstance(_oi_ag, bool) or _oi_ag < 0:
+                try:
+                    _oi_ag = max(0, int(float(msg.get("ts") or 0)
+                                        - float(_bap.get("ts") or 0)))
+                except (TypeError, ValueError):
+                    _oi_ag = 0
+            _oi_unit = "几张图" if _oi_n > 1 else "张图"
+            _now_body = ("只@了你、没写正文；下面这%s是群友「%s」%d 秒前发的（不是 TA 发的）"
+                         "——TA 这个时候@你多半是想让你看这%s，看懂了就接着图回；"
+                         "拿不准就问 TA 想让你看哪里。"
+                         ) % (_oi_unit, str(_bap.get("sender_name") or "某人")[:40],
+                              _oi_ag, _oi_unit)
         elif _bap and msg.get("image_urls"):
             _now_body = ("只@了你、没写正文；TA 刚发的内容已并进本条（见下方"
                          "图片）——直接看图/内容回应。")

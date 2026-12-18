@@ -174,6 +174,7 @@ def load_reply_config_file():
               "botloop_quiet_mode",
               "wait_follow_enabled",
               "text_img_merge_enabled",
+              "bare_at_other_image_enabled",
               "vision_enabled", "vision_mode",
               "risk_limit_image_fetch",
               "risk_limit_image_fetch_per_min",
@@ -184,10 +185,13 @@ def load_reply_config_file():
     # 悄悄降温时长（WP-02）：daemon 闸门要读的键，坏值按默认
     # （反复撞线轮数/时间窗 2026-12-02 起固定为 3/30，不再读配置）
     # 等到了就接上后续内容（2026-12-03）：等待窗口秒数，坏值按默认
+    # 艾特紧跟别人的图（WP-31，2026-12-17）：间隔秒数，钳 1–30，坏值按默认
     for _bk, _lo, _hi in (("botloop_quiet_minutes", 1, 120),
-                          ("wait_follow_window_sec", 10, 600)):
+                          ("wait_follow_window_sec", 10, 600),
+                          ("bare_at_other_image_sec", 1, 30)):
         _dv = {"botloop_quiet_minutes": 15,
-               "wait_follow_window_sec": 60}[_bk]
+               "wait_follow_window_sec": 60,
+               "bare_at_other_image_sec": 5}[_bk]
         try:
             cfg[_bk] = max(_lo, min(_hi, int(data.get(_bk, _dv))))
         except (TypeError, ValueError):
@@ -1902,13 +1906,58 @@ class Daemon:
             return rec
         return None
 
+    def _bare_at_other_image(self):
+        """艾特紧跟别人的图（WP-31）：读 (开关, 间隔秒)。缺键＝开、5 秒；只有
+        布尔假才算关；间隔钳 1–30、坏值回 5（读取时再钳一次，不依赖写盘的一方）。"""
+        rc = self._reply_config()
+        try:
+            sec = max(1, min(30, int(rc.get("bare_at_other_image_sec", 5))))
+        except (TypeError, ValueError):
+            sec = 5
+        return rc.get("bare_at_other_image_enabled", True) is not False, sec
+
+    def _prev_other_image(self, chat_type, chat_id, at_sender, at_ts, within,
+                          at_mid=""):
+        """艾特紧跟别人的图（WP-31）：这条@之前紧挨着的那条群消息是另一位群友
+        发的带图消息时，回那条历史记录；否则回 None。
+
+        「紧挨着」＝倒着看历史，跳过这条@之后才入史的、机器人自己的消息与这条@
+        自己的记录（按消息编号认），碰到的第一条群消息就是它——中间隔了任何
+        别的群消息就不并（不越过它去找更早的图）。合并转发记录里的图不取
+        （分不清哪张是记录里的，同 _prev_substantive 的处理）。"""
+        key = "%s_%s" % (chat_type, chat_id)
+        with self.lock:
+            hist = list(self.mem_history.get(key, []))
+        for rec in reversed(hist):
+            rts = rec.get("ts", 0)
+            if rts > at_ts or rec.get("is_bot"):
+                continue
+            if at_mid and str(rec.get("message_id") or "") == str(at_mid):
+                continue
+            if _FWD_TEXT_PREFIX in str(rec.get("text") or ""):
+                return None
+            if str(rec.get("sender_id") or "") == str(at_sender):
+                return None
+            imgs = rec.get("image_urls") or []
+            if not imgs or at_ts - rts > within:
+                return None
+            return rec
+        return None
+
     def _at_deferred_push(self, it, ck):
         """裸@延迟入箱（独立线程）：睡 3s 后取同发送者 120s 内最后一条实质
         消息补进本条——TA 先发内容再@、或先@再补内容都覆盖（等待期补发的
         内容自身触发已被压掉，入史后在这里被捞到）。带正文的@补发会把
-        cancel 置位：本条直接丢弃，由那条自己回，绝不对同一内容回两次。"""
+        cancel 置位：本条直接丢弃，由那条自己回，绝不对同一内容回两次。
+
+        同发送者规则没捞到东西时，再看一条窄规则（WP-31，2026-12-17 用户定；
+        开关默认开——这是用户逐项点头的例外，与「涉及群友数据的功能默认关」
+        的常设规矩不同）：这条@之前紧挨着的那条群消息是另一位群友发的、带图、
+        距这条@不超过 N 秒 → 把那张图并进本条让模型看图回应，只并图不并字
+        （见 _prev_other_image）。"""
         time.sleep(3.0)
-        prev = None
+        prev = other = None
+        _oai_ag = 0
         with self.lock:
             pend = self._at_pending.get(ck)
             self._at_pending.pop(ck, None)
@@ -1916,6 +1965,21 @@ class Daemon:
                 return
             prev = self._prev_substantive(it["chat_type"], it["chat_id"],
                                           it.get("sender_id"), within=120)
+            if not prev:
+                try:
+                    _oai_on, _oai_sec = self._bare_at_other_image()
+                    if _oai_on:
+                        _at_ts = it.get("ts") or 0
+                        other = self._prev_other_image(
+                            it["chat_type"], it["chat_id"], it.get("sender_id"),
+                            _at_ts, within=_oai_sec,
+                            at_mid=str(it.get("message_id") or ""))
+                        if other:
+                            _oai_ag = max(0, int(_at_ts - other.get("ts", 0)))
+                except Exception as e:
+                    # 新规则出任何岔子都不能让这条@丢掉：退回不并，照旧入箱
+                    other = None
+                    out("DAEMON_BARE_AT_OTHER_ERR %r" % (e,))
             if self.acked_max >= it["id"]:
                 # 延迟期间 agent 可能已确认更高 id——重编号防本条被永久跳过
                 self.seq = max(self.seq, self.acked_max) + 1
@@ -1930,6 +1994,17 @@ class Daemon:
             out("DAEMON_BARE_AT_MERGE id=%s chat=%s/%s prev=%.40s img=%d"
                 % (it["id"], it["chat_type"], it["chat_id"],
                    pt.replace("\n", " "), len(it["image_urls"])))
+        elif other:
+            it["bare_at_prev"] = {"text": "", "ts": other.get("ts", 0),
+                                  "sender_name": str(other.get("sender_name") or "")[:40],
+                                  "other": True, "ago": _oai_ag}
+            it.setdefault("image_urls", [])
+            for mu in (other.get("image_urls") or [])[:2]:
+                if mu and mu not in it["image_urls"]:
+                    it["image_urls"].append(mu)
+            out("DAEMON_BARE_AT_OTHER_IMG id=%s chat=%s/%s ago=%s img=%d"
+                % (it["id"], it["chat_type"], it["chat_id"], _oai_ag,
+                   len(it["image_urls"])))
         self.inbox.append(it)
 
     # ---------- 等到了就接上后续内容（wait_follow，2026-12-03） ----------
