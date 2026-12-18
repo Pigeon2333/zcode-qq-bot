@@ -1,0 +1,98 @@
+# 持续集成（WP-34，2026-12-18）。第一批只上 Windows，跑点名的纯逻辑冒烟。
+#
+# 跑法与本机全套回归是同一条：BOT_REPORTS/_run_all_smoke.py 加脚本名——名字带 .py 才是
+# 精确匹配（不带后缀是子串匹配，_smoke_botloop 会把 _smoke_botloop_intent 一起带上）。
+#
+# 怎么挑的：先在「只有已入库文件」的干净副本上把全部冒烟逐个跑了一遍出表，再在一个只带
+# 标准库的空环境里把这一批原样复跑——不需要安装任何第三方包（产品代码里的第三方包都是
+# 用到才加载，这一批用不到）。往清单里加脚本之前，先按同样的办法在干净副本上跑过。
+#
+# 暂时不在清单里的（第二批再处理）：
+#   - 依赖仓库 git 元数据的（_smoke_plugin_sandbox_host 要 git archive）；
+#   - 对工作区行尾有假设的（_smoke_plugin_sandbox_builtin / _market 按字节比行尾，
+#     而行尾取决于这台机器怎么检出）；
+#   - 要在 BOT_REPORTS 目录下跑的（_smoke_vision_merge2，跑器有这条例外，清单里不便表达）；
+#   - 会连真实协议端或真拉起组件的。
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# 同一分支上来了新推送，就取消还没跑完的旧一轮
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  smokes-windows:
+    name: 冒烟（Windows）
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: 看一眼环境
+        run: |
+          python --version
+          node --version
+      - name: 跑第一批冒烟
+        shell: pwsh
+        run: |
+          # 跑器开头要求数据目录存在（本机上它是机器人的数据目录，跑完要核对它没被冒烟
+          # 改动）。这台机器上没有这个目录——建一个空的，让它走「全部文件严格核对」：
+          # 空目录＝零个文件，核对不受影响。
+          New-Item -ItemType Directory -Force "$HOME\.zcode-qq-bot" | Out-Null
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $smokes = @(
+            # —— 配置、令牌与鉴权 ——
+            "_smoke_cfg_fresh.py"            # 配置热加载「刚写完不信签名」窗口
+            "_smoke_wstoken.py"              # 协议端鉴权：令牌单一来源（临时目录，不连协议端）
+            "_smoke_authswitch.py"           # 统一授权开关（危险操作要不要授权码）
+            "_smoke_uisec.py"                # 管理台安全六项（离线；node 只做页面脚本语法核对）
+            "_smoke_uicors.py"               # 管理台跨域（现取端口）
+            "_smoke_local_api.py"            # 「允许连接本机模型服务」开关（现取端口、出站绊线）
+            "_smoke_toolloop_auth.py"        # 工具循环里危险动作的授权
+            # —— 消息管道、确认水位与入口闸门 ——
+            "_smoke_ackrelease.py"           # 确认按编号顺序放行（水位语义）、防重复回复
+            "_smoke_daemonfix.py"            # 入箱、去重、补内容的既有行为
+            "_smoke_msg_dedup.py"            # 同一条消息只入箱一次
+            "_smoke_ws_status.py"            # 协议状态上报与能力探测
+            "_smoke_pause_backlog.py"        # 暂停与积压恢复（输出里的回溯是用例故意制造的）
+            "_smoke_nokey_commands.py"       # 没密钥时的内置指令（只执行一次）
+            "_smoke_owner_private_gate.py"   # 主人私聊免私聊开关、按条移除
+            # —— 备份与锁 ——
+            "_smoke_backup_lock.py"          # 备份的跨进程锁（约 10 秒）
+            "_smoke_admin_backup0529.py"     # 「立即备份」接口
+            # —— 管理台页面渲染（打桩，不起真服务）——
+            "_smoke_admin_small0529.py"
+            "_smoke_admin_settings0529.py"
+            "_smoke_uifix2.py"               # 管理台修复第二批（含从备份恢复）
+            # —— 限额、健康、进程与权限 ——
+            "_smoke_imgfetch_limit.py"       # 取图限频的上限可设置
+            "_smoke_health_routes.py"        # 免令牌的健康探测路由（现取端口）
+            "_smoke_modelhealth.py"          # 模型调用健康度与「调不到模型」提醒
+            "_smoke_proctree.py"             # 进程树（只结束它自己起的进程）
+            "_smoke_plugin_perms.py"         # 插件权限声明
+            # —— 提示词与工具出口 ——
+            "_smoke_tool_leak.py"            # 工具调用行不外泄、重试过衔接点
+            "_smoke_moderation_retry.py"     # 审核拒绝后的兜底重试
+            "_smoke_tool_multiline.py"       # 多行工具参数的口子
+            "_smoke_not_addressed.py"        # 不是在问机器人就别接
+            # —— 近期新增 ——
+            "_smoke_panel_handshake.py"      # ZCode 侧栏面板的握手（node 沙箱）
+            "_smoke_bare_at_other_image.py"  # 艾特紧跟别人的图时也并入
+          )
+          python BOT_REPORTS/_run_all_smoke.py @smokes
