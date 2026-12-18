@@ -1003,7 +1003,8 @@ async function vStatus(){
  const keyWarn=(String(c.bot_qq||'').trim()&&!hasKey)?
   '<div class="card" style="border:1px solid var(--warn)"><b>还差最后一步：AI 大脑还没有 API Key</b>'
   +'<div class="k" style="margin-top:4px">机器人现在能连上 QQ，但不会说话（agent 会一直在线等待，不会算启动失败）。'
-  +'填好后立即生效、无需重启：免费注册 <a href="https://open.bigmodel.cn" target="_blank">open.bigmodel.cn</a> → 创建 API Key → 到「设置 → 模型与消耗 → API Key」粘贴（供应商选「智谱」），或用 DeepSeek Key（供应商选 DeepSeek）；也支持 Kimi/OpenAI 等其他供应商。主人现在就可以在私聊里发「帮助」查看不需要模型的内置指令。</div>'
+  +'填好后立即生效、无需重启：免费注册 <a href="https://open.bigmodel.cn" target="_blank">open.bigmodel.cn</a> → 创建 API Key → 到「设置 → 模型与消耗 → API Key」粘贴（供应商选「智谱」），或用 DeepSeek Key（供应商选 DeepSeek）；也支持 Kimi/OpenAI 等其他供应商。主人现在就可以在私聊里发「帮助」查看不需要模型的内置指令。'
+  +(String(c.owner_qq||'').trim()?'':'主人 QQ 号还没填：机器人认不出哪条私聊是主人发的，先到「设置 → 通用」页「机器人是谁、怎么称呼」卡里把「你的 QQ 号」填上。')+'</div>'
   +'<div style="margin-top:8px"><button class="act" onclick="goSettings(\'model\')">去填 Key</button></div></div>':'';
  // 掉线提醒：daemon 在跑、但和协议框架的连接断了超过 1 分钟，状态页顶部常驻一条。
  // 刚启动、重连中的那几十秒不打扰（状态页每 10 秒刷新一次，_wsDownSince 跨刷新保留）
@@ -1815,10 +1816,10 @@ async function vPrivate(){
    <span><b>聊到一半的主动追问</b><div class="k" style="margin-top:2px">和对方私聊着、对方忽然不说话了——沉默一会儿后机器人会像真人那样主动追问一句（具体说什么由人设和当时的对话决定）。每轮最多追问 <input type="number" min="1" max="5" value="${rv.nudge_max_strikes??2}" style="width:44px" onchange="saveKVLoad('/api/reply-config',{nudge_max_strikes:Math.max(1,Math.min(5,parseInt(this.value)||2))},'追问次数已更新')"> 次；对方回复即重新计时。沉默 <input type="number" min="30" max="1800" value="${rv.nudge_delay_min_sec??150}" style="width:60px" onchange="saveKVLoad('/api/reply-config',{nudge_delay_min_sec:Math.max(30,Math.min(1800,parseInt(this.value)||150))},'追问延迟已更新')"> 秒后开始（实际会在一个小区间内随机，更自然）。安静模式/禁用时段时不追</div></span></label></div>
  </div> <div class="card">
   <label class="master" style="margin-bottom:8px"><input type="checkbox" id="penabled" ${on?'checked':''} onchange="savePrivate()">
-   <span><b>回应私信</b><div class="k" style="margin-top:3px">默认关闭；开启后机器人会回复私聊消息</div></span></label>
+   <span><b>回应私信</b><div class="k" style="margin-top:3px">默认关闭；开启后机器人会回复私聊消息（主人本人的私聊不受这个开关限制）</div></span></label>
   <div class="${on?'':'dimmed'}">
   <label class="master"><input type="checkbox" id="pallowall" ${all?'checked':''} onchange="savePrivate()">
-   <span>回复所有人的私信<div class="k" style="margin-top:3px">关闭后仅回复下方白名单中的 QQ 号</div></span></label>
+   <span>回复所有人的私信<div class="k" style="margin-top:3px">关闭后仅回复下方白名单中的 QQ 号（主人除外）</div></span></label>
  </div></div>
  <div class="card ${((on&&!all)?'':'dimmed')}"><div class="k">私信白名单（仅回复列表内 QQ 号的私信，改动即时生效${all?'；当前被上面的"回复所有人"覆盖，列表保留不丢':''}）</div>
   <div class="chain" style="margin-top:10px">${rows||'<i class="k">空（未配置任何 QQ，将无人可私聊触发）</i>'}</div>

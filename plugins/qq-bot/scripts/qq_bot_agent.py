@@ -598,6 +598,18 @@ class DaemonClient:
         r = self._request("GET", "/inbox?triggered=1&limit=20")
         return r.get("items", []) if r.get("ok") else []
 
+    def inbox_triggered_or_none(self):
+        # 等待密钥期间专用（WP-30 修订）：同一个接口，区别是「没取到」（回包不是
+        # 字典、不是 ok、items 不是列表）回 None，不折成空表——等待分支靠它分清
+        # 「窗口里真的没有条目」和「这一轮没取到」：取不到的那一轮不能作废记账
+        # （作废了，还留在收件箱里的指令会被当新指令再执行一次）。连接异常、超时、
+        # 回包不是 JSON 照旧直接抛出。正常循环仍用 inbox_triggered()，没有动。
+        r = self._request("GET", "/inbox?triggered=1&limit=20")
+        if not isinstance(r, dict) or not r.get("ok"):
+            return None
+        items = r.get("items")
+        return items if isinstance(items, list) else None
+
     def history(self, chat_type, chat_id, limit=20):
         q = "/history?chat_type=%s&chat_id=%s&limit=%d" % (
             chat_type, urllib.parse.quote(str(chat_id), safe=""), limit)
@@ -852,6 +864,11 @@ class DaemonClient:
         if not _ack_ok(r):
             _ack_failed(ids)       # 回包不是 ok（以前不查，也被当成送到了）
         return r
+
+    def inbox_remove(self, ids):
+        # 按条移除（WP-30，等待分支专用）：不是水位、不碰 acked_max；等待分支里
+        # 没有并行屏障，不走 _ACK_TLS 截流，直接发
+        return self._request("POST", "/inbox/remove", {"ids": ids})
 
     def status(self):
         r = self._request("GET", "/status")
@@ -14026,9 +14043,11 @@ def _timer_loop(daemon, idle_sleep):
 
 # 等待密钥期间「已经处理、还没确认掉」的那一条（见 _nokey_owner_tick）：
 # id＝消息编号；key＝会话＋原文（消息管道重启后编号会重排，只认编号会认错消息）；
-# reply＝要回给主人的话；sent＝回复发出去了没有；tries＝失败的次数
-_NOKEY_PENDING = {"id": None, "key": "", "reply": "", "sent": False, "tries": 0}
-# 同一条指令连续失败这么多次（一轮 1.5 秒）就放弃：确认掉、不再重试
+# chat＝会话号（收尾 _nokey_flush 补发送要用）；reply＝要回给主人的话；
+# sent＝回复发出去了没有；tries＝失败的次数
+_NOKEY_PENDING = {"id": None, "key": "", "chat": "", "reply": "", "sent": False,
+                  "tries": 0}
+# 同一条指令连续失败这么多次（一轮 1.5 秒）就放弃：按条移除掉、不再重试
 _NOKEY_MAX_TRIES = 80
 # 等密钥期间的失败日志限频用：各类上一回写日志的时刻
 _NOKEY_FAIL_LOG_AT = {"inbox": 0.0, "tick": 0.0, "ack": 0.0, "cmd": 0.0, "send": 0.0}
@@ -14049,26 +14068,44 @@ def _nokey_fail(kind, e):
 
 
 def _nokey_pending_clear():
-    _NOKEY_PENDING.update(id=None, key="", reply="", sent=False, tries=0)
+    _NOKEY_PENDING.update(id=None, key="", chat="", reply="", sent=False, tries=0)
 
 
 def _nokey_msg_key(msg):
     return "%s\n%s" % ((msg or {}).get("chat_id"), str((msg or {}).get("text") or ""))
 
 
+def _nokey_remove_done(r, mid):
+    """判一条按条移除的回包：返回 (完成了吗, gone 或失败原因)。
+    回包不是字典、或 ok 为假 → 没完成（第二个值给调用方记日志）；mid 在 missing
+    里 → 完成（gone=True：条目已经不在收件箱里——比如消息管道重启过、被别处
+    处理掉了）；在 removed 里 → 完成（gone=False）；两处都不在（回包形状不对）
+    → 没完成。"""
+    if not isinstance(r, dict) or not r.get("ok", True):
+        return False, ((r.get("error") if isinstance(r, dict) else None)
+                       or "ok:false")
+    if mid in (r.get("missing") or []):
+        return True, True
+    if mid in (r.get("removed") or []):
+        return True, False
+    return False, "回包里没有这一条"
+
+
 def _nokey_giveup(daemon, mid, msg, why):
-    """这一条不再重试：确认掉。不确认的话它会一直压在收件箱最前面，后面主人的指令
-    全都轮不到——宁可丢这一条的回复，不能把通道堵死（指令只执行过这一次，确认掉不会
-    重复执行）。确认本身没成功就留着记账（tries 记满），下一轮只再试确认。"""
-    _NOKEY_PENDING.update(id=mid, key=_nokey_msg_key(msg), reply="", sent=True,
+    """这一条不再重试：按条移除掉。指令已经执行过（或连续失败到上限），留在收件箱
+    里的话，配好密钥后的正常循环会把它再执行一次——移除掉就不会（宁可丢这一条
+    还没送出去的回复）。移除本身没成功就留着记账（tries 记满），下一轮只再试移除。"""
+    _NOKEY_PENDING.update(id=mid, key=_nokey_msg_key(msg),
+                          chat=(msg or {}).get("chat_id"), reply="", sent=True,
                           tries=_NOKEY_MAX_TRIES)
     try:
-        r = daemon.ack([mid])
+        r = daemon.inbox_remove([mid])
     except Exception as e:
         _nokey_fail("ack", e)
         return False
-    if isinstance(r, dict) and not r.get("ok", True):
-        _nokey_fail("ack", r.get("error") or "ok:false")
+    ok_r, gone_r = _nokey_remove_done(r, mid)
+    if not ok_r:
+        _nokey_fail("ack", gone_r)
         return False
     _nokey_pending_clear()
     out("AGENT_OWNER_CMD_NOKEY_GIVEUP msg_id=%s why=%s cmd=%.30s"
@@ -14077,90 +14114,172 @@ def _nokey_giveup(daemon, mid, msg, why):
 
 
 def _nokey_owner_tick(daemon):
-    """等密钥期间的一轮（WP-28）：收件箱里编号最小的未确认触发条目如果是主人私聊的
-    内置指令，就回复并确认它；其余什么都不做——留在收件箱里，密钥配好后由正常循环
-    照旧处理（加这一步之前就是这个行为）。返回 True＝这一轮处理（或补确认）了一条。
+    """等密钥期间的一轮（WP-28；WP-30 改成扫整个窗口、按条移除）：收件箱里主人
+    私聊的内置指令按编号顺序处理，一轮至多处理一条；其余什么都不做——留在收件箱
+    里，密钥配好后由正常循环照旧处理。返回 True＝这一轮处理（或补发送/补移除）
+    了一条。
 
-    只看编号最小的那一条：daemon 的确认是水位语义（确认一个编号会把不超过它的
-    条目全部弹出），跳过前面的条目去确认后面的一条，会把前面还没处理的触发消息
-    连带丢掉。取的是 inbox_triggered()（只回触发的未确认条目、按编号升序）——
+    扫整个窗口：确认从水位 ack 改成了按条移除（inbox_remove，不碰 acked_max），
+    处理后面的指令不会再把前面还没处理的消息连带丢掉——主人指令前面压着普通话或
+    别人的消息都不挡路。一轮只处理一条：记账只有一格（「指令只执行一次」的保证），
+    处理完一条（或这条要重试）本轮就到此为止。取的是 inbox_triggered_or_none()
+    （与正常循环同一个接口：只回触发的未确认条目、按编号升序；没取到回 None）——
     非触发条目不需要谁处理，不挡路。
+
+    记账对账：上一轮没走完的那条如果已不在窗口里（被别处确认/移除掉、消息管道
+    重启过编号重排），或找得到但会话＋原文对不上，就把记账作废——免得拿旧编号去
+    盲移除一条没回复过的新消息。没取到窗口的那一轮不对账、也不作废记账：分不清
+    记账那条还在不在，作废了的话还留在收件箱里的指令会被当新指令再执行一次。
 
     门槛与限额快速通道完全相同：主人＋私聊＋remote_control_enabled。
 
     指令只执行一次：执行（可能带本地副作用——加了一条定时任务、写了一个转交文件）
-    之后先记账再去发送；发送没成功，下一轮只补发送、不重复执行。发送没有成功就不
-    确认（没发出去就不能当成处理过——下一位处理它的人还得看得到）；回复发出去了但
-    确认没送到，下一轮只补确认、不再回复一遍。同一条连续失败太多次就确认掉、放弃
-    （_nokey_giveup）：不确认它会一直压在最前面，后面主人的指令全都轮不到。"""
+    之后先记账再去发送；发送没成功，下一轮只补发送、不重复执行。发送成功就按条
+    移除；移除没成功，下一轮只补移除、不再回复一遍。同一条连续失败太多次就移除掉、
+    放弃（_nokey_giveup）。"""
     try:
-        items = daemon.inbox_triggered()
+        items = daemon.inbox_triggered_or_none()
     except Exception as e:
         _nokey_fail("inbox", e)
         return False
-    if not isinstance(items, list):
-        _nokey_fail("inbox", "收件箱返回的不是列表：%s" % type(items).__name__)
+    if items is None:
+        # 这一轮没取到窗口（回包不是字典 / 不是 ok / items 不是列表）：分不清记账
+        # 的那条还在不在——不作废记账、什么都不做，下一轮再看。折成空表去对账的话
+        # 记账会被作废，还留在收件箱里的指令下一轮就被当新指令再执行一次
+        _nokey_fail("inbox", "收件箱没取到（回包不是 ok 或形状不对）")
         return False
+    pend = _NOKEY_PENDING
+    if pend["id"] is not None:
+        _pm = next((m for m in items if isinstance(m, dict)
+                    and m.get("id") == pend["id"]), None)
+        if _pm is None or _nokey_msg_key(_pm) != pend["key"]:
+            # 记账的那条已经不在窗口里（被别处确认/移除掉、消息管道重启过编号
+            # 重新排了），或同编号的是另一条消息——记账作废
+            _nokey_pending_clear()
     if not items:
         return False
-    msg = items[0]
-    if not isinstance(msg, dict) or not isinstance(msg.get("id"), int) \
-            or isinstance(msg.get("id"), bool):
-        return False
-    mid = msg["id"]
-    mkey = _nokey_msg_key(msg)
-    pend = _NOKEY_PENDING
-    if pend["id"] is not None and (pend["id"] != mid or pend["key"] != mkey):
-        # 上一次没走完的那一条已经不在最前面了（确认到了、被带出去了，或者消息管道
-        # 重启过、编号重新排了）——记账作废，免得拿旧编号去盲确认一条没回复过的新消息
+    for msg in items:
+        if not isinstance(msg, dict) or not isinstance(msg.get("id"), int) \
+                or isinstance(msg.get("id"), bool):
+            continue
+        mid = msg["id"]
+        mkey = _nokey_msg_key(msg)
+        if pend["id"] != mid:
+            if not is_owner(msg) or msg.get("chat_type") != "private" \
+                    or not feature_enabled("remote_control_enabled"):
+                continue
+            try:
+                handled, reply = owner_command(msg, daemon)
+            except Exception as e:
+                # 指令自己出错了：与限额快速通道的口径一致——只执行这一次，移除掉
+                _nokey_fail("cmd", e)
+                return _nokey_giveup(daemon, mid, msg, "cmd")
+            if not handled or not isinstance(reply, str) or not reply.strip():
+                # 没命中或回复空白：不处理、不移除、不记账——留在收件箱里，
+                # 密钥配好后由正常循环照旧处理
+                continue
+            pend.update(id=mid, key=mkey, chat=msg.get("chat_id"),
+                        reply=reply, sent=False, tries=0)
+        elif pend["tries"] >= _NOKEY_MAX_TRIES:
+            return _nokey_giveup(daemon, mid, msg, "tries")
+        if not pend["sent"]:
+            try:
+                r = daemon.send("private", msg.get("chat_id"), [pend["reply"]])
+            except Exception as e:
+                _nokey_fail("send", e)
+                return _nokey_bump(daemon, mid, msg, "send")
+            if isinstance(r, dict) and not r.get("ok", True):
+                _nokey_fail("send", r.get("error") or "ok:false")
+                return _nokey_bump(daemon, mid, msg, "send")
+            pend["sent"] = True
+        try:
+            r = daemon.inbox_remove([mid])
+        except Exception as e:
+            _nokey_fail("ack", e)
+            return False
+        ok_r, gone_r = _nokey_remove_done(r, mid)
+        if not ok_r:
+            # 移除被拒或回包形状不对：不能当成完成（否则配好密钥后正常循环会把
+            # 这条再执行一次）
+            _nokey_fail("ack", gone_r)
+            return False
         _nokey_pending_clear()
-    if pend["id"] == mid and pend["tries"] >= _NOKEY_MAX_TRIES:
-        return _nokey_giveup(daemon, mid, msg, "tries")
-    if pend["id"] != mid:
-        if not is_owner(msg) or msg.get("chat_type") != "private" \
-                or not feature_enabled("remote_control_enabled"):
-            return False
-        try:
-            handled, reply = owner_command(msg, daemon)
-        except Exception as e:
-            # 指令自己出错了：与限额快速通道的口径一致——只执行这一次，确认掉
-            _nokey_fail("cmd", e)
-            return _nokey_giveup(daemon, mid, msg, "cmd")
-        if not handled or not isinstance(reply, str) or not reply.strip():
-            return False
-        pend.update(id=mid, key=mkey, reply=reply, sent=False, tries=0)
-    if not pend["sent"]:
-        try:
-            r = daemon.send("private", msg.get("chat_id"), [pend["reply"]])
-        except Exception as e:
-            _nokey_fail("send", e)
-            return _nokey_bump(daemon, mid, msg, "send")
-        if isinstance(r, dict) and not r.get("ok", True):
-            _nokey_fail("send", r.get("error") or "ok:false")
-            return _nokey_bump(daemon, mid, msg, "send")
-        pend["sent"] = True
-    try:
-        r = daemon.ack([mid])
-    except Exception as e:
-        _nokey_fail("ack", e)
-        return False
-    if isinstance(r, dict) and not r.get("ok", True):
-        # 确认被拒：不能当成成功（否则下一轮会把同一条再回复一遍）
-        _nokey_fail("ack", r.get("error") or "ok:false")
-        return False
-    _nokey_pending_clear()
-    RT.count_processed()
-    out("AGENT_OWNER_CMD_NOKEY msg_id=%s chat=private/%s cmd=%.30s"
-        % (mid, msg.get("chat_id"), str(msg.get("text") or "")))
-    return True
+        RT.count_processed()
+        out("AGENT_OWNER_CMD_NOKEY msg_id=%s chat=private/%s %scmd=%.30s"
+            % (mid, msg.get("chat_id"), "gone=1 " if gone_r else "",
+               str(msg.get("text") or "")))
+        return True
+    return False
 
 
 def _nokey_bump(daemon, mid, msg, why):
-    """指令执行或发送失败了一次：记一次；到上限就确认掉、放弃（见 _nokey_giveup）。"""
+    """指令执行或发送失败了一次：记一次；到上限就按条移除掉、放弃（见 _nokey_giveup）。"""
     _NOKEY_PENDING["tries"] += 1
     if _NOKEY_PENDING["tries"] < _NOKEY_MAX_TRIES:
         return False
     return _nokey_giveup(daemon, mid, msg, why)
+
+
+def _nokey_flush(daemon):
+    """离开等待分支前的收尾（WP-30 4.4；修订：移除前先对账）：密钥配好了、循环要
+    跳出，记账里可能还压着一条已执行、没送达或没移除的指令——不收尾的话，正常
+    循环会把这条还留在收件箱里的指令再执行一次（门槛与等待分支完全相同），带副
+    作用的指令就重复了。这里把最后一步做完：回复没发出去就再试着发一次（只试这
+    一次，失败只记一行），然后按条移除。绝不再调 owner_command——「指令只执行
+    一次」的保证不能变。
+
+    移除前先对账：消息管道重启过的话编号会重排，同号的可能是别人的新消息——记账
+    那条还在窗口里、且会话＋原文都对得上才移除；不在窗口里（日志 gone=1）或同号
+    的是另一条消息（日志 other=1）就只把记账作废、不动收件箱。
+
+    残余风险：窗口没取到（回包不是 ok / 连不上）或移除没成功时，记账留着、条目
+    可能还在收件箱里，正常循环起来仍可能把它再执行一次——记 AGENT_NOKEY_FLUSH_FAIL
+    后如实保留现场（派单订正 4.4 明示接受）；不核对就盲移除则可能移掉别人的新
+    消息，两害相权取前者。"""
+    pend = _NOKEY_PENDING
+    if pend["id"] is None:
+        return
+    sent = 1 if pend["sent"] else 0
+    if not pend["sent"]:
+        try:
+            r = daemon.send("private", pend["chat"], [pend["reply"]])
+            if isinstance(r, dict) and not r.get("ok", True):
+                _nokey_fail("send", r.get("error") or "ok:false")
+            else:
+                sent = 1
+        except Exception as e:
+            _nokey_fail("send", e)
+    # 移除前先对账（WP-30 修订）：消息管道重启过的话编号会重排，同号的可能是别人
+    # 的新消息——记账那条还在窗口里、且会话＋原文都对得上才移除
+    try:
+        items = daemon.inbox_triggered_or_none()
+    except Exception as e:
+        out("AGENT_NOKEY_FLUSH_FAIL msg_id=%s %r" % (pend["id"], e))
+        return
+    if items is None:
+        out("AGENT_NOKEY_FLUSH_FAIL msg_id=%s 收件箱没取到" % (pend["id"],))
+        return
+    _pm = next((m for m in items if isinstance(m, dict)
+                and m.get("id") == pend["id"]), None)
+    if _pm is None:
+        mark = " gone=1"       # 记账那条已经不在窗口里（比如消息管道重启过）：没东西可移除
+    elif _nokey_msg_key(_pm) != pend["key"]:
+        mark = " other=1"      # 同号的是另一条消息：不动它，留给正常循环
+    else:
+        mark = ""
+        try:
+            r = daemon.inbox_remove([pend["id"]])
+        except Exception as e:
+            out("AGENT_NOKEY_FLUSH_FAIL msg_id=%s %r" % (pend["id"], e))
+            return
+        ok_r, gone_r = _nokey_remove_done(r, pend["id"])
+        if not ok_r:
+            out("AGENT_NOKEY_FLUSH_FAIL msg_id=%s %s" % (pend["id"], gone_r))
+            return
+    mid = pend["id"]
+    _nokey_pending_clear()
+    RT.count_processed()
+    out("AGENT_OWNER_CMD_NOKEY_FLUSH msg_id=%s sent=%d%s" % (mid, sent, mark))
 
 
 def main():
@@ -14187,6 +14306,13 @@ def main():
         while True:
             time.sleep(1.5)
             if any_key_usable():
+                # 离开等待分支前先收尾（WP-30 4.4）：记账里可能还有一条已执行、
+                # 没送达/没移除的指令——不收尾的话，正常循环会把这条还留在收件箱
+                # 里的指令再执行一次（带副作用的指令就重复了）
+                try:
+                    _nokey_flush(daemon)
+                except Exception as e:
+                    _nokey_fail("tick", e)
                 out("AGENT_READY api key configured")
                 break
             # 等密钥期间主人私聊的内置指令照常可用（WP-28）：管理通道不耗模型额度，

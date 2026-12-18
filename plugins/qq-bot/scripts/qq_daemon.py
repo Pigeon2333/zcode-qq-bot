@@ -1324,10 +1324,13 @@ class Daemon:
             sender_name = str(sender.get("card") or sender.get("nickname") or user_id)
         else:
             pc = self._private_config()
-            if not pc["enabled"]:
-                return
-            if not pc["allow_all"] and str(user_id) not in pc["qq_whitelist"]:
-                return
+            # 主人本人的私聊不受「回应私信」开关与白名单限制（2026-12-17 用户定）；
+            # 黑名单在最前面、优先级最高，主人进了黑名单照样丢
+            if not self._is_owner_qq(user_id):
+                if not pc["enabled"]:
+                    return
+                if not pc["allow_all"] and str(user_id) not in pc["qq_whitelist"]:
+                    return
             chat_id = user_id
             chat_name = str(sender.get("nickname") or user_id)
             sender_name = chat_name
@@ -3646,6 +3649,28 @@ class Daemon:
                 self.inbox.popleft()
         return {"acked_max": self.acked_max}
 
+    def inbox_remove(self, ids):
+        """从收件箱里精确移除给定编号的条目——不是水位：不碰 acked_max，别的条目一律留着。
+        只给「大脑停在等待分支、此刻没有别的处理者在跑」的时候用（没密钥期间处理主人的
+        内置指令）。返回 {"ok": True, "removed": [...], "missing": [...]}。"""
+        want = []
+        for i in (ids or []):
+            if str(i).isdigit() and int(i) > 0 and int(i) not in want:
+                want.append(int(i))
+        removed, missing = [], []
+        with self.lock:
+            for i in want:
+                _k = next((k for k, it in enumerate(self.inbox)
+                           if it["id"] == i), None)
+                if _k is None:
+                    missing.append(i)
+                else:
+                    del self.inbox[_k]
+                    removed.append(i)
+        if removed:
+            out("INBOX_REMOVE ids=%s" % ",".join(str(i) for i in removed))
+        return {"ok": True, "removed": removed, "missing": missing}
+
     def status(self):
         last_ok = self.ws_last_ok
         entry = self._group_whitelist()  # 首次访问触发加载（sig 缓存，之后只是 stat）
@@ -4437,6 +4462,13 @@ class CtlHandler(http.server.BaseHTTPRequestHandler):
             d = self.daemon
             if u.path == "/ack":
                 return self._reply(200, {"ok": True, **d.inbox_ack(body.get("ids", []))})
+            if u.path == "/inbox/remove":
+                # 按条移除（WP-30，等待分支专用）：不是水位、不碰 acked_max；
+                # 请求体里一个合法编号都没有 → ok 假（与 /ack 的回包风格一致）
+                ids = body.get("ids", [])
+                if not [i for i in (ids or []) if str(i).isdigit() and int(i) > 0]:
+                    return self._reply(200, {"ok": False, "error": "ids 要是正整数列表"})
+                return self._reply(200, {"ok": True, **d.inbox_remove(ids)})
             if u.path == "/record-file":
                 # 语音转文件（插件能力）：{message_id} → {ok, path=mp3 本地路径}
                 return self._reply(200, d.get_voice_file(str(body.get("message_id") or "")))
