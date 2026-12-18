@@ -742,7 +742,7 @@ function esc(s){return String(s??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').
 function head(sub){return '<h2>'+TITLES[TAB]+'</h2>'+(sub?'<div class="sub">'+sub+'</div>':'')}
 function goTab(t){const b=document.querySelector('#nav button[data-t="'+t+'"]');if(b)b.click()}
 function skeleton(){$('#view').innerHTML='<h2>'+TITLES[TAB]+'</h2><div class="card" style="color:var(--dim);padding:26px 20px">加载中…</div>'}
-function toast(m,ok=true){const t=$('#toast');t.textContent=m;t.style.display='block';t.style.borderColor=ok?'var(--ok)':'var(--err)';setTimeout(()=>t.style.display='none',2600)}
+function toast(m,ok=true,ms=2600){const t=$('#toast');t.textContent=m;t.style.display='block';t.style.borderColor=ok?'var(--ok)':'var(--err)';setTimeout(()=>t.style.display='none',ms)}
 /* ---- 自制弹窗：dlgConfirm/dlgPrompt 返回 Promise（取消=false/null，ESC/点遮罩=取消） ---- */
 function _dlgBuild(title,body,withInput,okText,danger){
  const m=document.createElement('div');m.className='dlg-mask';
@@ -1550,7 +1550,7 @@ async function restorePicker(){
  const m=document.createElement('div');m.className='dlg-mask';
  const rows=list.map((b,i)=>'<label style="display:block;margin:6px 0"><input type="radio" name="rbsel" value="'+esc(b.name)+'"'+(i===0?' checked':'')+'> '+esc(b.name)+'（'+b.files+' 个文件 · '+new Date(b.mtime*1000).toLocaleString()+'）</label>').join('');
  m.innerHTML='<div class="dlg" role="dialog" style="max-width:420px;max-height:80vh;overflow-y:auto"><h3>从备份恢复</h3>'
-  +'<div class="dlg-body">选择一个备份，恢复会<b style="color:var(--err)">覆盖当前全部人设/记忆/配置/表情包索引等数据</b>（密钥不受影响）。目录：'+esc(d.root||'')+'</div>'
+  +'<div class="dlg-body">选择一个备份，恢复会<b style="color:var(--err)">覆盖当前全部人设/记忆/配置/表情包索引等数据</b>（密钥不受影响）；端口、目录这类本机设置保持现在的。目录：'+esc(d.root||'')+'</div>'
   +'<div style="margin-top:10px">'+rows+'</div>'
   +'<div class="dlg-btns"><button class="act ghost">取消</button><button class="act dlg-danger">恢复此备份</button></div></div>';
  document.body.appendChild(m);
@@ -1562,11 +1562,15 @@ async function restorePicker(){
   const sel=(m.querySelector('input[name=rbsel]:checked')||{}).value;
   close();
   if(!sel)return;
-  if(!await dlgConfirm({title:'确认恢复备份',body:'将用备份「'+sel+'」覆盖当前全部数据（人设、记忆、配置、表情包索引等）。此操作不可撤销，确定继续？',okText:'覆盖并恢复',danger:true}))return;
+  if(!await dlgConfirm({title:'确认恢复备份',body:'将用备份「'+sel+'」覆盖当前全部数据（人设、记忆、配置、表情包索引等）；端口、目录这类本机设置保持现在的。此操作不可撤销，确定继续？',okText:'覆盖并恢复',danger:true}))return;
   toast('正在恢复…');
   const r=await api('/api/backup-restore',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:sel})});
   if(r.ok===false){toast('恢复失败: '+(r.error||''),false);return}
-  toast('已恢复 '+r.count+' 个文件（配置已即时生效；建议重启 agent 确认）');
+  // 端口、目录这类本机设置没有跟着备份还原时多提一句（同机恢复、值都相同就不提）；
+  // 有文件没能恢复时必须说出来并多留一会儿（原先只报恢复成功的个数，失败的那些一声不吭）
+  const nk=(r.kept_host_keys||[]).length;
+  const nf=(r.failed||[]).length;
+  toast('已恢复 '+r.count+' 个文件（配置已即时生效；建议重启 agent 确认）'+(nk?'；其中 '+nk+' 项本机设置（端口、目录这些）保持本机现值，没有用备份里的':'')+(nf?'；有 '+nf+' 个文件没能恢复：'+(r.failed||[]).slice(0,5).join('、')+(nf>5?' 等':''):''),!nf,nf?8000:2600);
   load()}}
 async function toggleDevCtrl(on){
  const box=document.getElementById('devon');
@@ -8775,6 +8779,7 @@ class UiHandler(BaseHTTPRequestHandler):
             if not src_dir.is_dir():
                 return self._reply(400, {"ok": False, "error": "备份不存在: %s" % name})
             restored, missing, overlay = [], [], []
+            kept_keys = []     # 保留本机现值的宿主设置（WP-33，只有 app_config.json 会填）
 
             def _rm_restore_path(p):
                 if p.is_dir() and not p.is_symlink():
@@ -8834,6 +8839,7 @@ class UiHandler(BaseHTTPRequestHandler):
                     continue
                 if not src.is_file():
                     continue
+                kept = []
                 try:
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     text = src.read_text(encoding="utf-8")
@@ -8845,6 +8851,16 @@ class UiHandler(BaseHTTPRequestHandler):
                     except OSError:
                         missing.append(rel)
                     continue
+                if os.path.basename(rel) == "app_config.json":
+                    # 宿主相关设置保留本机现值（WP-33）：端口、目录、协议框架、开机
+                    # 自启这些跟这台电脑绑定，不用备份里的；其余键照旧取备份里的。
+                    # 合并出任何岔子：这一项不恢复（本机配置原样）并记入 failed——
+                    # 既不能拿备份里的宿主设置去盖本机的，也不能让后面的文件跟着不恢复
+                    try:
+                        text, kept = C.restore_app_config_text(text)
+                    except Exception:
+                        missing.append(rel)
+                        continue
                 tmp = dst.with_suffix(dst.suffix + ".restore.tmp")
                 last = None
                 for attempt in range(6):
@@ -8863,10 +8879,12 @@ class UiHandler(BaseHTTPRequestHandler):
                     except OSError:
                         missing.append(rel)
                         continue
+                kept_keys = kept     # 真写进去了才算（上面几条没写成的路径都不记）
                 restored.append(rel)
             return self._reply(200, {"ok": True, "restored": restored,
                                      "failed": missing, "overlay": overlay,
-                                     "count": len(restored)})
+                                     "count": len(restored),
+                                     "kept_host_keys": kept_keys})
         if u.path == "/api/config":
             cfg = load_json_const(MODEL_CHAIN_PATH, {})
             if "models" in body:

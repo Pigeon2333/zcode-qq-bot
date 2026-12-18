@@ -168,6 +168,17 @@ DEFAULT_CONFIG = {
     "update_skip_version": "",     # 用户选择跳过的版本号（如 0.1.2）
 }
 
+# 从备份恢复时保留本机现值的键（WP-33，2026-12-17 用户定）：端口、目录、协议框架、
+# 开机自启这些跟「这台电脑」绑定——换机 / 重装后从备份恢复，备份里的值会让组件
+# 互连不上、找错目录、旧机的自启与任务目录接管本机。只在恢复这一侧生效（备份仍是
+# 全量；想连端口一起还原的人恢复后手工改）。合并规则见 restore_app_config_text。
+# 2026-12-18 用户定再加三个：外部协议端地址与连接预设（换机后多半要重填）、
+# ZCode 数据根（跟机器上的安装位置走；默认空串＝跟随用户目录）。
+HOST_SETTINGS = ("ui_port", "daemon_port", "agent_admin_port", "napcat_ws_port",
+                 "llonebot_ws_port", "qqnt_dir", "llonebot_dir", "task_workspace",
+                 "backup_dir", "logs_dir", "autostart_with_windows", "protocol_backend",
+                 "onebot_ws_url", "onebot_ws_preset", "zcode_ctx_root")
+
 
 def onebot_ws_url_error(url):
     """外部协议端地址的合规校验（前后端共用这一份规则）。返回给用户看的
@@ -635,6 +646,43 @@ def save_app_config(cfg):
         return merged
     except OSError:
         raise last if last else OSError("保存 app_config 失败")
+
+
+def restore_app_config_text(snap_text):
+    """从备份恢复 app_config.json 前的按键合并（WP-33）。回 (要写盘的文本, 保留本机的键列表)。
+
+    备份里的内容不是 JSON 对象（损坏 / 是数组 / 是字符串）→ (原文, [])，照从前逐字节
+    恢复。HOST_SETTINGS 里的键保留本机现值（此刻 load_app_config 读到的；备份里缺的
+    也保留），其余键（含 DEFAULT_CONFIG 没登记的）取备份里的值。没有任何键需要保留
+    （同机恢复的常态）→ (原文, [])，不重新排版。返回的键列表只列「备份里的值与本机
+    现值不同、或备份里没有」的那些——值相同的不列，同机恢复时界面就不多弹一句。"""
+    try:
+        snap = json.loads(snap_text)
+    except (TypeError, ValueError):
+        return snap_text, []
+    if not isinstance(snap, dict):
+        return snap_text, []
+    cur = load_app_config()
+    kept = []
+    for k in HOST_SETTINGS:
+        local = cur.get(k, DEFAULT_CONFIG.get(k))
+        if k not in snap or snap[k] != local:
+            kept.append(k)
+    if not kept:
+        return snap_text, []
+    merged = dict(snap)
+    for k in kept:
+        merged[k] = cur.get(k, DEFAULT_CONFIG.get(k))
+    text = json.dumps(merged, ensure_ascii=False, indent=2)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        # 值里有不成对的代理转义（\ud800 这类；本程序自己写的配置里不会有，只有外部来源 /
+        # 手工构造的备份里才可能有）：ensure_ascii=False 的文本编不成 UTF-8，照这个写盘会
+        # 抛编码错误、把整个恢复打断。改用全转义排版——合法 JSON、值不变，只是非 ASCII
+        # 字符写成 \uXXXX
+        text = json.dumps(merged, ensure_ascii=True, indent=2)
+    return text, kept
 
 
 def qqnt_dir_resolved(cfg=None):

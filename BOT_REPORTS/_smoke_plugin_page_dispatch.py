@@ -336,7 +336,7 @@ chk("PE4 端口占用的用户排查提示还在：标记行之后、退出之�
 # ============================================================ J 组·node 沙盒
 HELPERS = "\n".join(ln for ln in SCRIPT.splitlines()
                     if re.match(r"^function esc\(s\)\{.*$", ln)
-                    or re.match(r"^function toast\(m,ok=true\)\{.*$", ln))
+                    or re.match(r"^function toast\(m,ok=true,ms=2600\)\{.*$", ln))
 
 FIX_PLUGINS = r"""
 globalThis.__FIXFN = function(p, opts){

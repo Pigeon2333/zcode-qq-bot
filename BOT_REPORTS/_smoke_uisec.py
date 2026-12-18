@@ -455,7 +455,7 @@ def t_page_js(work):
         return script[a.start():b.start()].rstrip() + "\n"
 
     helpers = "\n".join(grab_line(p) for p in (
-        r"^function esc\(s\)\{.*$", r"^function toast\(m,ok=true\)\{.*$"))
+        r"^function esc\(s\)\{.*$", r"^function toast\(m,ok=true,ms=2600\)\{.*$"))
     code = (grab_block(r"^const _PL_INSTALL_WARN=", r"^async function plPage")
             + grab_block(r"^async function plPage\(name\)\{", r"^async function plInstall\(\)\{")
             + grab_block(r"^async function plInstall\(\)\{", r"^async function plUninstall")
