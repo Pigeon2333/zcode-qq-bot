@@ -679,15 +679,59 @@ def _with_base(html, port):
     return tag + "\n" + html
 
 
+# MCP Apps（SEP-1865）握手的两个常量（本文件自包含、不 import qq_common）：
+# appInfo.version —— 发版时与 qq_common.APP_VERSION 同步改，冒烟
+# _smoke_panel_handshake.py 会核两者相等，不同步就红。
+PANEL_APP_VERSION = "0.5.30"
+# ui/initialize 请求的 id：取宿主不大可能撞上的整数（宿主自己的请求编号通常
+# 从小往大数）；宿主应答（带 result）与我方请求（带 method）在 JSON-RPC 里
+# 本来就分得开，即使同号也不会混淆。
+_PANEL_APP_INIT_ID = 29173
+
 _PANEL_HANDSHAKE = (
     "<script>\n"
-    "/* 宿主握手：完成 window.zcode.ready()，否则宿主不显示这一页。 */\n"
-    "try {\n"
-    "  var zc = window.zcode;\n"
-    '  if (zc && typeof zc.ready === "function") { zc.ready(); }\n'
-    "} catch (err) { }\n"
+    "/* 宿主握手三段，前两段各自独立 try/catch，一段出错不影响其余：\n"
+    "   1 ZCode 面板协议：window.zcode.ready()，否则宿主不显示这一页；\n"
+    "   2 仅在框架里（window.parent && window.parent !== window）做 MCP Apps\n"
+    "     （SEP-1865）初始化握手：监听 message，收到宿主对 ui/initialize 的\n"
+    "     应答后只发一次 ui/notifications/initialized，随后发一次\n"
+    "     ui/initialize（本机无标准原文，消息形状按对方实现照录）；\n"
+    "   3 同一监听里回宿主的 ping：带 id 的回空 result，其余一律不理。\n"
+    "   所有 postMessage 的 targetOrigin 都用 '*'：握手消息只有 JSON-RPC 控制\n"
+    "   信息（协议版本、名字、版本号、空能力表与空结果），不含令牌、不含任何\n"
+    "   用户数据（界面令牌是服务端注入页面的，与握手无关）；沙箱里的框架拿不\n"
+    "   到可靠的父页面来源，写死来源反而会让握手静默失败。 */\n"
+    "(function(){\n"
+    "  try {\n"
+    "    var zc = window.zcode;\n"
+    "    if (zc && typeof zc.ready === 'function') { zc.ready(); }\n"
+    "  } catch (err) { }\n"
+    "  try {\n"
+    "    if (window.parent && window.parent !== window) {\n"
+    "      var inited = false;\n"
+    "      window.addEventListener('message', function(ev) {\n"
+    "        try {\n"
+    "          var d = ev && ev.data;\n"
+    "          if (!d || typeof d !== 'object' || ev.source !== window.parent) { return; }\n"
+    "          if (d.jsonrpc !== '2.0') { return; }\n"
+    "          if (d.id === @@INIT_ID@@ && d.result) {\n"
+    "            if (inited) { return; }\n"
+    "            inited = true;\n"
+    "            window.parent.postMessage({jsonrpc: '2.0', method: 'ui/notifications/initialized', params: {}}, '*');\n"
+    "          } else if (d.method === 'ping' && d.id !== undefined) {\n"
+    "            window.parent.postMessage({jsonrpc: '2.0', id: d.id, result: {}}, '*');\n"
+    "          }\n"
+    "        } catch (err3) { }\n"
+    "      });\n"
+    "      window.parent.postMessage({\n"
+    "        jsonrpc: '2.0', id: @@INIT_ID@@, method: 'ui/initialize',\n"
+    "        params: {protocolVersion: '2025-03-26', appInfo: {name: 'qq-bot', version: '@@VERSION@@'}, appCapabilities: {}}\n"
+    "      }, '*');\n"
+    "    }\n"
+    "  } catch (err2) { }\n"
+    "})();\n"
     "</script>\n"
-)
+).replace("@@INIT_ID@@", str(_PANEL_APP_INIT_ID)).replace("@@VERSION@@", PANEL_APP_VERSION)
 
 
 def _with_handshake(html):
