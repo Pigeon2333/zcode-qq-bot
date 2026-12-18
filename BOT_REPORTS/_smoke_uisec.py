@@ -314,7 +314,11 @@ def t_pool_names(tmp):
     pdir = pathlib.Path(U.STICKERS_ROOT) / good
     chk("2b 合法池名（汉字+emoji+空格+短横+下划线）→ 200 且子目录落在临时数据目录",
         r[0][0] == 200 and r[0][1].get("ok") is True and pdir.is_dir(), (r[:1], str(pdir)))
-    chk("2c 没碰生产数据目录", str(pdir).startswith(str(pathlib.Path(_TMP).resolve())), str(pdir))
+    # 两边都解析成规范路径、再比「是否位于临时目录之下」：持续集成运行器的临时目录
+    # 环境变量是 8.3 短文件名形式（RUNNER~1），拿原始字符串比前缀会长短名对不上
+    #（2026-12-18 持续集成首跑时红的就是这一条）
+    chk("2c 没碰生产数据目录",
+        pdir.resolve().is_relative_to(pathlib.Path(_TMP).resolve()), str(pdir))
 
     chk("2d _global 保留池不受影响", up("_global")[0][0] == 200)
     chk("2e 40 字整长合法名放行", up("长" * 40)[0][0] == 200)
