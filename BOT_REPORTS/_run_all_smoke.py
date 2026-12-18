@@ -118,8 +118,13 @@ def main():
         bad += 0 if ok else 1
         rows.append((s.name, code, n_pass, n_fail, ok))
         if not ok:
-            tail = "\n".join("      " + l[:200] for l in text.strip().splitlines()[-8:])
-            print("✗ %s\n%s" % (s.name, tail))
+            lines = text.strip().splitlines()
+            # 失败的断言行打全（至多 40 条），再附末尾几行：冒烟按顺序打印断言，红的
+            # 那条常常不在末尾——持续集成上没法重跑单条，看不到是哪条红了就没法排查
+            fails = [l for l in lines if l.startswith("FAIL")]
+            tail = [l for l in lines[-8:] if not l.startswith("FAIL")]
+            shown = fails[:40] + (["…（其余失败行略）"] if len(fails) > 40 else []) + tail
+            print("✗ %s\n%s" % (s.name, "\n".join("      " + l[:300] for l in shown)))
     print()
     for name, code, n_pass, n_fail, ok in rows:
         print("%s %-28s 退出=%s  通过=%d  失败=%d" % ("✓" if ok else "✗", name, code, n_pass, n_fail))
