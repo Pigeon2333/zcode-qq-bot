@@ -33,6 +33,7 @@ os.environ["QQBOT_DATA_DIR"] = _SMOKE_OWN_DATA_DIR
 
 import qq_bot_agent as A  # noqa: E402
 import qq_admin_ui as U  # noqa: E402
+import _ui_page  # noqa: E402  WP-36：取 qq_admin_ui「单文件形态」源码（页面脚本已抽到 assets/ui-page.js）
 
 fails = []
 n_pass = 0
@@ -191,9 +192,7 @@ def main():
         (p1, disk1.get("tool_loop_enabled"), A._tool_loop_on()))
 
     # ---- f. 界面源码：stToolLoop 文案与复选框绑定 ----
-    ui_src = pathlib.Path(
-        os.path.join("plugins", "qq-bot", "scripts", "qq_admin_ui.py")
-    ).read_text(encoding="utf-8")
+    ui_src = _ui_page.ui_source()  # WP-36：单文件形态（已归一 LF）
     m_fn = re.search(r"function stToolLoop\(rv\)\{.*?\n\s*</div>`\}", ui_src, re.S)
     fn_body = m_fn.group(0) if m_fn else ""
     chk("D6a 界面源码 stToolLoop 含「默认开启。」且不含「默认关闭。」",

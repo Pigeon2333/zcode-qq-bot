@@ -175,6 +175,11 @@ HDL_OUTSIDE = ZC._mem_dir_name(KEY_OUTSIDE)
 import qq_admin_ui as U  # noqa: E402
 import qq_bot_agent as A  # noqa: E402
 import qq_daemon as D  # noqa: E402
+import _ui_page  # noqa: E402  WP-36：页面脚本抽到 assets/ui-page.js 后，
+# 断言页面文案用「单文件形态」源码（从前 U.PAGE 的值本身就含整段页面脚本）
+
+def _page_src():
+    return _ui_page.ui_source()
 import qq_evolved  # noqa: E402
 import qq_memory  # noqa: E402
 import qq_tools as T  # noqa: E402
@@ -882,7 +887,7 @@ def k_round2():
         and "只取了一部分" in got, len(got))
     chk("K-A5 _zc_tool_budget：6000 配置下 ≤3400（旧值 1900 已抬）",
         A._zc_tool_budget() <= 3400, A._zc_tool_budget())
-    chk("K-A6 页面写明实际上限 3400", "实际上限 3400" in U.PAGE, "")
+    chk("K-A6 页面写明实际上限 3400", "实际上限 3400" in _page_src(), "")
 
     # ---- B：清单 1200 字上限外必可见 ----
     def fn(*a, **k):
@@ -941,7 +946,7 @@ def k_round2():
         disk.get("zcode_ctx_projects"))
     chk("K-Db 响应说明（note 带「未识别来源」，不静默）",
         "未识别来源" in str(r[0][1].get("note") or "") if r else False, r[:1])
-    chk("K-Dc 页面对未识别来源的勾选框置灰", "p.workspace?'':'disabled'" in U.PAGE, "")
+    chk("K-Dc 页面对未识别来源的勾选框置灰", "p.workspace?'':'disabled'" in _page_src(), "")
 
     # ---- E1：zcode 轮 [发到群] 不执行 ----
     write_reply_cfg({"tool_loop_enabled": True, "tool_confirm_write": False})
@@ -997,7 +1002,7 @@ def k_round2():
     chk("K-F README 文案改实（十分钟窗口＋上下文日志会记索引标题）",
         "十分钟内的同一私聊" in _txt and "上下文日志" in _txt
         and "记忆索引标题" in _txt, "")
-    chk("K-Fb 卡片文案同步改实", "十分钟" in U.PAGE and "上下文日志" in U.PAGE, "")
+    chk("K-Fb 卡片文案同步改实", "十分钟" in _page_src() and "上下文日志" in _page_src(), "")
 
 
 def _raises_valueerror(fn):
@@ -1139,8 +1144,8 @@ def l_round2_isolate_actions():
     chk("L-E4d README 隔离句对齐（转发不会用发到群标记＋外部影响动作先确认）",
         "回复不会用『发到群』标记转发" in _txt
         and "有外部影响的动作" in _txt, "")
-    chk("L-E4db 卡片隔离句对齐", "回复不会用『发到群』标记转发" in U.PAGE
-        and "有外部影响的动作" in U.PAGE, "")
+    chk("L-E4db 卡片隔离句对齐", "回复不会用『发到群』标记转发" in _page_src()
+        and "有外部影响的动作" in _page_src(), "")
 
 
 # =========================== G 端点 ===========================

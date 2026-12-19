@@ -48,6 +48,7 @@ os.environ["QQBOT_DATA_DIR"] = _SMOKE_OWN_DATA_DIR
 import qq_daemon as D  # noqa: E402,F401
 import qq_bot_agent as A  # noqa: E402
 import qq_admin_ui as U  # noqa: E402
+import _ui_page  # noqa: E402  WP-36：取 qq_admin_ui「单文件形态」源码（页面脚本已抽到 assets/ui-page.js）
 
 fails = []
 n_pass = 0
@@ -344,8 +345,7 @@ chk("P5c 读取函数定值开：缺键/True/False/脏值(str,1)/null → 全 Tr
 
 # ============ P6 界面复选框（收敛终态：控件不存在）【等界面单】 ============
 
-SRC_UI = pathlib.Path("plugins", "qq-bot", "scripts",
-                      "qq_admin_ui.py").read_text(encoding="utf-8")
+SRC_UI = _ui_page.ui_source()  # WP-36：单文件形态（已归一 LF）
 chk("P6a 状态页不再有「恢复后不回暂停期间的消息」复选框与保存入口（界面单已落地）",
     "恢复后不回暂停期间的消息" not in SRC_UI
     and "pause_skip_backlog" not in SRC_UI, "")

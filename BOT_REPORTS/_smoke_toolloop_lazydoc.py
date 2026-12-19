@@ -53,6 +53,7 @@ os.environ["QQBOT_DATA_DIR"] = _SMOKE_OWN_DATA_DIR
 
 import qq_tools as T          # noqa: E402
 import qq_tools_builtin as TB  # noqa: E402
+import _ui_page  # noqa: E402  WP-36：取 qq_admin_ui「单文件形态」源码（页面脚本已抽到 assets/ui-page.js）
 
 fails = []
 n_pass = 0
@@ -654,8 +655,7 @@ chk("L5b 新说明也进 full_doc 的首行",
     T.full_doc(T.get_tool("chat_search")).split("\n")[0]
     == "chat_search(query,chat?,limit?): " + DESC_CS, "")
 
-SRC_UI = open(os.path.join(_SCRIPTS, "qq_admin_ui.py"),
-              encoding="utf-8").read()
+SRC_UI = _ui_page.ui_source(_SCRIPTS)  # WP-36：单文件形态（已归一 LF）
 chk("L5c 管理台复选框：绑定与保存写法齐全（tool_doc_lazy）",
     "rv.tool_doc_lazy?'checked':''" in SRC_UI
     and "{tool_doc_lazy:this.checked?1:0}" in SRC_UI, "")

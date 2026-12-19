@@ -66,6 +66,7 @@ os.environ["QQBOT_DATA_DIR"] = _SMOKE_OWN_DATA_DIR
 
 import qq_bot_agent as A  # noqa: E402
 import qq_admin_ui as U   # noqa: E402
+import _ui_page  # noqa: E402  WP-36：取 qq_admin_ui「单文件形态」源码用
 
 fails = []
 n_pass = 0
@@ -703,8 +704,8 @@ def t8():
     chk("R8 同一次保存与既有键各存各的",
         g.get("memory_recall") == "keyword" and g.get("dyn_ctx_enabled") is False, g)
     # 页面：源码字符串层
-    src = pathlib.Path("plugins/qq-bot/scripts/qq_admin_ui.py").read_text(
-        encoding="utf-8")
+    # WP-36：页面脚本已抽到 assets/ui-page.js，取「单文件形态」源码（不再依赖 cwd）
+    src = _ui_page.ui_source()
     chk("R8 页面有下拉保存入口（memory_recall 走 /api/reply-config）",
         "saveKVLoad('/api/reply-config',{memory_recall:this.value}" in src)
     chk("R8 两个选项文案齐", "只带最近的" in src and "先挑与话题相关的" in src)

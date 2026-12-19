@@ -505,6 +505,11 @@ def _same_build(m, hist):
 
 
 def _src(fname):
+    if fname == "qq_admin_ui.py":
+        # WP-36：工作区/副本目录经 _ui_page 取单文件形态再抠
+        # （副本目录旁要有 assets/ui-page.js——变异引擎里已摆一份）
+        import _ui_page
+        return _ui_page.ui_source(SCRIPTS)
     with io.open(os.path.join(SCRIPTS, fname), "r", encoding="utf-8") as f:
         return f.read().replace("\r\n", "\n")
 
@@ -872,6 +877,12 @@ def main():
             return 2
         dst = os.path.join(_TMP, "mut_%s" % args.mutate)
         shutil.copytree(SCRIPTS, dst, ignore=shutil.ignore_patterns("__pycache__"))
+        # WP-36：副本目录旁摆一份 assets/ui-page.js，子进程的 _src() 经
+        # _ui_page.ui_source(副本目录) 还能把页面脚本拼回来
+        _mut_assets = os.path.join(_TMP, "assets")
+        os.makedirs(_mut_assets, exist_ok=True)
+        shutil.copyfile(os.path.join(REPO, "plugins", "qq-bot", "assets", "ui-page.js"),
+                        os.path.join(_mut_assets, "ui-page.js"))
         for fname, old, new in mut["files"]:
             p = os.path.join(dst, fname)
             with io.open(p, "r", encoding="utf-8") as f:

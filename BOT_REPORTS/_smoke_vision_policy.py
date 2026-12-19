@@ -50,6 +50,7 @@ if not os.environ.get("QQBOT_DATA_DIR"):
     os.environ["QQBOT_DATA_DIR"] = _SMOKE_OWN_DATA_DIR
 
 import qq_bot_agent as A  # noqa: E402
+import _ui_page  # noqa: E402  WP-36：取 qq_admin_ui「单文件形态」源码（页面脚本已抽到 assets/ui-page.js）
 
 fails = []
 
@@ -538,8 +539,7 @@ chk("8c 模块源码里不再有「回复要体现你真的看懂了图」",
 
 # ---------------- 10：管理台页面 ----------------
 
-_ui10 = open(os.path.join("plugins", "qq-bot", "scripts", "qq_admin_ui.py"),
-             encoding="utf-8").read()
+_ui10 = _ui_page.ui_source()  # WP-36：单文件形态（已归一 LF）
 chk("10a 页面源码含新加的那句（ask 档说明）",
     "群里没配字的图默认不接，除非上下文明确在等这张图" in _ui10)
 _r10 = subprocess.run([sys.executable, "BOT_REPORTS/_ui_jscheck.py"],

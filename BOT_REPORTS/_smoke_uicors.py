@@ -327,7 +327,8 @@ def t_bool_true_only():
 
 def t_page_static():
     import re as _re
-    src = (SCRIPTS / "qq_admin_ui.py").read_text(encoding="utf-8")
+    import _ui_page  # WP-36：单文件形态（设置页文案在页面脚本里）
+    src = _ui_page.ui_source(str(SCRIPTS))
     script = _re.search(r"<script>(.*?)</script>", src, _re.S).group(1)
     chk("7a 设置页有该开关复选框（标题+说明+saveKVLoad 通道）",
         "允许 ZCode 侧栏面板调用" in script

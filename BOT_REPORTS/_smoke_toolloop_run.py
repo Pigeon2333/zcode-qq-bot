@@ -47,6 +47,7 @@ os.environ["QQBOT_DATA_DIR"] = _SMOKE_OWN_DATA_DIR
 import qq_daemon as D  # noqa: E402
 import qq_bot_agent as A  # noqa: E402
 import qq_admin_ui as U  # noqa: E402
+import _ui_page  # noqa: E402  WP-36：取 qq_admin_ui「单文件形态」源码（页面脚本已抽到 assets/ui-page.js）
 import qq_tools as T  # noqa: E402
 import qq_tools_builtin as TB  # noqa: E402
 
@@ -476,8 +477,7 @@ chk("R8b web_search=read/all、react=write/owner，参数与派单一致",
 
 # ============ R9 界面卡片与落盘 ============
 
-SRC_UI = pathlib.Path("plugins", "qq-bot", "scripts", "qq_admin_ui.py").read_text(
-    encoding="utf-8")
+SRC_UI = _ui_page.ui_source()  # WP-36：单文件形态（与运行目录无关；已归一 LF）
 chk("R9a 设置页源码有「工具循环」卡片且挂在对话架构分节后（不带「（实验性）」）",
     "<b>工具循环</b>" in SRC_UI and "工具循环（实验性）" not in SRC_UI
     and "+stArchV2(rv)+stToolLoop(rv)" in SRC_UI, "")

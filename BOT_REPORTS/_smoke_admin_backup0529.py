@@ -59,6 +59,7 @@ sys.path.insert(0, str(SCRIPTS))
 import qq_admin_ui as UI  # noqa: E402
 import qq_bot_agent as A  # noqa: E402
 import qq_common as C  # noqa: E402
+import _ui_page  # noqa: E402  WP-36：取 qq_admin_ui「单文件形态」源码用
 
 DATA_DIR = pathlib.Path(_TMP)
 fails = []
@@ -216,7 +217,7 @@ def t_failure():
 
 # ============================================================ 4 页面源码
 def t_page():
-    page = pathlib.Path(SRC_UI).read_text(encoding="utf-8").replace("\r\n", "\n")
+    page = _ui_page.ui_source(str(SCRIPTS))  # WP-36：单文件形态（已归一 LF）
     script = re.search(r"<script>(.*?)</script>", page, re.S).group(1)
     chk("4a 页面函数源码里出现 runTask('数据备份'",
         "runTask('数据备份'" in script, "")
@@ -269,7 +270,7 @@ def t_defaults():
         and body2.get("plugin_unzip_max_files") == 2000,
         {k: body2.get(k) for k in ("plugin_unzip_max_mb",
                                    "plugin_unzip_max_files")})
-    page = pathlib.Path(SRC_UI).read_text(encoding="utf-8").replace("\r\n", "\n")
+    page = _ui_page.ui_source(str(SCRIPTS))  # WP-36：单文件形态（已归一 LF）
     blk_get = _handler_block(page, "GET")
     blk_post = _handler_block(page, "POST")
     chk("5c GET 块引 qq_common 表（三键默认不再抄字面值）",
@@ -320,10 +321,9 @@ def t_consts():
     chk("6a _PUBLIC_FETCH_MAX_BYTES＝8MB 且 _http_get_public 签名引用它",
         getattr(UI, "_PUBLIC_FETCH_MAX_BYTES", None) == 8 * 1024 * 1024
         and "def _http_get_public(url, timeout, "
-            "max_bytes=_PUBLIC_FETCH_MAX_BYTES):" in pathlib.Path(SRC_UI)
-            .read_text(encoding="utf-8"),
+            "max_bytes=_PUBLIC_FETCH_MAX_BYTES):" in _ui_page.ui_source(str(SCRIPTS)),
         getattr(UI, "_PUBLIC_FETCH_MAX_BYTES", None))
-    page = pathlib.Path(SRC_UI).read_text(encoding="utf-8").replace("\r\n", "\n")
+    page = _ui_page.ui_source(str(SCRIPTS))  # WP-36：单文件形态（已归一 LF）
     chk("6b _STICKER_UPLOAD_MAX_BYTES＝8MB 且上传判断引用它、旧字面已无",
         getattr(UI, "_STICKER_UPLOAD_MAX_BYTES", None) == 8 * 1024 * 1024
         and "len(raw) > _STICKER_UPLOAD_MAX_BYTES" in page
@@ -551,7 +551,7 @@ globalThis.toast=function(m,ok){bout.toasts.push([m,ok===undefined?true:ok])};
 
 def t_page_behaviour():
     script = re.search(r"<script>(.*?)</script>",
-                       pathlib.Path(SRC_UI).read_text(encoding="utf-8").replace("\r\n", "\n"),
+                       _ui_page.ui_source(str(SCRIPTS)),
                        re.S).group(1)
     f = _page_funcs(script)
     chk("8a 页面里的进度卡与备份按钮函数都抽到了",

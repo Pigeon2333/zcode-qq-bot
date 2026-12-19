@@ -63,6 +63,7 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 import qq_plugins as P          # noqa: E402
 import qq_admin_ui as U         # noqa: E402
+import _ui_page  # noqa: E402  WP-36：取 qq_admin_ui「单文件形态」源码（页面脚本已抽到 assets/ui-page.js）
 import qq_bot_agent as A        # noqa: E402
 
 fails = []
@@ -267,7 +268,7 @@ chk("U16 代理失败：ok=False 带 error（仍 200）",
     code == 200 and b.get("ok") is False and b.get("error"), b)
 
 # ============================================================ P 组·页面
-ui_src = (SCRIPTS / "qq_admin_ui.py").read_text(encoding="utf-8")
+ui_src = _ui_page.ui_source(str(SCRIPTS))  # WP-36：单文件形态（已归一 LF）
 ui_norm = ui_src.replace("\r\n", "\n")
 
 i0 = ui_norm.find("const [r,mk,psb,cfg]=await Promise.all([")

@@ -56,6 +56,7 @@ os.environ["QQBOT_DATA_DIR"] = _SMOKE_OWN_DATA_DIR
 import qq_daemon as D  # noqa: E402
 import qq_bot_agent as A  # noqa: E402
 import qq_admin_ui as U  # noqa: E402
+import _ui_page  # noqa: E402  WP-36：取 qq_admin_ui「单文件形态」源码（页面脚本已抽到 assets/ui-page.js）
 import qq_tools as T  # noqa: E402
 import qq_tools_builtin as TB  # noqa: E402
 
@@ -621,8 +622,7 @@ chk("C14d 覆盖时打 AGENT_TOOL_CONFIRM_REPLACE",
 
 # ============ C15 管理台卡片说明 ============
 
-SRC_UI = pathlib.Path("plugins", "qq-bot", "scripts", "qq_admin_ui.py").read_text(
-    encoding="utf-8")
+SRC_UI = _ui_page.ui_source()  # WP-36：单文件形态（与运行目录无关；已归一 LF）
 chk("C15a 卡片说明不再有「不会自动续跑」", "不会自动续跑" not in SRC_UI, "")
 chk("C15b 说明换成「回复「确认」后执行」，两个复选框仍在",
     "回复「确认」后执行" in SRC_UI

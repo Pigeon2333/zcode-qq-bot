@@ -305,9 +305,8 @@ chk("L10c 收图的三个底层上限取了名字、取值不变：单帧 16MB�
 chk("L10d get_image_file 的下载超时与环形上限用的是那两个名字（函数体里不再写死 25 与 200MB）",
     "timeout=_IMG_DOWNLOAD_TIMEOUT" in _gif_src
     and "total > _IMG_CACHE_MAX_BYTES" in _gif_src, "")
-with open(os.path.join(os.path.dirname(os.path.abspath(D.__file__)),
-                       "qq_admin_ui.py"), "r", encoding="utf-8") as _f_ui:
-    _ui_src = _f_ui.read()
+import _ui_page as _uip_ui  # WP-36：取「单文件形态」源码用
+_ui_src = _uip_ui.ui_source(os.path.dirname(os.path.abspath(D.__file__)))
 chk("L10e 管理台显示默认值与保存钳制也引 qq_common 那一份（不再写死 10 / 150）",
     _ui_src.count("C.IMG_FETCH_PER_MIN") >= 4 and _ui_src.count("C.IMG_FETCH_PER_DAY") >= 4
     and '"risk_limit_image_fetch_per_min", 10' not in _ui_src

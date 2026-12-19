@@ -63,6 +63,7 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 import qq_common as C  # noqa: E402  （import 前 QQBOT_DATA_DIR 已指向临时目录）
 import qq_bot_agent as A  # noqa: E402
+import _ui_page  # noqa: E402  WP-36：取 qq_admin_ui「单文件形态」源码用
 
 # 测试期间大脑的日志收进 LOGS（断言日志行用），不污染 PASS/FAIL 行
 LOGS = []
@@ -385,7 +386,9 @@ def _src(name):
 
 
 def page_script():
-    src = _src("qq_admin_ui.py")
+    # WP-36：工作区/副本目录经 _ui_page 取单文件形态再抠（副本目录旁要有
+    # assets/ui-page.js——变异引擎里已摆一份）
+    src = _ui_page.ui_source(SCRIPTS)
     m = re.search(r"<script>(.*)</script>", src, re.S)
     return m.group(1) if m else ""
 
@@ -1115,8 +1118,8 @@ def t_page(c):
       bool(rr2) and rr2.get("has") is True and rr2.get("hint") is False, rr2)
     if args.base:
         try:
-            with io.open(os.path.join(args.base, "qq_admin_ui.py"), "r", encoding="utf-8") as f:
-                bsrc = f.read().replace("\r\n", "\n")
+            # WP-36：基线（搬移前形态）没有 assets/ui-page.js，ui_source 原样返回
+            bsrc = _ui_page.ui_source(args.base)
         except OSError as e:
             c("N12f 读不到基线页面", False, repr(e))
             return
@@ -1423,6 +1426,12 @@ def main():
             return 2
         dst = os.path.join(_TMP, "mut_%s" % args.mutate)
         shutil.copytree(SCRIPTS, dst, ignore=shutil.ignore_patterns("__pycache__"))
+        # WP-36：副本目录旁摆一份 assets/ui-page.js，子进程 page_script()
+        # 经 _ui_page.ui_source(副本目录) 还能把页面脚本拼回来
+        _mut_assets = os.path.join(_TMP, "assets")
+        os.makedirs(_mut_assets, exist_ok=True)
+        shutil.copyfile(os.path.join(REPO, "plugins", "qq-bot", "assets", "ui-page.js"),
+                        os.path.join(_mut_assets, "ui-page.js"))
         for fname, old, new in mut["files"]:
             p = os.path.join(dst, fname)
             with io.open(p, "r", encoding="utf-8") as f:

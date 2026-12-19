@@ -43,6 +43,7 @@ os.environ["QQBOT_DATA_DIR"] = _SMOKE_OWN_DATA_DIR
 import qq_daemon as D  # noqa: E402
 import qq_bot_agent as A  # noqa: E402
 import qq_admin_ui as U  # noqa: E402
+import _ui_page  # noqa: E402  WP-36：取 qq_admin_ui「单文件形态」源码（页面脚本已抽到 assets/ui-page.js）
 import qq_tools as T  # noqa: E402
 import qq_tools_builtin as TB  # noqa: E402
 
@@ -327,7 +328,7 @@ chk("W7m POST 后回读 owner_intent_enabled=True",
 ui_call("do_POST", "/api/reply-config", {"owner_intent_enabled": False})
 chk("W7n POST 关掉后回读 False",
     ui_call("do_GET", "/api/reply-config")[0][1].get("owner_intent_enabled") is False)
-_ui_src = pathlib.Path(U.__file__).read_text(encoding="utf-8")
+_ui_src = _ui_page.ui_source()  # WP-36：单文件形态（已归一 LF）
 chk("W7o 卡片复选框：标题、勾选绑定、保存写法齐全（「工具循环」卡内）",
     "听懂自然语言指令（仅主人私聊）" in _ui_src
     and "rv.owner_intent_enabled?'checked':''" in _ui_src

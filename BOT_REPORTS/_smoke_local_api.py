@@ -73,6 +73,7 @@ import qq_bot_agent as A  # noqa: E402
 import qq_admin_ui as U  # noqa: E402
 import qq_daemon as D  # noqa: E402
 import qq_tts as T  # noqa: E402
+import _ui_page  # noqa: E402  WP-36：取 qq_admin_ui「单文件形态」源码用
 
 # 测试期间大脑的日志一律吞掉，不污染 PASS/FAIL 行
 A.out = lambda *a, **k: None
@@ -377,8 +378,10 @@ def keys_on_disk():
 
 
 def _page_script_of(path):
-    """qq_admin_ui.py 的内嵌页面脚本（通用换行读，CRLF 归成 \n）。"""
-    m = re.search(r"<script>(.*)</script>", read_text(path), re.S)
+    """qq_admin_ui.py 的内嵌页面脚本（通用换行读，CRLF 归成 \n）。
+    WP-36：工作区那份是「外链标签」形态，经 _ui_page 取单文件形态再抠
+    （基线目录没有 assets/ui-page.js 时原样返回，照旧能比）。"""
+    m = re.search(r"<script>(.*)</script>", _ui_page.ui_source(os.path.dirname(path)), re.S)
     return m.group(1) if m else ""
 
 

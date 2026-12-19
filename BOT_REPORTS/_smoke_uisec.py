@@ -439,7 +439,8 @@ def t_page_js(work):
     if not shutil.which("node"):
         chk("页面脚本 node 沙箱（需要 node）", False, "找不到 node")
         return
-    script = re.search(r"<script>(.*?)</script>", SRC.read_text(encoding="utf-8"), re.S).group(1)
+    import _ui_page  # WP-36：页面脚本抽到 assets/ui-page.js，取「单文件形态」再抠
+    script = re.search(r"<script>(.*?)</script>", _ui_page.ui_source(str(SCRIPTS)), re.S).group(1)
 
     def grab_line(pattern):
         m = re.search(pattern, script, re.M)
@@ -691,7 +692,8 @@ const out = {};
 
 
 def t_page_static():
-    script = re.search(r"<script>(.*?)</script>", SRC.read_text(encoding="utf-8"), re.S).group(1)
+    import _ui_page  # WP-36：页面脚本抽到 assets/ui-page.js，取「单文件形态」再抠
+    script = re.search(r"<script>(.*?)</script>", _ui_page.ui_source(str(SCRIPTS)), re.S).group(1)
     chk("4j 页面静态：三个 Key 输入框不再回填原值（value= 原值的写法已移除）",
         "esc(String(c.zhipu_key" not in script and "esc(String(c.sf_key" not in script
         and "esc(String(c.custom_key" not in script, "")
@@ -864,7 +866,8 @@ def t_devctrl_switch(tmp):
         d.get("device_ctrl_open_allow_exe") is False and d.get("device_ctrl_2fa") is True
         and d.get("device_ctrl_actions") is True,
         {k: d.get(k) for k in ("device_ctrl_open_allow_exe", "device_ctrl_2fa", "device_ctrl_actions")})
-    script = re.search(r"<script>(.*?)</script>", SRC.read_text(encoding="utf-8"), re.S).group(1)
+    import _ui_page  # WP-36：页面脚本抽到 assets/ui-page.js，取「单文件形态」再抠
+    script = re.search(r"<script>(.*?)</script>", _ui_page.ui_source(str(SCRIPTS)), re.S).group(1)
     chk("6d 界面：设置卡里有该开关（标题+说明+默认关，走 device_ctrl_2fa 同款 saveKVLoad 通道）",
         "允许『打开』动作启动程序和脚本" in script
         and "默认只打开文档、图片、音视频、文件夹和网页" in script

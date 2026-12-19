@@ -642,15 +642,17 @@ def _panel_target():
 
 
 def _fetch_panel(port, token):
-    """从管理台取整页（GET /?tk=<令牌>，唯一一次带令牌的本机回环请求）。
-    返回 (ok, html)：连接失败 / 非 200 → (False, "")。"""
+    """从管理台取整页（GET /?tk=<令牌>&inline=1，唯一一次带令牌的本机回环请求）。
+    要的是整页内联版（?inline=1）：管理台 WP-36 起把页面脚本抽成了外链
+    assets/ui-page.js，沙箱对外链脚本没有验证过；内联版与抽离前逐字节相同
+    （用户 2026-12-18 定）。返回 (ok, html)：连接失败 / 非 200 → (False, "")。"""
     try:
         conn = http.client.HTTPConnection("127.0.0.1", int(port),
                                           timeout=PANEL_FETCH_TIMEOUT)
     except Exception:
         return False, ""
     try:
-        conn.request("GET", "/?tk=" + urllib.parse.quote(token, safe=""))
+        conn.request("GET", "/?tk=" + urllib.parse.quote(token, safe="") + "&inline=1")
         resp = conn.getresponse()
         body = resp.read()
         if resp.status != 200:

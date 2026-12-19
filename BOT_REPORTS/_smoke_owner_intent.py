@@ -76,6 +76,7 @@ os.environ["QQBOT_DATA_DIR"] = _SMOKE_OWN_DATA_DIR
 
 import qq_bot_agent as A  # noqa: E402
 import qq_commands as K   # noqa: E402
+import _ui_page  # noqa: E402  WP-36：取 qq_admin_ui「单文件形态」源码（页面脚本已抽到 assets/ui-page.js）
 
 fails = []
 n_pass = 0
@@ -1019,8 +1020,7 @@ chk("T19 端到端带合并转发内容：判定模型桩零调用、无 HIT/MIS
     (exc, INTENT_CALLS, len(MAIN_CALLS)))
 
 # ============ T20 管理台说明钉：会改动设置的指令九条齐全（含删定时） ============
-_ui_src = (pathlib.Path(__file__).resolve().parent.parent / "plugins" / "qq-bot"
-           / "scripts" / "qq_admin_ui.py").read_text(encoding="utf-8")
+_ui_src = _ui_page.ui_source()  # WP-36：单文件形态（已归一 LF）
 chk("T20 管理台说明「会改动设置的指令」九条齐全（含此前漏掉的删定时）",
     "会改动设置的指令（加定时、删定时、加群、移除群、开关功能、暂停、恢复、"
     "切换人设、转交 ZCode）" in _ui_src

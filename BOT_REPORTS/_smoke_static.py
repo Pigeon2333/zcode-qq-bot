@@ -59,6 +59,7 @@ import pathlib
 import re
 import sys
 
+import _ui_page  # noqa: E402  WP-36：取 qq_admin_ui「单文件形态」源码（页面脚本已抽到 assets/ui-page.js）
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -1241,7 +1242,7 @@ def main():
     agent_rel = rel(SRC / "qq_bot_agent.py")
     if ui_rel in trees and agent_rel in trees:
         get_r, post_r = backend_routes(trees[ui_rel])
-        calls = frontend_js_calls((SRC / "qq_admin_ui.py").read_text(encoding="utf-8", errors="replace"))
+        calls = frontend_js_calls(_ui_page.ui_source(str(SRC)))  # WP-36：单文件形态（页面脚本已抽到 assets/ui-page.js）
         calls += ui_api_calls(trees[agent_rel])
         seen = {}
         for ln, path, method, src in calls:

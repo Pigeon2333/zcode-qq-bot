@@ -43,6 +43,7 @@ pathlib.Path(_TMP, "app_config.json").write_text(
 
 import qq_bot_agent as A  # noqa: E402
 import qq_admin_ui as U  # noqa: E402
+import _ui_page  # noqa: E402  WP-36：取 qq_admin_ui「单文件形态」源码（页面脚本已抽到 assets/ui-page.js）
 import qq_common as QC  # noqa: E402
 
 DATA_DIR = pathlib.Path(_TMP)
@@ -433,7 +434,7 @@ def t_owner_roll():
 
 @section("8 界面（区块异常）")
 def t_ui():
-    page = SRC_UI.read_text(encoding="utf-8")
+    page = _ui_page.ui_source(str(SRC_UI.parent))  # WP-36：单文件形态（已归一 LF）
     chk("8a 页面有「表情包使用频率」卡片",
         "表情包使用频率" in page, None)
     chk("8b 卡片有开关与滑块＋0–100 数字输入（双向联动 stickerRatePaint）",

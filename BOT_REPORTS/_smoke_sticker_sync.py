@@ -42,6 +42,7 @@ os.environ["QQBOT_DATA_DIR"] = _TMP
 os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 
 import qq_admin_ui as U  # noqa: E402
+import _ui_page  # noqa: E402  WP-36：取 qq_admin_ui「单文件形态」源码（页面脚本已抽到 assets/ui-page.js）
 
 DATA_DIR = pathlib.Path(_TMP)
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -268,7 +269,7 @@ def main():
                 for it in d[SRC_POOL]["items"]))
 
     # ---- 7 界面控件（页面源码字符串断言）----
-    page = SRC_UI.read_text(encoding="utf-8")
+    page = _ui_page.ui_source(str(SRC_UI.parent))  # WP-36：单文件形态（已归一 LF）
     chk("7a 界面有「同步当前表情库到」下拉与按钮文案",
         "同步当前表情库到" in page and "syncPools" in page, None)
     chk("7b 确认文案说明「内容相同的会跳过、不删不覆盖」",
@@ -360,7 +361,7 @@ def main():
         results9 and all(code == 200 and n == 3 for _pid, code, n in results9),
         results9)
 
-    page9 = SRC_UI.read_text(encoding="utf-8")
+    page9 = _ui_page.ui_source(str(SRC_UI.parent))  # WP-36：单文件形态（已归一 LF）
     m9 = re.search(r"function loadStickerPool\(pool\)\{.*?\}", page9, re.S)
     chk("9g loadStickerPool 函数体内刷新 _stPoolCount",
         m9 is not None and "_stPoolCount=" in m9.group(0),

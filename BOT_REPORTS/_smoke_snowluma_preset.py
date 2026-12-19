@@ -88,6 +88,7 @@ import qq_common as C  # noqa: E402  （import 前 QQBOT_DATA_DIR 已指向临�
 import qq_services as S  # noqa: E402
 import qq_admin_ui as U  # noqa: E402
 import qq_daemon as D  # noqa: E402
+import _ui_page  # noqa: E402  WP-36：取 qq_admin_ui「单文件形态」源码用
 
 PROD_PORTS = {3001, 3002, 39763, 39764, 39765}
 PROD_DIRS = (r"C:\Users\HP\.zcode-qq-bot", r"D:\ZCode\qq-bot-local")
@@ -498,8 +499,9 @@ SRC_PATH = pathlib.Path(SCRIPTS) / "qq_admin_ui.py"
 
 
 def page_script():
+    # WP-36：工作区那份是「外链标签」形态，经 _ui_page 取单文件形态再抠
     m = re.search(r"<script>(.*?)</script>",
-                  SRC_PATH.read_text(encoding="utf-8"), re.S)
+                  _ui_page.ui_source(str(SCRIPTS)), re.S)
     if not m:
         raise SystemExit("页面脚本里找不到 <script> 块")
     return m.group(1)
@@ -733,7 +735,7 @@ def run_page_child_at(scripts_dir, timeout=240):
     """对指定 scripts 目录只跑页面沙箱（同一份 harness、同一份输入）。"""
     work = pathlib.Path(_TMP) / ("uipage_base_%d" % int(time.time() * 1000))
     work.mkdir(parents=True, exist_ok=True)
-    script = (pathlib.Path(scripts_dir) / "qq_admin_ui.py").read_text(encoding="utf-8")
+    script = _ui_page.ui_source(str(scripts_dir))  # WP-36：单文件形态再抠
     m = re.search(r"<script>(.*?)</script>", script, re.S)
     ps = m.group(1) if m else ""
     helpers = "\n".join(grab_line(ps, p) for p in (
@@ -1381,8 +1383,13 @@ def _main():
         smoke_path = os.path.abspath(__file__)
         for fname, old, new in mut.get("files", []):
             p = os.path.join(dst, fname)
-            with open(p, "r", encoding="utf-8") as f:
-                s = f.read()
+            if fname == "qq_admin_ui.py":
+                # WP-36：先把副本那份转成单文件形态再改（页面脚本里的锚点
+                # 与子进程的页面抽取靠它）
+                s = _ui_page.ui_source(dst)
+            else:
+                with open(p, "r", encoding="utf-8") as f:
+                    s = f.read()
             n = s.count(old)
             if n != 1:
                 print("FAIL 变异%s 应用失败：锚点在 %s 里出现 %d 次（要求恰好 1 次）"

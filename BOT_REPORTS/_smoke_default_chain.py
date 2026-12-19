@@ -95,6 +95,7 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 import qq_common as C  # noqa: E402  （import 前 QQBOT_DATA_DIR 已指向临时目录）
 import qq_bot_agent as A  # noqa: E402
 import qq_memory  # noqa: E402
+import _ui_page  # noqa: E402  WP-36：取 qq_admin_ui「单文件形态」源码用
 
 # 测试期间大脑与记忆模块的日志一律吞掉，不污染 PASS/FAIL 行
 A.out = lambda *a, **k: None
@@ -672,8 +673,9 @@ const out = {};
 
 def page_blocks(ui_path):
     """从管理台页面源码抽出 esc / vSettings 区块 / stKeys 区块（照
-    _smoke_ws_status.py 的做法；通用换行读取，node 拿到 LF）。"""
-    src = io.open(ui_path, "r", encoding="utf-8").read()
+    _smoke_ws_status.py 的做法；通用换行读取，node 拿到 LF）。
+    WP-36：工作区那份是「外链标签」形态，经 _ui_page 取单文件形态再抠。"""
+    src = _ui_page.ui_source(os.path.dirname(ui_path))
     m = re.search(r"<script>(.*)</script>", src, re.S)
     if not m:
         raise SystemExit("页面里找不到 <script> 块：%s" % ui_path)
@@ -788,7 +790,8 @@ def t_c11(scripts_dir, base_dir, chk):
 
 def t_c12(scripts_dir, chk):
     p = os.path.join(scripts_dir, "qq_admin_ui.py")
-    src = io.open(p, "r", encoding="utf-8").read()
+    # WP-36：说明文字两句都在页面脚本里（已抽到 assets/ui-page.js），取单文件形态
+    src = _ui_page.ui_source(os.path.dirname(p))
     lines = [ln for ln in src.splitlines() if "预制供应商（OpenAI 兼容）" in ln]
     hits = [f for f in FRAGS_MODEL if len(lines) == 1 and f in lines[0]]
     chk("C12a 密钥页说明文字不再出现任何型号名举例",

@@ -54,6 +54,7 @@ import qq_bot_agent as A  # noqa: E402
 import qq_mcp as MQ  # noqa: E402
 import qq_tools as T  # noqa: E402
 import qq_tools_builtin as TB  # noqa: E402
+import _ui_page  # noqa: E402  WP-36：取 qq_admin_ui「单文件形态」源码（页面脚本已抽到 assets/ui-page.js）
 import qq_webfetch as W  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -61,8 +62,8 @@ SRC_A = (ROOT / "plugins" / "qq-bot" / "scripts" / "qq_bot_agent.py").read_text(
     encoding="utf-8")
 SRC_TB = (ROOT / "plugins" / "qq-bot" / "scripts" / "qq_tools_builtin.py").read_text(
     encoding="utf-8")
-SRC_UI = (ROOT / "plugins" / "qq-bot" / "scripts" / "qq_admin_ui.py").read_text(
-    encoding="utf-8")
+SRC_UI = _ui_page.ui_source(
+    str(ROOT / "plugins" / "qq-bot" / "scripts"))  # WP-36：单文件形态（已归一 LF）
 SRC_TABS = (ROOT / "BOT_REPORTS" / "_smoke_settings_tabs.py").read_text(
     encoding="utf-8")
 

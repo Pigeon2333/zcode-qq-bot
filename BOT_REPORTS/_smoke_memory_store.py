@@ -52,6 +52,7 @@ os.environ["QQBOT_DATA_DIR"] = _SMOKE_OWN_DATA_DIR
 
 import qq_bot_agent as A  # noqa: E402
 import qq_admin_ui as U   # noqa: E402
+import _ui_page  # noqa: E402  WP-36：取 qq_admin_ui「单文件形态」源码（页面脚本已抽到 assets/ui-page.js）
 
 fails = []
 n_pass = 0
@@ -623,8 +624,7 @@ def main():
         ui_call("do_POST", "/api/memory/add", {"scope": "bad", "id": "1", "text": "x"})[0][0] == 400
         and ui_call("do_POST", "/api/memory/add",
                     {"scope": "group", "id": "1", "text": "长" * 301})[0][0] == 400)
-    src_ui = open(os.path.join("plugins", "qq-bot", "scripts", "qq_admin_ui.py"),
-                  encoding="utf-8").read()
+    src_ui = _ui_page.ui_source()  # WP-36：单文件形态（已归一 LF）
     vpos = src_ui.find("async function vMemory")
     chk("S13 记忆页两列新表头（类别/来源，且在 vMemory 内）",
         vpos > 0 and src_ui.find("<th>类别</th>", vpos) > 0

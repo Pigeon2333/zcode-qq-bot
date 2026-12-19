@@ -118,7 +118,8 @@ def t_api():
 
 # ---------------------------------------------------- 2 页面（node 沙箱）
 def page_script():
-    return re.search(r"<script>(.*?)</script>", SRC.read_text(encoding="utf-8"), re.S).group(1)
+    import _ui_page  # WP-36：页面脚本抽到 assets/ui-page.js，取「单文件形态」再抠
+    return re.search(r"<script>(.*?)</script>", _ui_page.ui_source(str(SCRIPTS)), re.S).group(1)
 
 
 def grab(script, pattern):

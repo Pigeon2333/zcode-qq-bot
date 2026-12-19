@@ -48,6 +48,7 @@ os.environ["PYTHONIOENCODING"] = "utf-8"
 
 sys.path.insert(0, str(SCRIPTS))
 import qq_admin_ui as UI  # noqa: E402
+import _ui_page  # noqa: E402  WP-36：取 qq_admin_ui「单文件形态」源码用
 
 DATA_DIR = pathlib.Path(_TMP)
 fails = []
@@ -211,7 +212,7 @@ def t_keys():
 
 # ============================================================ ② 页面源码与默认渲染
 def t_page():
-    page = pathlib.Path(SRC_UI).read_text(encoding="utf-8").replace("\r\n", "\n")
+    page = _ui_page.ui_source(str(SCRIPTS))  # WP-36：单文件形态（已归一 LF）
     script = re.search(r"<script>(.*?)</script>", page, re.S).group(1)
     chk("2a 插件总开关卡里有两个解压上限输入（走 saveKVLoad→app-config）",
         "plugin_unzip_max_mb:plUnzipNum(this,64,0,4096)" in script

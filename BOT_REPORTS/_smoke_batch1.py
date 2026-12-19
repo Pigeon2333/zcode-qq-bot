@@ -39,6 +39,7 @@ pathlib.Path(_SMOKE_OWN_DATA_DIR, "app_config.json").write_text(
 import qq_daemon as D  # noqa: E402
 import qq_bot_agent as A  # noqa: E402
 import qq_plugins as P  # noqa: E402
+import _ui_page  # noqa: E402  WP-36：取 qq_admin_ui「单文件形态」源码用
 
 fails = []
 
@@ -374,7 +375,7 @@ for f in (os.path.join("plugins", "qq-bot", "scripts", "qq_lark.py"),
     chk("9f 飞书转发改用 send：" + f, "_DAEMON.send_texts(" not in _s and '_DAEMON.send("group"' in _s)
 
 # ---------- 10. 管理台转义函数（node 实跑） ----------
-ui_src = read_src("qq_admin_ui.py")
+ui_src = _ui_page.page_script()  # WP-36：页面脚本已抽到 assets/ui-page.js
 esc_line = next(ln for ln in ui_src.splitlines() if ln.startswith("function esc(s){"))
 fd, tp = tempfile.mkstemp(suffix=".js")
 os.close(fd)

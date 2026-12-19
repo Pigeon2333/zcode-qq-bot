@@ -162,6 +162,7 @@ qq_app.py         desktop shell (pywebview window + tray + single-instance + sel
   └─ qq_mcp_server.py  MCP server for the ZCode plugin (stdio)
 qq_services.py    component lifecycle (idempotent start/stop, NapCat config, zip installer, autostart)
 qq_common.py      paths/config/provider registry/timezone (data dir ~/.zcode-qq-bot, QQBOT_DATA_DIR overrides)
+assets/ui-page.js admin console page script (under plugins/qq-bot/assets/, loaded by the page via <script src>; the sidebar panel uses the full-page inline variant)
 ```
 
 ## Install

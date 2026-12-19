@@ -65,6 +65,7 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 import qq_daemon as D  # noqa: E402  （import 前 QQBOT_DATA_DIR 已指向临时目录）
 import qq_tts as TTS  # noqa: E402
 import qq_admin_ui as U  # noqa: E402
+import _ui_page  # noqa: E402  WP-36：取 qq_admin_ui「单文件形态」源码用
 
 LOGS = []
 
@@ -810,8 +811,10 @@ WS_ERR_TEXTS = {
 
 
 def page_blocks(ui_path):
-    # 通用换行读取（\r\n→\n）：锚点按行首/行尾匹配，node 拿到的也是 LF
-    src = io.open(ui_path, "r", encoding="utf-8").read()
+    # 通用换行读取（\r\n→\n）：锚点按行首/行尾匹配，node 拿到的也是 LF。
+    # WP-36：工作区那份是「外链标签」形态——经 _ui_page 取「单文件形态」再抠；
+    # 基线目录下没有 assets/ui-page.js 时原样返回，照旧能比。
+    src = _ui_page.ui_source(os.path.dirname(ui_path))
     m = re.search(r"<script>(.*)</script>", src, re.S)
     if not m:
         raise SystemExit("页面里找不到 <script> 块：%s" % ui_path)
@@ -1213,7 +1216,12 @@ def main():
         for fname, kind, a, b in mut["files"]:
             p = os.path.join(dst, fname)
             # 通用换行读写：锚点片段按 \n 匹配；变异副本是临时产物，统一 LF
-            s = io.open(p, "r", encoding="utf-8").read()
+            if fname == "qq_admin_ui.py":
+                # WP-36：先把副本那份转成单文件形态再改（页面脚本里的锚点
+                # 与后续 page_blocks 的抽取都还认得）
+                s = _ui_page.ui_source(dst)
+            else:
+                s = io.open(p, "r", encoding="utf-8").read()
             if kind == "sub":
                 if a not in s:
                     print("FAIL 变异%s 应用失败：找不到目标片段（%s）" % (args.mutate, fname))

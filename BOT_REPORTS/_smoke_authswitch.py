@@ -53,6 +53,7 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 import qq_common as C    # noqa: E402  （import 前 QQBOT_DATA_DIR 已指向临时目录）
 import qq_bot_agent as A  # noqa: E402
 import qq_admin_ui as U   # noqa: E402
+import _ui_page  # noqa: E402  WP-36：取 qq_admin_ui「单文件形态」源码用
 
 fails = []
 
@@ -148,7 +149,7 @@ def dev_run(text, cfg, *, ask_open=False, code="654321", sender="888001"):
 
 
 SRC_AGENT = (SCRIPTS / "qq_bot_agent.py").read_text(encoding="utf-8")
-SRC_UI = (SCRIPTS / "qq_admin_ui.py").read_text(encoding="utf-8")
+SRC_UI = _ui_page.ui_source(str(SCRIPTS))  # WP-36：单文件形态（已归一 LF）
 UI_SCRIPT = re.search(r"<script>(.*?)</script>", SRC_UI, re.S).group(1)
 
 

@@ -67,6 +67,7 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 import qq_common as C  # noqa: E402  （import 前 QQBOT_DATA_DIR 已指向临时目录）
 import qq_admin_ui as U  # noqa: E402
+import _ui_page  # noqa: E402  WP-36：取 qq_admin_ui「单文件形态」源码（页面脚本已抽到 assets/ui-page.js）
 
 # qq_services 若因 import 链被带上，把启停函数全部打桩（一个真进程都不许拉）
 _S = sys.modules.get("qq_services")
@@ -366,7 +367,7 @@ def t_r10(chk):
 
 # ---------------------------------------------------------------- R11
 def t_r11(chk):
-    js = src_text("qq_admin_ui.py")
+    js = _ui_page.ui_source(SCRIPTS)  # WP-36：单文件形态（已归一 LF）
     chk("R11a 选择备份的弹窗补了「本机设置保持现在的」",
         js.count("（密钥不受影响）；端口、目录这类" + NOTE_HOST) == 1)
     chk("R11b 确认弹窗也补了这一句",
@@ -477,7 +478,7 @@ def t_r15(chk):
 
 def t_r16(chk):
     # 「记入失败清单」要对用户可见：原先有文件没能恢复时，页面只报恢复成功的个数
-    js = src_text("qq_admin_ui.py")
+    js = _ui_page.ui_source(SCRIPTS)  # WP-36：单文件形态（已归一 LF）
     i16 = js.find("const nf=(r.failed||[]).length")
     chk("R16 恢复后有文件没能恢复时提示里写出来（没有失败时文案与从前相同）",
         i16 > 0 and "'；有 '+nf+' 个文件没能恢复：'+(r.failed||[]).slice(0,5).join('、')" in js[i16:]
@@ -570,8 +571,8 @@ MUTATIONS = {
                       "    merged = {k2: v for k2, v in snap.items() if k2 in DEFAULT_CONFIG}  # MUT M7\n"
                       "    for k in kept:\n")],
            "expect": ["R10"]},
-    # 选择备份的弹窗没补那一句 → R11a 红
-    "M8": {"files": [("qq_admin_ui.py",
+    # 选择备份的弹窗没补那一句 → R11a 红（WP-36 起这句话在 assets/ui-page.js 里）
+    "M8": {"files": [("../assets/ui-page.js",
                       "（密钥不受影响）；端口、目录这类" + NOTE_HOST + "。目录：",
                       "（密钥不受影响）。目录：")],
            "expect": ["R11a"]},
@@ -604,13 +605,13 @@ MUTATIONS = {
                        "        text.encode(\"utf-8\")\n",
                        "        pass  # MUT M12\n")],
             "expect": ["t_r15"]},
-    # 有文件没能恢复时提示里不说 → R16 红
-    "M13": {"files": [("qq_admin_ui.py",
+    # 有文件没能恢复时提示里不说 → R16 红（WP-36 起这段在 assets/ui-page.js 里）
+    "M13": {"files": [("../assets/ui-page.js",
                        "+(nf?'；有 '+nf+' 个文件没能恢复：'+(r.failed||[]).slice(0,5).join('、')+(nf>5?' 等':''):'')",
                        "")],
             "expect": ["R16"]},
     # 失败时不标红、不久留（与成功提示同样对待）→ R16 红
-    "M14": {"files": [("qq_admin_ui.py",
+    "M14": {"files": [("../assets/ui-page.js",
                        ",!nf,nf?8000:2600);\n",
                        ");\n")],
             "expect": ["R16"]},
@@ -623,10 +624,20 @@ def main():
         if not mut:
             print("FAIL 未知变异：%s（可选 %s）" % (args.mutate, ",".join(sorted(MUTATIONS))))
             return 2
-        dst = os.path.join(_TMP, "mut_%s" % args.mutate)
+        root = os.path.join(_TMP, "mut_%s" % args.mutate)
+        dst = os.path.join(root, "scripts")
         shutil.copytree(SCRIPTS, dst, ignore=shutil.ignore_patterns("__pycache__"))
+        # WP-36 起页面脚本在 scripts 的上一级 assets/ui-page.js：变异它的条目
+        # （文件名写成 ../assets/ui-page.js）要把它一起带进副本；被测子进程经
+        # _ui_page.ui_source 取「单文件形态」。搬移前的 scripts 旁边没有这个
+        # 文件——不带，子进程那边原样读 .py（内联脚本还在）。
+        page_js = os.path.join(os.path.dirname(SCRIPTS), "assets", "ui-page.js")
+        if os.path.isfile(page_js):
+            dst_js = os.path.normpath(os.path.join(dst, "../assets/ui-page.js"))
+            os.makedirs(os.path.dirname(dst_js), exist_ok=True)
+            shutil.copyfile(page_js, dst_js)
         for fname, old, new in mut["files"]:
-            p = os.path.join(dst, fname)
+            p = os.path.normpath(os.path.join(dst, fname))
             with io.open(p, "r", encoding="utf-8") as f:
                 s = f.read().replace("\r\n", "\n")
             n = s.count(old)
@@ -637,6 +648,8 @@ def main():
             s = s.replace(old, new, 1)
             with io.open(p, "w", encoding="utf-8", newline="") as f:
                 f.write(s)
+            if not fname.endswith(".py"):
+                continue    # 页面脚本不做 Python 语法核对
             import ast as _ast
             try:
                 _ast.parse(s, filename=fname)

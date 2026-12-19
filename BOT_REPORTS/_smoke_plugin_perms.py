@@ -56,6 +56,7 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 import qq_plugins as P  # noqa: E402
 import qq_admin_ui as U  # noqa: E402
+import _ui_page  # noqa: E402  WP-36：取 qq_admin_ui「单文件形态」源码（页面脚本已抽到 assets/ui-page.js）
 
 fails = []
 
@@ -586,7 +587,7 @@ r = host.routes.get("qq_status", {}).get("statuses", lambda a: {"ok": False})({}
 chk("8f qq_status 的 route 直调可用", r.get("ok") is True, r)
 
 # ============================================================ 9 页面源码
-ui_src = (SCRIPTS / "qq_admin_ui.py").read_text(encoding="utf-8")
+ui_src = _ui_page.ui_source(str(SCRIPTS))  # WP-36：单文件形态（已归一 LF）
 m = re.search(r"const _PL_PERM_BOUNDARY=.*?(?=\nasync function plUninstall\()",
               ui_src, re.S)
 seg = m.group(0) if m else ""

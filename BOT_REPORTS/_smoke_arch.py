@@ -114,6 +114,10 @@ def group_msg(text, mid, urls, trig="chat_random", sender="10001", **kw):
 
 
 def read_src(name):
+    # WP-36：qq_admin_ui.py 工作区是「外链标签」形态，经 _ui_page 取单文件形态
+    if name == "qq_admin_ui.py":
+        import _ui_page
+        return _ui_page.ui_source()
     return pathlib.Path(os.path.join("plugins", "qq-bot", "scripts", name)).read_text(
         encoding="utf-8")
 

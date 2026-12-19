@@ -139,6 +139,7 @@ qq_app.py         桌面外壳（pywebview 窗口 + 托盘 + 单实例锁 + 窗�
   └─ qq_mcp_server.py  ZCode 插件 MCP 服务器（stdio，随插件启动）
 qq_services.py    组件生命周期（幂等启停、NapCat 配置生成、zip 安装器、开机自启）
 qq_common.py      路径/配置/供应商注册表/时区（数据目录默认 ~/.zcode-qq-bot，QQBOT_DATA_DIR 可覆盖）
+assets/ui-page.js 管理台页面脚本（plugins/qq-bot/assets/ 下，页面向外链加载、侧栏面板用整页内联版）
 ```
 
 ## 安装

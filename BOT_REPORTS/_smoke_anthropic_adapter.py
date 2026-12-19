@@ -56,6 +56,7 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 import qq_common as C  # noqa: E402  （import 前 QQBOT_DATA_DIR 已指向临时目录）
 import qq_bot_agent as A  # noqa: E402
 import qq_admin_ui as U  # noqa: E402
+import _ui_page  # noqa: E402  WP-36：取 qq_admin_ui「单文件形态」源码用
 
 # qq_anthropic 是本单新模块：对基线（旧代码）跑时不存在 → 转换函数整组
 # 记红（RED→GREEN 的「红」），端到端用例照跑（旧代码走旧的供应商回落）
@@ -808,7 +809,9 @@ def t_endpoint(c):
 
 
 def _page_js():
-    src = read_text(os.path.join(SCRIPTS, "qq_admin_ui.py"))
+    # WP-36：经 _ui_page 取单文件形态再抠（副本目录旁要有 assets/ui-page.js，
+    # 变异引擎里已摆一份；基线目录没有 assets 时原样返回、照旧能比）
+    src = _ui_page.ui_source(SCRIPTS)
     m = re.search(r"<script>(.*)</script>", src, re.S)
     return m.group(1) if m else ""
 
@@ -1144,10 +1147,20 @@ def main():
             return 2
         dst = os.path.join(_TMP, "mut_%s" % args.mutate)
         shutil.copytree(SCRIPTS, dst)
+        # WP-36：副本目录旁摆一份 assets/ui-page.js，子进程的 _page_js()
+        # 经 _ui_page.ui_source(副本目录) 还能把页面脚本拼回来
+        _mut_assets = os.path.join(_TMP, "assets")
+        os.makedirs(_mut_assets, exist_ok=True)
+        shutil.copyfile(os.path.join(REPO, "plugins", "qq-bot", "assets", "ui-page.js"),
+                        os.path.join(_mut_assets, "ui-page.js"))
         for fname, old, new in mut["files"]:
             p = os.path.join(dst, fname)
             # 通用换行读写：锚点片段按 \n 匹配；变异副本是临时产物，统一 LF
-            s = io.open(p, "r", encoding="utf-8").read()
+            if fname == "qq_admin_ui.py":
+                # WP-36：先把副本那份转成单文件形态再改（页面脚本里的锚点靠它）
+                s = _ui_page.ui_source(dst)
+            else:
+                s = io.open(p, "r", encoding="utf-8").read()
             n = s.count(old)
             if n != 1:
                 # 锚点必须全文唯一：找不到或出现多次都不算「变异已应用」

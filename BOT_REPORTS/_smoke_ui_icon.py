@@ -142,9 +142,10 @@ def t_no_token():
 
 @section("c 页面源码断言")
 def t_page_html():
-    code, hdrs, body = raw_get("/")
+    # WP-36 起页面脚本在 /ui-page.js：这一节取整页内联版（与搬移前的页面逐字节相同）
+    code, hdrs, body = raw_get("/?inline=1")
     html = body.decode("utf-8", errors="replace")
-    chk("c1 GET / → 200 HTML",
+    chk("c1 GET /?inline=1（整页内联版）→ 200 HTML",
         code == 200 and "text/html" in hdrs.get("content-type", ""),
         (code, hdrs.get("content-type")))
     chk("c2 侧栏 .brand-mark 内为 <img src=\"/app-icon.png\" 且带 onerror 隐藏",

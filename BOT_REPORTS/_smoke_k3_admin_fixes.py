@@ -62,6 +62,7 @@ os.environ["PYTHONIOENCODING"] = "utf-8"
 
 sys.path.insert(0, str(SCRIPTS))
 import qq_admin_ui as U  # noqa: E402
+import _ui_page  # noqa: E402  WP-36：取 qq_admin_ui「单文件形态」源码用
 
 DATA_DIR = pathlib.Path(_TMP)
 fails = []
@@ -227,8 +228,7 @@ def sec_sync():
 
 # ================================================================ 3 MS1-8
 def _st_script():
-    src = (SCRIPTS / "qq_admin_ui.py").read_text(encoding="utf-8")
-    return src.replace("\r\n", "\n")
+    return _ui_page.ui_source(str(SCRIPTS))  # WP-36：单文件形态（已归一 LF）
 
 
 def _risk_input_tag(norm, key):

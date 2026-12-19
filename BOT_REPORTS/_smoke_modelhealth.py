@@ -57,6 +57,7 @@ if not os.environ.get("QQBOT_DATA_DIR"):
 import qq_common as C          # noqa: E402
 import qq_bot_agent as A       # noqa: E402
 import qq_admin_ui as U        # noqa: E402
+import _ui_page                # noqa: E402  WP-36：取「单文件形态」源码用
 
 ROOT = os.getcwd()
 SCRIPTS = os.path.join(ROOT, "plugins", "qq-bot", "scripts")
@@ -611,7 +612,7 @@ def t_watchdog():
 
 # ------------------------------------------------- 7 current_entry 页面判定
 def t_page_current_entry():
-    src = open(os.path.join(SCRIPTS, "qq_admin_ui.py"), encoding="utf-8").read()
+    src = _ui_page.ui_source(str(SCRIPTS))  # WP-36：单文件形态（isCur 在页面脚本里）
     m = re.search(r"const isCur=(a\.current_entry\?[^;]+);", src)
     if not shutil.which("node") or not m:
         chk("7 页面「当前」判定（需要 node）", False,
@@ -701,7 +702,7 @@ FIX_BASE = {
 
 
 def _extract_vstatus(src_path):
-    src = open(src_path, encoding="utf-8").read()
+    src = _ui_page.ui_source(os.path.dirname(src_path))  # WP-36：单文件形态再抠
     m = re.search(r"<script>(.*?)</script>", src, re.S)
     script = m.group(1)
 
@@ -823,10 +824,13 @@ def t_setting_key():
     chk("9c 残留旧键不报错：配置照常加载、其余键不受影响、该键不再回传",
         isinstance(d2, dict) and d2.get("watchdog_enabled") is True
         and "model_fail_alert" not in d2, d2.get("model_fail_alert", "<无>"))
+    # WP-36：这些句子都在页面脚本里（已抽到 assets/ui-page.js），取单文件形态源码；
+    # 断言强度不变——从前 PAGE 的值本身就含整段页面脚本
+    _page_src = _ui_page.ui_source(str(SCRIPTS))
     chk("9d 设置页看门狗卡改为固定说明（始终开启，无控件、无保存入口）",
-        "调不到模型时告警" in U.PAGE and "（始终开启）" in U.PAGE
-        and "不会自动重启任何东西" in U.PAGE
-        and "model_fail_alert" not in U.PAGE, None)
+        "调不到模型时告警" in _page_src and "（始终开启）" in _page_src
+        and "不会自动重启任何东西" in _page_src
+        and "model_fail_alert" not in _page_src, None)
 
 
 def main():

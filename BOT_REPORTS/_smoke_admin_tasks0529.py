@@ -52,6 +52,7 @@ os.environ["PYTHONIOENCODING"] = "utf-8"
 
 sys.path.insert(0, str(SCRIPTS))
 import qq_admin_ui as U  # noqa: E402
+import _ui_page  # noqa: E402  WP-36：取 qq_admin_ui「单文件形态」源码用
 
 DATA_DIR = pathlib.Path(_TMP)
 fails = []
@@ -319,7 +320,7 @@ def t_task():
 
 # ============================================================ ③④ 页面源码
 def t_page():
-    page = SRC_UI.read_text(encoding="utf-8").replace("\r\n", "\n")
+    page = _ui_page.ui_source(str(SCRIPTS))  # WP-36：单文件形态（已归一 LF）
     script = re.search(r"<script>(.*?)</script>", page, re.S).group(1)
     chk("3a syncPools 走进度卡：runTask('同步表情库','/api/stickers-sync',{from,to})",
         "runTask('同步表情库','/api/stickers-sync',{from,to})" in page, "")

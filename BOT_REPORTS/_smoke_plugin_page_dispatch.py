@@ -92,7 +92,8 @@ def grab(src, start_pat, end_pat, flags=re.M):
     return src[a.start():b.start()]
 
 
-SRC_TXT = SRC.read_text(encoding="utf-8")
+import _ui_page  # WP-36：页面脚本抽到 assets/ui-page.js，取「单文件形态」源码
+SRC_TXT = _ui_page.ui_source(str(SCRIPTS))
 UI_NORM = SRC_TXT.replace("\r\n", "\n")
 SCRIPT = re.search(r"<script>(.*?)</script>", UI_NORM, re.S).group(1)
 

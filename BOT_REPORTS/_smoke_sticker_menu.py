@@ -33,6 +33,7 @@ pathlib.Path(_TMP, "app_config.json").write_text(
 
 import qq_bot_agent as A  # noqa: E402
 import qq_admin_ui as U  # noqa: E402
+import _ui_page  # noqa: E402  WP-36：取 qq_admin_ui「单文件形态」源码（页面脚本已抽到 assets/ui-page.js）
 import qq_common as QC  # noqa: E402
 
 DATA_DIR = pathlib.Path(_TMP)
@@ -206,7 +207,7 @@ def t_prompt():
 
 @section("6 界面源码（区块异常）")
 def t_ui():
-    page = SRC_UI.read_text(encoding="utf-8")
+    page = _ui_page.ui_source(str(SRC_UI.parent))  # WP-36：单文件形态（已归一 LF）
     chk("6a 页面有「每库最多注入」数字输入框",
         "每库最多注入" in page and 'id="smenucap"' in page, None)
     chk("6b 文案写清「0 = 不限，库里有多少给模型看多少」",

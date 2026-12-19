@@ -49,6 +49,7 @@ if not os.environ.get("QQBOT_DATA_DIR"):
 
 import qq_bot_agent as A  # noqa: E402
 import qq_admin_ui as U  # noqa: E402
+import _ui_page  # noqa: E402  WP-36：取 qq_admin_ui「单文件形态」源码（页面脚本已抽到 assets/ui-page.js）
 
 fails = []
 
@@ -316,8 +317,7 @@ chk("6d 3 张图只带前 2 个 urls",
 
 # ---------------- 7：设置登记（读默认/钳制）＋界面 HTML＋保存接口 ----------------
 
-_ui_src = open(os.path.join("plugins", "qq-bot", "scripts", "qq_admin_ui.py"),
-               encoding="utf-8").read()
+_ui_src = _ui_page.ui_source()  # WP-36：单文件形态（已归一 LF）
 chk("7a 页面源码含「等到了就接上后续内容」复选框（wait_follow_enabled）",
     "wait_follow_enabled" in _ui_src and "等到了就接上后续内容" in _ui_src)
 chk("7b 页面源码含时长输入框（wait_follow_window_sec，10–600）",

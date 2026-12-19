@@ -70,6 +70,7 @@ import qq_bot_agent as A  # noqa: E402
 import qq_admin_ui as U   # noqa: E402
 import qq_common as C     # noqa: E402
 import qq_evolved as E    # noqa: E402
+import _ui_page           # noqa: E402  WP-36：取 qq_admin_ui「单文件形态」源码用
 
 fails = []
 n_pass = 0
@@ -771,8 +772,7 @@ def main():
     disk = json.loads(C.APP_CONFIG_PATH.read_text(encoding="utf-8"))
     chk("E18 封顶非数字回默认 20", disk.get("evolved_active_max") == 20, disk)
 
-    src_ui = open(os.path.join("plugins", "qq-bot", "scripts", "qq_admin_ui.py"),
-                  encoding="utf-8").read()
+    src_ui = _ui_page.ui_source()  # WP-36：单文件形态（不再依赖 cwd）
     vfile = src_ui[src_ui.index("async function vFile"):src_ui.index("async function stDup")]
     chk("E16 自进化卡：每条带状态标记与反馈计数（候选/生效/已停用）",
         all(w in vfile for w in ("候选", "生效", "已停用"))
