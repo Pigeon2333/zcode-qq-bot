@@ -392,11 +392,13 @@ def _cmdline_is_ours(cmd, kind):
 
 
 def _ps_lines(script, timeout=15):
-    """跑一段 PowerShell 并返回 stdout 行（失败返回空列表，绝不让退出流程崩）。"""
+    """跑一段 PowerShell 并返回 stdout 行（失败返回空列表，绝不让退出流程崩）。
+    文本读取写明 errors="replace"：输出是系统编码，在 UTF-8 模式（PYTHONUTF8=1）下
+    按普通 text=True 读，读线程一遇到解码错误就崩、拿回的 stdout 是 None。"""
     try:
         r = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-            capture_output=True, text=True, timeout=timeout,
+            capture_output=True, text=True, errors="replace", timeout=timeout,
             creationflags=CREATE_NO_WINDOW)
         return (r.stdout or "").splitlines()
     except (OSError, subprocess.SubprocessError):
@@ -417,8 +419,10 @@ def pids_on_port(port):
     if pids:
         return pids
     try:
+        # netstat 的输出是系统编码（中文 Windows 上是 GBK）；要解析的行全是 ASCII，
+        # 表头的中文读成什么都不影响——但读线程不能崩（2026-12-19 全套回归查出的）
         r = subprocess.run(["netstat", "-ano", "-p", "tcp"],
-                           capture_output=True, text=True, timeout=12,
+                           capture_output=True, text=True, errors="replace", timeout=12,
                            creationflags=CREATE_NO_WINDOW)
         for ln in (r.stdout or "").splitlines():
             p = ln.split()
