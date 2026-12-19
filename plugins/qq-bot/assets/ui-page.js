@@ -1,6 +1,6 @@
 const $=s=>document.querySelector(s);
 let TAB='status';
-const TITLES={status:'状态',backend:'框架管理',runlog:'运行日志',models:'模型管理',groups:'群消息',gadmin:'群管理',private:'私聊消息',voice:'语音消息',persona:'人设与风格',style:'人设与风格',memory:'记忆',stickers:'表情包',devctrl:'设备操控',mcp:'MCP 服务',zcode:'ZCode 联动',plugins:'插件',settings:'设置',about:'关于'};
+const TITLES={status:'状态',backend:'框架管理',runlog:'运行日志',models:'模型管理',sandbox:'沙盒试聊',groups:'群消息',gadmin:'群管理',private:'私聊消息',voice:'语音消息',persona:'人设与风格',style:'人设与风格',memory:'记忆',stickers:'表情包',devctrl:'设备操控',mcp:'MCP 服务',zcode:'ZCode 联动',plugins:'插件',settings:'设置',about:'关于'};
 // 人设与风格合并页的子tab（persona=人设 / style=风格卡；数据与功能不变）
 var __PS_TAB='persona';
 function __psTabBar(){return '<div style="display:flex;gap:8px;margin-bottom:10px">'
@@ -99,8 +99,8 @@ function dirtyOn(el,btnId){el.classList.add('dirty');const b=document.getElement
 function dirtyOff(btnId){const b=document.getElementById(btnId);if(b)b.disabled=true;document.querySelectorAll('textarea.dirty,input.dirty').forEach(x=>x.classList.remove('dirty'))}
 async function dirtyGuard(){const d=document.querySelector('textarea.dirty,input.dirty');if(!d)return true;
  return await dlgConfirm({title:'有未保存的修改',body:'当前有未保存的修改（蓝色边框标记），离开将丢失。确定离开？',okText:'放弃修改',danger:true})}
-async function load(){try{if(TAB==='status')await vStatus();else if(TAB==='backend')await vBackend();else if(TAB==='runlog')await vRunlog();else if(TAB==='models')await vModels();else if(TAB==='groups')await vGroups();else if(TAB==='gadmin')await vGroupAdmin();else if(TAB==='private')await vPrivate();else if(TAB==='voice')await vVoice();else if(TAB==='persona')await vPersonas();else if(TAB==='style'){__PS_TAB='style';TAB='persona';await vPersonas();}else if(TAB==='memory')await vMemory();else if(TAB==='stickers')await vStickers();else if(TAB==='devctrl')await vDevCtrl();else if(TAB==='mcp')await vMcp();else if(TAB==='zcode')await vZcode();else if(TAB==='plugins')await vPlugins();else if(TAB==='settings'){await vSettings();cacheReload();}else if(TAB==='about')await vAbout();}catch(e){$('#view').innerHTML='<div class="card">加载失败: '+esc(e)+'</div>'}}
-document.querySelectorAll('#nav button').forEach(b=>b.onclick=async()=>{if(!await dirtyGuard())return;document.querySelectorAll('#nav button').forEach(x=>x.classList.remove('on'));b.classList.add('on');TAB=b.dataset.t;if(TAB!=='runlog'&&_runlogTimer){clearInterval(_runlogTimer);_runlogTimer=null}if(TAB!=='devctrl'&&_devCodeTimer){clearInterval(_devCodeTimer);_devCodeTimer=null}if(TAB!=='status'&&_ncTokTimer){clearInterval(_ncTokTimer);_ncTokTimer=null}if(TAB!=='voice'&&typeof _gsvPollTimer!=='undefined'&&_gsvPollTimer){clearInterval(_gsvPollTimer);_gsvPollTimer=null}skeleton();load()});
+async function load(){try{if(TAB==='status')await vStatus();else if(TAB==='backend')await vBackend();else if(TAB==='runlog')await vRunlog();else if(TAB==='models')await vModels();else if(TAB==='sandbox')await vSandbox();else if(TAB==='groups')await vGroups();else if(TAB==='gadmin')await vGroupAdmin();else if(TAB==='private')await vPrivate();else if(TAB==='voice')await vVoice();else if(TAB==='persona')await vPersonas();else if(TAB==='style'){__PS_TAB='style';TAB='persona';await vPersonas();}else if(TAB==='memory')await vMemory();else if(TAB==='stickers')await vStickers();else if(TAB==='devctrl')await vDevCtrl();else if(TAB==='mcp')await vMcp();else if(TAB==='zcode')await vZcode();else if(TAB==='plugins')await vPlugins();else if(TAB==='settings'){await vSettings();cacheReload();}else if(TAB==='about')await vAbout();}catch(e){$('#view').innerHTML='<div class="card">加载失败: '+esc(e)+'</div>'}}
+document.querySelectorAll('#nav button').forEach(b=>b.onclick=async()=>{if(!await dirtyGuard())return;document.querySelectorAll('#nav button').forEach(x=>x.classList.remove('on'));b.classList.add('on');TAB=b.dataset.t;if(TAB!=='runlog'&&_runlogTimer){clearInterval(_runlogTimer);_runlogTimer=null}if(TAB!=='devctrl'&&_devCodeTimer){clearInterval(_devCodeTimer);_devCodeTimer=null}if(TAB!=='status'&&_ncTokTimer){clearInterval(_ncTokTimer);_ncTokTimer=null}if(TAB!=='sandbox'&&_sbTimer){clearInterval(_sbTimer);_sbTimer=null}if(TAB!=='voice'&&typeof _gsvPollTimer!=='undefined'&&_gsvPollTimer){clearInterval(_gsvPollTimer);_gsvPollTimer=null}skeleton();load()});
 const _urlTab=new URLSearchParams(location.search).get('tab');
 if(_urlTab&&TITLES[_urlTab]){TAB=_urlTab;document.querySelectorAll('#nav button').forEach(x=>x.classList.toggle('on',x.dataset.t===_urlTab));}
 /* 启动闪屏：每次新窗口首播，UI 自愈刷新（reload）不重播。
@@ -370,8 +370,30 @@ async function vStatus(){
   try{if(el===document.activeElement){s=el.selectionStart;e=el.selectionEnd}}catch(_){}
   return {id:id,val:String(el.value??''),foc:el===document.activeElement,s:s,e:e};
  });
+ // 三步引导卡（WP-35）：① 配模型密钥 ② 设主人 QQ ③ 沙盒试聊或接入真实 QQ。
+ // 三步都完成收起成一行「初次设置已完成」；第①步的判断与沙盒 start 的
+ // key_check 同源（keys 列表非空），第③步＝协议端已连上或试聊过。
+ // 这里直接经 api 带 POST 调，不走沙盒视图块里的 sbApi：vStatus 会被多个冒烟单独
+ // 拎进 node 沙箱跑，那里只有 api 这一个帮手（2026-12-19 全套回归查出）
+ const sbSt=await api('/api/sandbox/status',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'}).catch(()=>({}));
+ const sbTried=!!(sbSt&&sbSt.tried===true);
+ const g1=hasKey,g2=String(c.owner_qq||'').trim()!=='',g3=(ws===true||sbTried===true);
+ const gAll=g1&&g2&&g3;
+ const gStep=(ok,title,btns)=>'<div style="display:flex;gap:8px;align-items:flex-start;margin:6px 0">'
+  +'<span class="badge '+(ok?'b-ok':'b-bad')+'" style="flex:none;margin-top:1px">'+(ok?'✓':'!')+'</span>'
+  +'<span><b>'+title+'</b>'+(ok?'':(btns?'<div style="margin-top:4px">'+btns+'</div>':''))+'</span></div>';
+ const gBtn=(t,fn)=>'<button class="act ghost" style="margin:0 6px 0 0" onclick="'+fn+'">'+t+'</button>';
+ const guide=gAll?
+  '<div class="card"><div style="display:flex;gap:8px;align-items:center"><span class="badge b-ok">✓</span><b>初次设置已完成</b>'
+  +'<button class="act ghost" style="margin:0" onclick="guideToggle()">展开</button></div>'
+  +(window._guideOpen===true?'<div class="k" style="margin-top:6px">三步都好了：模型密钥、主人 QQ、'+(ws===true?'协议端已连接':'试聊过沙盒')+'。</div>':'')+'</div>'
+  :'<div class="card" style="border:1px solid var(--acc)"><div class="k" style="font-weight:600;margin-bottom:4px">初次设置 · 三步</div>'
+  +gStep(g1,'① 配模型密钥',gBtn('去模型管理',"goTab('models')"))
+  +gStep(g2,'② 设主人 QQ',gBtn('去设置',"goSettings('general')"))
+  +gStep(g3,'③ 沙盒试聊或接入真实 QQ',gBtn('去试聊',"goTab('sandbox')")+gBtn('接入真实 QQ',"goTab('backend')"))
+  +'</div>';
  $('#view').innerHTML=head('组件运行状态与机器人开关')+
- `${wizard}${keyWarn}${upBanner}${mhBanner}${wsBanner}${wlBanner}${visionBanner}
+ `${guide}${wizard}${keyWarn}${upBanner}${mhBanner}${wsBanner}${wlBanner}${visionBanner}
  <div class="card"><div class="kv">
   <div><span class="k">消息管道</span> <span class="badge ${d.ok?'b-ok':'b-bad'}">${d.ok?'运行':'停止'}</span></div>
   <div><span class="k">协议框架</span> <span class="badge" style="background:var(--tint);color:var(--dim)">${esc(BE_NAME)}${ws?' · 已连接':' · 断开'}</span></div>
@@ -5154,3 +5176,132 @@ async function runTask(label,url,body){
   },1200)})
 }
 load(); setInterval(()=>{if(TAB==='status')load()},10000);
+/* ---- 沙盒试聊（WP-35）：不接 QQ 在管理台里跟机器人对话 ----
+   纯文本渲染用 textContent；运行中每 1.5 秒拉一次新事件；切到别的视图就停
+   （导航处的 _sbTimer 清理）。启动/收尾都在后端后台线程里做，这里只按状态
+   轮询（starting / 停止中最坏要等约 60–70 秒，绝不挂着一个请求干等）。 */
+let _sbTimer=null;
+let _sb={seq:0,sentAt:0,hintShown:false,stopMode:''};
+function sbClearTimer(){if(_sbTimer){clearInterval(_sbTimer);_sbTimer=null}}
+// 沙盒端点全是 POST（管理台新端点的规矩；端点只挂在 do_POST 上）：统一走这里，
+// 免得哪一处漏了 method 被 fetch 当成 GET 发出去（独立审查 2026-12-19 查出过：
+// 三处取状态没带 method，页面永远拿不到状态）
+async function sbApi(p,body){return api(p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})})}
+function sbHead(){return head('不接 QQ，在本机试聊')}
+const SB_INFO='<div class="card"><div style="font-weight:600">沙盒模式：这里的对话走的是你配置的模型、消耗额度，但不会发到真实 QQ。</div>'
+ +'<div class="k" style="margin-top:6px">沙盒用的是本机的人设、模型与对话设置；插件和会对外做事的功能（任务转交、设备操控、联网搜索、画图等）在沙盒里不启用，定时与主动消息也不会从本机带进来。</div></div>';
+function sbMsgRow(ev){
+ const row=document.createElement('div');
+ row.style.cssText='display:flex;margin:4px 0;justify-content:'+(ev.role==='user'?'flex-end':'flex-start');
+ const b=document.createElement('div');
+ b.style.cssText='max-width:78%;white-space:pre-wrap;word-break:break-word;padding:6px 10px;border-radius:8px;'
+  +(ev.role==='user'?'background:var(--tint);':'background:var(--line);');
+ b.textContent=String(ev.text??'');
+ row.appendChild(b);return row}
+function sbAppendEvent(ev){
+ const box=document.getElementById('sbMsgs');if(!box)return;
+ box.appendChild(sbMsgRow(ev));
+ if(ev.role==='bot')_sb.hintShown=true;
+ box.scrollTop=box.scrollHeight}
+function sbPaintHint(){
+ const box=document.getElementById('sbMsgs');if(!box)return;
+ if(_sb.sentAt>0&&!_sb.hintShown&&Date.now()-_sb.sentAt>60000&&!document.getElementById('sbHint')){
+  const d=document.createElement('div');d.id='sbHint';
+  d.className='k';d.style.cssText='color:var(--dim);margin-top:6px';
+  d.textContent='还没有回应：模型可能较慢，或者密钥不可用';
+  box.appendChild(d);box.scrollTop=box.scrollHeight}}
+function sbWireInput(){
+ const ta=document.getElementById('sbInput');if(!ta)return;
+ // 回车发送、Shift+回车换行；输入法选字时的回车（isComposing）不发送
+ ta.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();sbSend()}};
+}
+async function vSandbox(){
+ sbClearTimer();
+ const st=await sbApi('/api/sandbox/status').catch(()=>({ok:false}));
+ const kl=(await api('/api/keys').catch(()=>({keys:[]}))).keys||[];
+ const state=(st&&st.state)||'stopped';
+ let body='';
+ if(!(kl.length>0)){
+  body='<div class="card"><div class="k">先在「模型管理」里配好模型密钥</div>'
+   +'<div style="margin-top:8px"><button class="act" onclick="goTab(\'models\')">去模型管理</button></div></div>';
+ }else if(state==='running'){
+  body='<div class="card" id="sbChat"><div id="sbMsgs" style="max-height:52vh;overflow-y:auto"></div>'
+   // 全局 textarea 样式带 min-height:260px，输入框自己归零才是「两行」（真实浏览器里查出的）
+   +'<textarea id="sbInput" rows="2" maxlength="300" style="width:100%;margin-top:8px;resize:vertical;min-height:0" placeholder="跟她说句话（回车发送，Shift+回车换行）"></textarea>'
+   +'<div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">'
+   +'<button class="act" onclick="sbSend()">发送</button>'
+   +'<button class="act ghost" onclick="sbRestart()">重新开始</button>'
+   +'<button class="act ghost danger" onclick="sbStop()">结束试聊</button></div></div>';
+ }else if(state==='starting'){
+  body='<div class="card"><div class="k">正在启动沙盒…</div></div>';
+ }else if(state==='error'){
+  body='<div class="card" style="border:1px solid var(--err)"><div class="k">沙盒没有启动：'+esc(String((st&&st.error)||''))+'</div>'
+   +'<div style="margin-top:8px"><button class="act" onclick="sbStart()">重试</button></div></div>';
+ }else{
+  body='<div class="card"><button class="act" onclick="sbStart()">开始试聊</button></div>';
+ }
+ $('#view').innerHTML=sbHead()+SB_INFO+body;
+ if(kl.length>0&&state==='running'){
+  const h=await sbApi('/api/sandbox/history',{since:0}).catch(()=>null);
+  _sb.seq=(h&&h.seq)||0;
+  for(const ev of ((h&&h.events)||[]))sbAppendEvent(ev);
+  _sb.hintShown=((h&&h.events)||[]).some(e=>e.role==='bot');
+  sbWireInput();
+ }
+ if(kl.length>0&&(state==='running'||state==='starting'))_sbTimer=setInterval(sbPoll,1500);
+}
+async function sbPoll(){
+ if(TAB!=='sandbox')return;
+ const st=await sbApi('/api/sandbox/status').catch(()=>null);
+ if(!st||st.ok===false)return;
+ if(st.state==='running'){
+  if(!document.getElementById('sbMsgs')){sbClearTimer();load();return}
+  const h=await sbApi('/api/sandbox/history',{since:_sb.seq}).catch(()=>null);
+  if(h&&h.events){for(const ev of h.events){if((ev.seq||0)>_sb.seq){_sb.seq=Math.max(_sb.seq,ev.seq||0);sbAppendEvent(ev)}}}
+  sbPaintHint();
+ }else{
+  // starting→running、任意→stopped/error：整页重画（重画里按新状态重挂轮询）
+  const done=_sb.stopMode;
+  sbClearTimer();
+  if(done==='restart'&&st.state==='stopped'){_sb.stopMode='';await sbStart();return}
+  load();
+  if(done==='stop'&&st.state==='stopped'){
+   _sb.stopMode='';
+   toast('沙盒已结束，这次对话的记录已清除');
+  }
+ }
+}
+async function sbStart(){
+ sbClearTimer();
+ _sb.seq=0;_sb.sentAt=0;_sb.hintShown=false;
+ $('#view').innerHTML=sbHead()+SB_INFO+'<div class="card"><div class="k">正在启动沙盒…</div></div>';
+ await sbApi('/api/sandbox/start').catch(()=>{});
+ _sbTimer=setInterval(sbPoll,1500);
+}
+async function sbStop(){
+ sbClearTimer();
+ _sb.stopMode='stop';
+ _sb.seq=0;_sb.sentAt=0;_sb.hintShown=false;
+ $('#view').innerHTML=sbHead()+SB_INFO+'<div class="card"><div class="k">正在结束…</div></div>';
+ await sbApi('/api/sandbox/stop').catch(()=>{});
+ _sbTimer=setInterval(sbPoll,1500);
+}
+async function sbRestart(){
+ sbClearTimer();
+ _sb.stopMode='restart';
+ _sb.seq=0;_sb.sentAt=0;_sb.hintShown=false;
+ $('#view').innerHTML=sbHead()+SB_INFO+'<div class="card"><div class="k">正在结束…</div></div>';
+ await sbApi('/api/sandbox/stop').catch(()=>{});
+ _sbTimer=setInterval(sbPoll,1500);
+}
+async function sbSend(){
+ const ta=document.getElementById('sbInput');if(!ta)return;
+ const t=ta.value.trim();if(!t)return;
+ const r=await sbApi('/api/sandbox/send',{text:t}).catch(()=>null);
+ if(!r||r.ok===false){toast('发送失败: '+((r&&r.error)||'网络错误'),false);return}
+ ta.value='';
+ _sb.sentAt=Date.now();_sb.hintShown=false;
+ const hint=document.getElementById('sbHint');if(hint)hint.remove();
+ sbPoll();
+}
+function guideToggle(){window._guideOpen=!(window._guideOpen===true);load()}

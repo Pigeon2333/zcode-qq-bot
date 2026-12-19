@@ -35,6 +35,7 @@ import qq_common as C
 import qq_evolved
 import qq_memory
 import qq_proctree
+import qq_sandbox
 import qq_services as S
 
 DATA_DIR = C.DATA_DIR
@@ -50,6 +51,7 @@ PERSONA_COLLECTION_PATH = os.path.join(DATA_DIR, "personas", "collection.json")
 STYLE_PATH = os.path.join(DATA_DIR, "styles", "current_style.md")
 MEMORY_STREAM_PATH = os.path.join(DATA_DIR, "memory_stream.jsonl")
 KEYS_PATH = os.path.join(DATA_DIR, "api_keys.json")
+SANDBOX_STATE_PATH = os.path.join(DATA_DIR, "sandbox_state.json")
 STICKERS_PATH = os.path.join(DATA_DIR, "stickers.json")
 STICKER_USES_PATH = os.path.join(DATA_DIR, "sticker_uses.json")
 EVOLVED_PATH = os.path.join(DATA_DIR, "styles", "evolved.json")
@@ -729,6 +731,7 @@ select.mini,input.mini{padding:4px 8px;font-size:12.5px}
   <button data-t="backend">框架管理</button>
   <button data-t="runlog">运行日志</button>
   <button data-t="models">模型管理</button>
+  <button data-t="sandbox">沙盒试聊</button>
   <button data-t="groups">群消息</button>
   <button data-t="gadmin">群管理</button>
   <button data-t="private">私聊消息</button>
@@ -957,6 +960,119 @@ def write_const(path, text):
         tmp.unlink()
     except OSError:
         raise
+
+
+# ---------------------------------------------------------------------------
+# 沙盒试聊（WP-35 B 段）：/api/sandbox/* 端点的帮手、tried 标记、退出与启动
+# 流程的挂接点。沙盒栈本体在 qq_sandbox（A 段）；这里只做接线与应答包装，
+# 应答里不带端口、令牌、路径。
+# ---------------------------------------------------------------------------
+
+def _keys_payload():
+    """/api/keys 的应答体（原来内联在 handler 里的密钥清单逻辑抽成函数）：
+    「有可用密钥」的判断（_has_model_key）与沙盒 start 的 key_check 都用它，
+    进程内调用、不走 HTTP。"""
+    data = load_json_const(KEYS_PATH, {})
+    keys = data.get("keys") if isinstance(data.get("keys"), list) else []
+    primary = str(data.get("primary", "")).strip()
+    # 一次性迁移：尚无备用 Key 且旧主 Key 文件存在 → 收编为 k1 并设主
+    if not keys:
+        legacy = ""
+        try:
+            with open(os.path.join(C.DATA_DIR, "zhipu_api_key"),
+                      "r", encoding="utf-8") as f:
+                legacy = f.read().strip()
+        except OSError:
+            pass
+        if legacy:
+            keys = [{"id": "k1", "label": "默认", "key": legacy}]
+            primary = "k1"
+            write_const(KEYS_PATH, json.dumps(
+                {"keys": keys, "primary": primary},
+                ensure_ascii=False, indent=2))
+    out = []
+    for e in keys:
+        if isinstance(e, dict) and e.get("id"):
+            k = str(e.get("key", ""))
+            prov = str(e.get("provider") or "zhipu")
+            out.append({"id": e["id"], "label": str(e.get("label", "")),
+                        "mask": (k[:6] + "…" + k[-4:]) if len(k) > 14 else "…",
+                        "primary": e["id"] == primary,
+                        "provider": prov,
+                        "provider_label": C.API_PROVIDERS.get(
+                            prov, {}).get("label", "自定义"),
+                        "base_url": str(e.get("base_url", ""))[:120]
+                        if prov in ("custom", "anthropic") else ""})
+    return {"ok": True, "keys": out}
+
+
+def _has_model_key():
+    """「有可用密钥」＝/api/keys 里 keys 列表非空（与页面引导卡第①步、
+    沙盒 start 的判断同一个函数）。"""
+    try:
+        keys = _keys_payload().get("keys")
+    except Exception:
+        return False
+    return isinstance(keys, list) and len(keys) > 0
+
+
+def _sandbox_state_tried():
+    """引导卡第③步的「试聊过」标记（第一次成功开始试聊时写；文件只有这一个键）。"""
+    d = load_json_const(SANDBOX_STATE_PATH, {})
+    return isinstance(d, dict) and d.get("tried") is True
+
+
+def _sandbox_state_mark_tried():
+    try:
+        write_const(SANDBOX_STATE_PATH, json.dumps({"tried": True},
+                                                   ensure_ascii=False))
+    except OSError:
+        pass
+
+
+def _sandbox_status_payload():
+    """沙盒状态＋tried（引导卡用）。state/error 来自 qq_sandbox.SANDBOX.status()。"""
+    st = qq_sandbox.SANDBOX.status()
+    return {"ok": True, "state": str((st or {}).get("state") or "stopped"),
+            "error": (st or {}).get("error"),
+            "tried": _sandbox_state_tried()}
+
+
+def _sandbox_start_job():
+    """后台线程：阻塞式启动沙盒栈（最长约 60 秒）；成功即写 tried。"""
+    try:
+        st = qq_sandbox.SANDBOX.start()
+    except Exception:
+        return
+    if isinstance(st, dict) and st.get("state") == "running":
+        _sandbox_state_mark_tried()
+
+
+def _sandbox_stop_job():
+    try:
+        qq_sandbox.SANDBOX.stop()
+    except Exception:
+        pass
+
+
+def _sandbox_shutdown_quiet():
+    """退出路径上的沙盒收尾（幂等；SANDBOX.shutdown 自己兜底限时）。"""
+    try:
+        qq_sandbox.SANDBOX.shutdown()
+    except Exception:
+        pass
+
+
+def _sandbox_sweep_quiet():
+    """启动流程后台线程：清扫无主/过期的沙盒目录。"""
+    try:
+        qq_sandbox.sweep()
+    except Exception:
+        pass
+
+
+# 「有可用模型密钥」的判断接到沙盒上（模块导入时接好，一次即可）
+qq_sandbox.SANDBOX.key_check = _has_model_key
 
 
 # 按用途选模型（model_routes.json）：四条路由 reply/gate/judge/memo，
@@ -1788,38 +1904,8 @@ class UiHandler(BaseHTTPRequestHandler):
                 if isinstance(data, dict) else {}
             return self._reply(200, {"ok": True, "modes": modes})
         if u.path == "/api/keys":
-            data = load_json_const(KEYS_PATH, {})
-            keys = data.get("keys") if isinstance(data.get("keys"), list) else []
-            primary = str(data.get("primary", "")).strip()
-            # 一次性迁移：尚无备用 Key 且旧主 Key 文件存在 → 收编为 k1 并设主
-            if not keys:
-                legacy = ""
-                try:
-                    with open(os.path.join(C.DATA_DIR, "zhipu_api_key"),
-                              "r", encoding="utf-8") as f:
-                        legacy = f.read().strip()
-                except OSError:
-                    pass
-                if legacy:
-                    keys = [{"id": "k1", "label": "默认", "key": legacy}]
-                    primary = "k1"
-                    write_const(KEYS_PATH, json.dumps(
-                        {"keys": keys, "primary": primary},
-                        ensure_ascii=False, indent=2))
-            out = []
-            for e in keys:
-                if isinstance(e, dict) and e.get("id"):
-                    k = str(e.get("key", ""))
-                    prov = str(e.get("provider") or "zhipu")
-                    out.append({"id": e["id"], "label": str(e.get("label", "")),
-                                "mask": (k[:6] + "…" + k[-4:]) if len(k) > 14 else "…",
-                                "primary": e["id"] == primary,
-                                "provider": prov,
-                                "provider_label": C.API_PROVIDERS.get(
-                                    prov, {}).get("label", "自定义"),
-                                "base_url": str(e.get("base_url", ""))[:120]
-                                if prov in ("custom", "anthropic") else ""})
-            return self._reply(200, {"ok": True, "keys": out})
+            # 密钥清单（逻辑抽成 _keys_payload：沙盒的「有可用密钥」判断同源共用）
+            return self._reply(200, _keys_payload())
         if u.path == "/api/app-info":
             cfg = C.load_app_config()
             with _update_lock:
@@ -3428,10 +3514,51 @@ class UiHandler(BaseHTTPRequestHandler):
             write_const(REPLY_CONFIG_PATH, json.dumps(data, ensure_ascii=False, indent=2))
             return self._reply(200, {"ok": True,
                                      "enabled": data["context_log_enabled"]})
+        # ---- 沙盒试聊（WP-35）：五个端点全 POST、走上面的 X-UI-Token 鉴权；
+        # 启动/收尾都丢后台线程（最长约 60–70 秒），接口立即返回当前状态，
+        # 页面按状态轮询；应答不带端口、令牌、路径 ----
+        if u.path == "/api/sandbox/status":
+            return self._reply(200, _sandbox_status_payload())
+        if u.path == "/api/sandbox/start":
+            cur = _sandbox_status_payload()
+            if cur.get("state") in ("running", "starting"):
+                return self._reply(200, cur)
+            threading.Thread(target=_sandbox_start_job, daemon=True).start()
+            return self._reply(200, {"ok": True, "state": "starting",
+                                     "error": None,
+                                     "tried": cur.get("tried") is True})
+        if u.path == "/api/sandbox/send":
+            text = str(body.get("text") or "").strip()
+            if not text:
+                # 去空白后为空的不发（文案用 A 段同一句常量，不另造）
+                return self._reply(200, {"ok": False,
+                                         "error": qq_sandbox.ERR_EMPTY_TEXT})
+            if len(text) > 300:
+                # 长度上限照管理台别处输入框的现行做法（/api/memory：1-300 字）
+                return self._reply(400, {"ok": False,
+                                         "error": "发送内容太长（最多 300 字）"})
+            return self._reply(200, dict(qq_sandbox.SANDBOX.send(text)))
+        if u.path == "/api/sandbox/history":
+            try:
+                since = int(body.get("since") or 0)
+            except (TypeError, ValueError):
+                since = 0
+            h = qq_sandbox.SANDBOX.history(since)
+            return self._reply(200, {"ok": True,
+                                     "events": (h or {}).get("events") or [],
+                                     "seq": (h or {}).get("seq") or 0})
+        if u.path == "/api/sandbox/stop":
+            cur = _sandbox_status_payload()
+            if cur.get("state") != "stopped":
+                # 收尾可能要等正在进行的启动收完尾：同样丢后台线程
+                threading.Thread(target=_sandbox_stop_job, daemon=True).start()
+            return self._reply(200, cur)
         if u.path == "/api/shutdown":
             # 桌面应用退出时用：先回执再退出本进程（daemon/agent 是独立进程，不受影响）
             self._reply(200, {"ok": True, "bye": True})
-            threading.Thread(target=lambda: (time.sleep(0.2), os._exit(0)),
+            threading.Thread(target=lambda: (time.sleep(0.2),
+                                             _sandbox_shutdown_quiet(),
+                                             os._exit(0)),
                              daemon=True).start()
             return
         if u.path == "/api/zcode-ctx/projects":
@@ -6355,6 +6482,7 @@ def main():
     threading.Thread(target=_watchdog_loop, daemon=True).start()
     threading.Thread(target=_auto_update_check, daemon=True).start()
     threading.Thread(target=_gsv_autostart, daemon=True).start()
+    threading.Thread(target=_sandbox_sweep_quiet, daemon=True).start()
     print(json.dumps({"admin_ui_ready": True, "url": "http://127.0.0.1:%d" % args.port,
                       "watchdog": True}, ensure_ascii=False), flush=True)
     srv.serve_forever()

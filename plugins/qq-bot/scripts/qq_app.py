@@ -23,6 +23,7 @@ import time
 
 import qq_common as C
 import qq_services as S
+import mock_onebot  # noqa: F401  入口静态引用：PyInstaller 把假协议端带进包（WP-35）
 
 APP_NAME = "ZCode QQ机器人"
 
@@ -112,6 +113,13 @@ def _finalize_exit():
         return
     _exit_state["finalized"] = True
     action = _exit_state["action"] or "exit_app"
+    # 沙盒试聊栈（WP-35）跑在管理台进程里；这里兜底调一次（幂等，闲置时
+    # 立即返回）。放在停控制台之前：控制台一停，它的沙盒就只剩作业对象兜底。
+    try:
+        import qq_sandbox
+        qq_sandbox.SANDBOX.shutdown()
+    except Exception as e:
+        print("exit: 沙盒收尾失败 %r" % e, flush=True)
     try:
         cfg = C.load_app_config()
     except Exception as e:
@@ -280,6 +288,10 @@ def _run_service(args):
         import qq_plugin_host as ph
         sys.argv = [sys.argv[0]] + rest
         ph.main()
+    elif which == "mock":
+        # 沙盒试聊的假协议端（WP-35）：qq_app.exe --service mock --ws-port …
+        sys.argv = [sys.argv[0]] + rest
+        mock_onebot.main()
     else:
         print("unknown service: %s" % which, flush=True)
     return True

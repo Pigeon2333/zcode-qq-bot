@@ -32,6 +32,16 @@ import time
 
 WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
+# 记下的动作里「发私聊消息」那一个的名字（OneBot v11）。协议端发消息类动作名的字面量只许
+# 出现在 qq_daemon.py（发的一方）与本文件（收的一方）——BOT_REPORTS/_smoke_plugin_send_path.py
+# 的 S1d 逐文件钉着。沙盒控制器（qq_sandbox.py）从 /sent 里认私聊回复时走下面的帮手。
+SEND_PRIVATE_ACTION = "send_private_msg"
+
+
+def sent_private(entry):
+    """/sent 里的一条记录是不是「发私聊消息」动作（只看记录的 action 字段，不发任何东西）。"""
+    return isinstance(entry, dict) and entry.get("action") == SEND_PRIVATE_ACTION
+
 
 def log(msg):
     print("[mock] %s" % msg, flush=True)
@@ -243,14 +253,26 @@ class MockOneBot:
                 self.end_headers()
                 self.wfile.write(body)
 
+            def _ctrl_authed(self):
+                # 控制口鉴权：带 --token 时 /inject、/sent、/reset 都要同一个
+                # 令牌（Authorization: Bearer <token>），不对回 401；不带
+                # --token 时与从前逐字节相同（既有冒烟不带令牌跑它）
+                if not outer.token:
+                    return True
+                return self.headers.get("Authorization") == "Bearer %s" % outer.token
+
             def do_GET(self):
                 if self.path == "/sent":
+                    if not self._ctrl_authed():
+                        return self._reply(401, {"ok": False, "error": "unauthorized"})
                     with outer.client_lock:
                         actions = list(outer.sent_actions)
                     return self._reply(200, {"ok": True, "actions": actions})
                 return self._reply(404, {"ok": False})
 
             def do_POST(self):
+                if self.path in ("/inject", "/reset") and not self._ctrl_authed():
+                    return self._reply(401, {"ok": False, "error": "unauthorized"})
                 n = int(self.headers.get("Content-Length") or 0)
                 try:
                     body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
